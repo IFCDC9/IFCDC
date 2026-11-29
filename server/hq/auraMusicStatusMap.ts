@@ -121,7 +121,7 @@ export function resolveAbletonLive(input: AuraMusicLaneInput): {
     return { connected: true, state: "CONNECTED" };
   }
 
-  if (input.fileQueueConnectedHint === true && input.liveRunning !== false && reported !== "DISCONNECTED") {
+  if (input.fileQueueConnectedHint === true && reported !== "DISCONNECTED") {
     if (typeof age === "number" && Number.isFinite(age) && !freshHeartbeat) {
       return { connected: false, state: "DISCONNECTED" };
     }
