@@ -1,0 +1,526 @@
+/**
+ * Intellectual Property Management Center — HQ SQLite + read-only USPTO TSDR.
+ * Never files, pays, or writes USPTO records.
+ */
+import crypto from "node:crypto";
+import { getDb } from "../db";
+import { enqueueNotification } from "./notificationQueue";
+import { sendHqNotification } from "../lib/notifications";
+import { getSuperAdminEmail } from "../config/credentials";
+import {
+  IFCDC_TRADEMARK_CLASS,
+  IFCDC_TRADEMARK_SERIAL,
+  IFCDC_WEBSITE,
+  IFCDC_WORD_MARK,
+  MIN_TSDR_MANUAL_REFRESH_MS,
+  MIN_TSDR_SCHEDULED_INTERVAL_MS,
+  USPTO_ASSIGNMENT_PUBLIC_URL,
+  USPTO_TSDR_PUBLIC_URL,
+  canEnableRegisteredSymbol,
+  fingerprintTsdrChange,
+  isAllowedEvidenceUrl,
+  parseTsdrSnapshot,
+  publicMarkDisplay,
+  publicMarkSymbol,
+  type TsdrConnectivity,
+} from "../../shared/ifcdcIntellectualProperty";
+import {
+  fetchTsdrCaseStatus,
+  fetchTsdrDocumentIndex,
+  parseDocumentIndexXml,
+  tsdrKeyConfigured,
+} from "./usptoTsdrClient";
+
+const MARK_ID = "ifcdc-word-mark";
+
+export async function ensureIntellectualPropertyTables(): Promise<void> {
+  const db = await getDb();
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS hq_ip_marks (
+      id TEXT PRIMARY KEY,
+      word_mark TEXT NOT NULL,
+      serial_number TEXT NOT NULL,
+      international_class TEXT NOT NULL,
+      website TEXT NOT NULL,
+      founder_approved_registered_symbol INTEGER NOT NULL DEFAULT 0,
+      registered_symbol_approved_at TEXT,
+      registered_symbol_approved_by TEXT,
+      status_override_note TEXT,
+      status_override_at TEXT,
+      status_override_by TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_ip_tsdr_snapshots (
+      id TEXT PRIMARY KEY,
+      connectivity TEXT NOT NULL,
+      http_status INTEGER,
+      error TEXT,
+      payload_json TEXT,
+      fingerprint TEXT,
+      fetched_at TEXT NOT NULL,
+      source TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_hq_ip_tsdr_fetched ON hq_ip_tsdr_snapshots(fetched_at DESC);
+
+    CREATE TABLE IF NOT EXISTS hq_ip_documents (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      document_code TEXT,
+      official_date TEXT,
+      source TEXT NOT NULL,
+      retrieved_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_ip_deadlines (
+      id TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      due_at TEXT,
+      source TEXT NOT NULL,
+      notes TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_ip_evidence (
+      id TEXT PRIMARY KEY,
+      url TEXT NOT NULL,
+      captured_at TEXT NOT NULL,
+      http_status INTEGER,
+      content_type TEXT,
+      sha256 TEXT,
+      title_excerpt TEXT,
+      published INTEGER NOT NULL DEFAULT 0,
+      published_at TEXT,
+      published_by TEXT,
+      created_by TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_ip_audit (
+      id TEXT PRIMARY KEY,
+      action TEXT NOT NULL,
+      actor_email TEXT,
+      detail TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  const now = new Date().toISOString();
+  await db.run(
+    `INSERT OR IGNORE INTO hq_ip_marks (id, word_mark, serial_number, international_class, website, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    MARK_ID,
+    IFCDC_WORD_MARK,
+    IFCDC_TRADEMARK_SERIAL,
+    IFCDC_TRADEMARK_CLASS,
+    IFCDC_WEBSITE,
+    now,
+  );
+}
+
+async function audit(action: string, actorEmail: string | null, detail: string): Promise<void> {
+  const db = await getDb();
+  await db.run(
+    `INSERT INTO hq_ip_audit (id, action, actor_email, detail, created_at) VALUES (?, ?, ?, ?, ?)`,
+    crypto.randomUUID(),
+    action,
+    actorEmail,
+    detail.slice(0, 4000),
+    new Date().toISOString(),
+  );
+}
+
+function parseStoredPayload(raw: string | null | undefined) {
+  if (!raw) return parseTsdrSnapshot(null);
+  try {
+    return parseTsdrSnapshot(JSON.parse(raw));
+  } catch {
+    return parseTsdrSnapshot(null);
+  }
+}
+
+async function lastSuccessfulSnapshot() {
+  const db = await getDb();
+  return db.get<{
+    connectivity: string;
+    http_status: number | null;
+    error: string | null;
+    payload_json: string | null;
+    fingerprint: string | null;
+    fetched_at: string;
+    source: string;
+  }>(
+    `SELECT connectivity, http_status, error, payload_json, fingerprint, fetched_at, source
+     FROM hq_ip_tsdr_snapshots WHERE connectivity = 'live_read' ORDER BY fetched_at DESC LIMIT 1`,
+  );
+}
+
+async function lastAttempt() {
+  const db = await getDb();
+  return db.get<{ fetched_at: string; connectivity: string; source: string }>(
+    `SELECT fetched_at, connectivity, source FROM hq_ip_tsdr_snapshots ORDER BY fetched_at DESC LIMIT 1`,
+  );
+}
+
+async function persistSnapshot(opts: {
+  connectivity: TsdrConnectivity;
+  httpStatus: number | null;
+  error: string | null;
+  payload: unknown | null;
+  fingerprint: string;
+  source: string;
+}) {
+  const db = await getDb();
+  await db.run(
+    `INSERT INTO hq_ip_tsdr_snapshots (id, connectivity, http_status, error, payload_json, fingerprint, fetched_at, source)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    crypto.randomUUID(),
+    opts.connectivity,
+    opts.httpStatus,
+    opts.error,
+    opts.payload ? JSON.stringify(opts.payload).slice(0, 500_000) : null,
+    opts.fingerprint,
+    new Date().toISOString(),
+    opts.source,
+  );
+}
+
+async function notifyMeaningfulChange(summary: string): Promise<void> {
+  const founder = getSuperAdminEmail();
+  await enqueueNotification({
+    type: "alert",
+    title: "USPTO TSDR change for IFCDC",
+    message: summary,
+    priority: "high",
+    channel: "in_app",
+    targetEmail: founder,
+    path: "/hq/intellectual-property",
+  });
+  await sendHqNotification({
+    to: founder,
+    channel: "email",
+    subject: "IFCDC trademark — USPTO TSDR change",
+    body: `${summary}\n\nSerial ${IFCDC_TRADEMARK_SERIAL}. Review in HQ Intellectual Property Center. This is not a registration claim.`,
+  }).catch(() => undefined);
+}
+
+export async function refreshTsdr(opts: {
+  actorEmail: string | null;
+  source: "manual" | "scheduled";
+  force?: boolean;
+}): Promise<{ connectivity: TsdrConnectivity; message: string }> {
+  await ensureIntellectualPropertyTables();
+  const last = await lastAttempt();
+  const minMs = opts.source === "scheduled" ? MIN_TSDR_SCHEDULED_INTERVAL_MS : MIN_TSDR_MANUAL_REFRESH_MS;
+  if (!opts.force && last?.fetched_at) {
+    const elapsed = Date.now() - Date.parse(last.fetched_at);
+    if (Number.isFinite(elapsed) && elapsed < minMs) {
+      return {
+        connectivity: last.connectivity === "live_read" ? "live_read" : "unverified",
+        message: `TSDR refresh skipped to avoid throttling (last attempt ${last.fetched_at}).`,
+      };
+    }
+  }
+
+  const result = await fetchTsdrCaseStatus();
+  const parsed = result.ok ? parseTsdrSnapshot(result.payload) : parseTsdrSnapshot(null);
+  const fingerprint = fingerprintTsdrChange(parsed);
+  const prior = await lastSuccessfulSnapshot();
+  await persistSnapshot({
+    connectivity: result.connectivity,
+    httpStatus: result.httpStatus,
+    error: result.error,
+    payload: result.payload,
+    fingerprint,
+    source: opts.source,
+  });
+  await audit("tsdr_refresh", opts.actorEmail, result.ok ? "live_read" : result.error || "unverified");
+
+  if (result.ok && prior?.fingerprint && prior.fingerprint !== fingerprint) {
+    await notifyMeaningfulChange(
+      `TSDR payload changed for serial ${IFCDC_TRADEMARK_SERIAL}. Connectivity is live_read. Status text: ${parsed.statusText || "not stated in payload"}.`,
+    );
+  }
+
+  if (result.ok) {
+    const docs = await fetchTsdrDocumentIndex();
+    if (docs.ok && typeof docs.payload === "string") {
+      const parsedDocs = parseDocumentIndexXml(docs.payload);
+      const db = await getDb();
+      await db.run("DELETE FROM hq_ip_documents");
+      for (const doc of parsedDocs) {
+        await db.run(
+          `INSERT INTO hq_ip_documents (id, title, document_code, official_date, source, retrieved_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          crypto.randomUUID(),
+          doc.title.slice(0, 300),
+          doc.code,
+          doc.date,
+          USPTO_TSDR_PUBLIC_URL,
+          new Date().toISOString(),
+        );
+      }
+    }
+  }
+
+  return {
+    connectivity: result.connectivity,
+    message: result.ok
+      ? "Live TSDR read stored. Application serial is not treated as a registration."
+      : result.error || "unverified",
+  };
+}
+
+export async function getPublicTrademarkMark() {
+  await ensureIntellectualPropertyTables();
+  const db = await getDb();
+  const mark = await db.get<{
+    founder_approved_registered_symbol: number;
+  }>("SELECT founder_approved_registered_symbol FROM hq_ip_marks WHERE id = ?", MARK_ID);
+  const live = await lastSuccessfulSnapshot();
+  const parsed = parseStoredPayload(live?.payload_json);
+  const gate = {
+    serialNumber: IFCDC_TRADEMARK_SERIAL,
+    registrationNumber: parsed.registrationNumber,
+    registrationDate: parsed.registrationDate,
+    founderApprovedRegisteredSymbol: Boolean(mark?.founder_approved_registered_symbol),
+  };
+  const symbol = publicMarkSymbol(gate);
+  return {
+    wordMark: IFCDC_WORD_MARK,
+    symbol,
+    display: publicMarkDisplay(gate),
+    serialNumber: IFCDC_TRADEMARK_SERIAL,
+    internationalClass: IFCDC_TRADEMARK_CLASS,
+    tsdrUrl: USPTO_TSDR_PUBLIC_URL,
+    assignmentUrl: USPTO_ASSIGNMENT_PUBLIC_URL,
+    registrationClaim: symbol === "®",
+    notice:
+      symbol === "®"
+        ? "Registered trademark symbol enabled after official registration number, registration date, and Founder approval."
+        : "IFCDC℠ is used as a service mark. USPTO serial 99748115 is an application serial, not a registration number. This is not a claim of USPTO registration.",
+  };
+}
+
+export async function getIntellectualPropertyDashboard() {
+  await ensureIntellectualPropertyTables();
+  const db = await getDb();
+  const mark = await db.get<Record<string, unknown>>("SELECT * FROM hq_ip_marks WHERE id = ?", MARK_ID);
+  const live = await lastSuccessfulSnapshot();
+  const attempt = await lastAttempt();
+  const parsed = parseStoredPayload(live?.payload_json);
+  const gate = {
+    serialNumber: IFCDC_TRADEMARK_SERIAL,
+    registrationNumber: parsed.registrationNumber,
+    registrationDate: parsed.registrationDate,
+    founderApprovedRegisteredSymbol: Boolean(mark?.founder_approved_registered_symbol),
+  };
+  const registeredGate = canEnableRegisteredSymbol(gate);
+  const documents = await db.all("SELECT * FROM hq_ip_documents ORDER BY retrieved_at DESC LIMIT 80");
+  const deadlines = await db.all("SELECT * FROM hq_ip_deadlines ORDER BY due_at IS NULL, due_at ASC LIMIT 40");
+  const evidence = await db.all("SELECT * FROM hq_ip_evidence ORDER BY captured_at DESC LIMIT 80");
+  const audits = await db.all("SELECT * FROM hq_ip_audit ORDER BY created_at DESC LIMIT 40");
+  const connectivity: TsdrConnectivity = live ? "live_read" : "unverified";
+  return {
+    mark: {
+      wordMark: IFCDC_WORD_MARK,
+      serialNumber: IFCDC_TRADEMARK_SERIAL,
+      internationalClass: IFCDC_TRADEMARK_CLASS,
+      website: IFCDC_WEBSITE,
+      publicDisplay: publicMarkDisplay(gate),
+      symbol: publicMarkSymbol(gate),
+      founderApprovedRegisteredSymbol: Boolean(mark?.founder_approved_registered_symbol),
+      registeredSymbolApprovedAt: mark?.registered_symbol_approved_at ?? null,
+      statusOverrideNote: mark?.status_override_note ?? null,
+    },
+    tsdr: {
+      connectivity,
+      apiKeyConfigured: tsdrKeyConfigured(),
+      lastLiveReadAt: live?.fetched_at ?? null,
+      lastAttemptAt: attempt?.fetched_at ?? null,
+      lastAttemptConnectivity: attempt?.connectivity ?? "unverified",
+      lastError: live ? null : attempt ? "Last attempt was not a live TSDR read." : "No TSDR read has succeeded. Status is unverified.",
+      parsed,
+      publicTsdrUrl: USPTO_TSDR_PUBLIC_URL,
+      publicAssignmentUrl: USPTO_ASSIGNMENT_PUBLIC_URL,
+      neverTreatSerialAsRegistration: true,
+    },
+    registeredSymbolGate: registeredGate,
+    documents,
+    deadlines,
+    evidence,
+    audits,
+    forbidden: [
+      "USPTO filings",
+      "USPTO payments",
+      "TEAS",
+      "Modifying USPTO records",
+      "Live production deploy from this desk",
+    ],
+  };
+}
+
+export async function approveRegisteredSymbol(actorEmail: string): Promise<{ ok: boolean; message: string }> {
+  await ensureIntellectualPropertyTables();
+  const live = await lastSuccessfulSnapshot();
+  if (!live?.payload_json) {
+    return { ok: false, message: "No live TSDR read is stored. Status remains unverified. ® is not enabled." };
+  }
+  const parsed = parseStoredPayload(live.payload_json);
+  const gate = {
+    serialNumber: IFCDC_TRADEMARK_SERIAL,
+    registrationNumber: parsed.registrationNumber,
+    registrationDate: parsed.registrationDate,
+    founderApprovedRegisteredSymbol: true,
+  };
+  const check = canEnableRegisteredSymbol(gate);
+  if (!check.ok) return { ok: false, message: check.reason };
+  const db = await getDb();
+  const now = new Date().toISOString();
+  await db.run(
+    `UPDATE hq_ip_marks SET founder_approved_registered_symbol = 1, registered_symbol_approved_at = ?, registered_symbol_approved_by = ?, updated_at = ? WHERE id = ?`,
+    now,
+    actorEmail,
+    now,
+    MARK_ID,
+  );
+  await audit("approve_registered_symbol", actorEmail, `registration ${parsed.registrationNumber} dated ${parsed.registrationDate}`);
+  return { ok: true, message: "Founder approved ®. Public site will show ® only while registration number and date remain on the last live TSDR payload." };
+}
+
+export async function revokeRegisteredSymbol(actorEmail: string): Promise<void> {
+  await ensureIntellectualPropertyTables();
+  const db = await getDb();
+  await db.run(
+    `UPDATE hq_ip_marks SET founder_approved_registered_symbol = 0, registered_symbol_approved_at = NULL, registered_symbol_approved_by = NULL, updated_at = ? WHERE id = ?`,
+    new Date().toISOString(),
+    MARK_ID,
+  );
+  await audit("revoke_registered_symbol", actorEmail, "Public mark returns to ℠");
+}
+
+export async function recordStatusOverride(actorEmail: string, note: string): Promise<{ ok: boolean; message: string }> {
+  const text = note.trim().slice(0, 2000);
+  if (!text) return { ok: false, message: "Override note is required." };
+  await ensureIntellectualPropertyTables();
+  const db = await getDb();
+  const now = new Date().toISOString();
+  await db.run(
+    `UPDATE hq_ip_marks SET status_override_note = ?, status_override_at = ?, status_override_by = ?, updated_at = ? WHERE id = ?`,
+    text,
+    now,
+    actorEmail,
+    now,
+    MARK_ID,
+  );
+  await audit("status_override", actorEmail, text);
+  return {
+    ok: true,
+    message: "Founder override note stored. Connectivity cannot be set to connected without a live TSDR read.",
+  };
+}
+
+export async function captureWebsiteEvidence(opts: {
+  url: string;
+  actorEmail: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: boolean; message: string; id?: string }> {
+  if (!isAllowedEvidenceUrl(opts.url)) {
+    return { ok: false, message: "Evidence URLs must be https://ifcdc.org or https://www.ifcdc.org pages." };
+  }
+  await ensureIntellectualPropertyTables();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const response = await (opts.fetchImpl || fetch)(opts.url, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: { Accept: "text/html,application/xhtml+xml" },
+    });
+    const body = await response.text();
+    const sha256 = crypto.createHash("sha256").update(body).digest("hex");
+    const title = body.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim().slice(0, 180) || null;
+    const id = crypto.randomUUID();
+    const db = await getDb();
+    await db.run(
+      `INSERT INTO hq_ip_evidence (id, url, captured_at, http_status, content_type, sha256, title_excerpt, published, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      id,
+      opts.url,
+      new Date().toISOString(),
+      response.status,
+      response.headers.get("content-type")?.slice(0, 120) || null,
+      sha256,
+      title,
+      opts.actorEmail,
+    );
+    await audit("capture_evidence", opts.actorEmail, opts.url);
+    return { ok: true, message: "Captured genuine ifcdc.org response metadata (URL, date, hash). Not a fabricated screenshot.", id };
+  } catch {
+    return { ok: false, message: "Could not capture the ifcdc.org URL. Evidence was not stored." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function publishEvidence(id: string, actorEmail: string, published: boolean): Promise<{ ok: boolean; message: string }> {
+  await ensureIntellectualPropertyTables();
+  const db = await getDb();
+  const row = await db.get("SELECT id FROM hq_ip_evidence WHERE id = ?", id);
+  if (!row) return { ok: false, message: "Evidence record not found." };
+  const now = new Date().toISOString();
+  await db.run(
+    `UPDATE hq_ip_evidence SET published = ?, published_at = ?, published_by = ? WHERE id = ?`,
+    published ? 1 : 0,
+    published ? now : null,
+    published ? actorEmail : null,
+    id,
+  );
+  await audit(published ? "publish_evidence" : "unpublish_evidence", actorEmail, id);
+  return { ok: true, message: published ? "Founder published this use-evidence record." : "Evidence unpublished." };
+}
+
+export async function upsertDeadline(opts: {
+  label: string;
+  dueAt: string | null;
+  notes: string;
+  actorEmail: string;
+}): Promise<void> {
+  await ensureIntellectualPropertyTables();
+  const db = await getDb();
+  await db.run(
+    `INSERT INTO hq_ip_deadlines (id, label, due_at, source, notes, updated_at) VALUES (?, ?, ?, 'founder', ?, ?)`,
+    crypto.randomUUID(),
+    opts.label.trim().slice(0, 180),
+    opts.dueAt,
+    opts.notes.trim().slice(0, 1000),
+    new Date().toISOString(),
+  );
+  await audit("deadline_add", opts.actorEmail, opts.label);
+}
+
+let schedulerStarted = false;
+
+export function startIntellectualPropertyScheduler(): void {
+  if (schedulerStarted || process.env.NODE_ENV === "test") return;
+  schedulerStarted = true;
+  const tick = () => {
+    void refreshTsdr({ actorEmail: "system@ifcdc.org", source: "scheduled" }).catch(() => undefined);
+  };
+  setTimeout(tick, MIN_TSDR_SCHEDULED_INTERVAL_MS);
+  setInterval(tick, MIN_TSDR_SCHEDULED_INTERVAL_MS);
+}
+
+export function usptoHubCardStatus(): { status: "not_configured" | "degraded"; healthy: false; message: string } {
+  if (!tsdrKeyConfigured()) {
+    return {
+      status: "not_configured",
+      healthy: false,
+      message: "USPTO TSDR key not configured. Connectivity is unverified — never Connected without a live read.",
+    };
+  }
+  return {
+    status: "degraded",
+    healthy: false,
+    message: "USPTO TSDR is read-only. Hub GET does not probe. Status is unverified until a live casestatus read succeeds in the IP Center.",
+  };
+}

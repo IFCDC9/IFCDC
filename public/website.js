@@ -55,3 +55,32 @@ function renderMedia() {
 }
 for(const button of document.querySelectorAll('[data-filter]')) button.addEventListener('click',()=>{filter=button.dataset.filter; for(const other of document.querySelectorAll('[data-filter]'))other.setAttribute('aria-pressed',String(other===button));renderMedia();});
 if(streams.length) try {const data=await request('/content'); items=data.items || []; renderMedia();} catch {for(const fallback of document.querySelectorAll('.media-fallback')) fallback.hidden=false;}
+const TSDR_VERIFY='https://tsdr.uspto.gov/#caseNumber=99748115&caseSearchType=US_APPLICATION&caseType=DEFAULT&searchType=statusSearch';
+function applyServiceMark(symbol) {
+  const mark = symbol === '®' ? '®' : '℠';
+  const label = mark === '®' ? 'registered trademark' : 'service mark';
+  for (const node of document.querySelectorAll('[data-ifcdc-mark]')) { node.textContent = mark; node.setAttribute('aria-label', label); }
+  for (const strong of document.querySelectorAll('.site-brand strong')) {
+    if (strong.querySelector('[data-ifcdc-mark]')) continue;
+    const span = document.createElement('span');
+    span.className = 'service-mark';
+    span.dataset.ifcdcMark = '';
+    span.setAttribute('aria-label', label);
+    span.textContent = mark;
+    strong.append(span);
+  }
+  if (!document.querySelector('[data-uspto-verify]')) {
+    const footer = document.querySelector('.site-footer');
+    if (footer) {
+      const p = document.createElement('p');
+      p.className = 'trademark-verify';
+      p.innerHTML = `<span>IFCDC${mark}</span> is a service mark of Imperial Foundation Community Development Center unless a USPTO registration number, registration date, and Founder approval enable ®. USPTO serial 99748115 is an application serial, not a registration number. This page does not claim registration. <a data-uspto-verify href="${TSDR_VERIFY}" rel="noopener noreferrer" target="_blank">Official USPTO TSDR status (serial 99748115)</a>`;
+      footer.append(p);
+    }
+  }
+}
+applyServiceMark('℠');
+try {
+  const markData = await request('/trademark');
+  applyServiceMark(markData?.registrationClaim === true && markData.symbol === '®' ? '®' : '℠');
+} catch { applyServiceMark('℠'); }

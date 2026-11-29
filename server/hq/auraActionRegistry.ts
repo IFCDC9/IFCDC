@@ -1902,6 +1902,35 @@ const seCompareDeploy: AuraAction = {
   },
 };
 
+const ipTsdrStatus: AuraAction = {
+  id: "ip_tsdr_status",
+  label: "USPTO TSDR status",
+  module: "executive",
+  kind: "read",
+  description:
+    "Read stored USPTO TSDR casestatus for IFCDC serial 99748115. Does not file, pay, or write USPTO records. Reports unverified unless a live read is stored. Never treats the serial as a registration number.",
+  parameters: {},
+  async run() {
+    const { getIntellectualPropertyDashboard } = await import("./intellectualPropertyEngine");
+    const data = await getIntellectualPropertyDashboard();
+    const live = data.tsdr.connectivity === "live_read";
+    return {
+      status: "done",
+      summary: live
+        ? `Live TSDR read stored at ${data.tsdr.lastLiveReadAt}. Public mark is ${data.mark.publicDisplay}. Serial ${data.mark.serialNumber} is not a registration number.`
+        : `USPTO TSDR status is unverified. Public mark remains ${data.mark.publicDisplay}. Serial ${data.mark.serialNumber} is an application serial, not a registration.`,
+      data: {
+        connectivity: data.tsdr.connectivity,
+        publicDisplay: data.mark.publicDisplay,
+        serialNumber: data.mark.serialNumber,
+        registrationNumber: data.tsdr.parsed.registrationNumber,
+        tsdrUrl: data.tsdr.publicTsdrUrl,
+      },
+      navigation: { path: "/hq/intellectual-property", label: "Intellectual Property Center" },
+    };
+  },
+};
+
 const seRequestFounderApproval: AuraAction = {
   id: "se_request_founder_approval",
   label: "Request SE Founder Approval",
@@ -2027,6 +2056,7 @@ export const AURA_ACTIONS: AuraAction[] = [
   sePreparePr,
   seCompareDeploy,
   seRequestFounderApproval,
+  ipTsdrStatus,
 ];
 
 const ACTION_MAP = new Map(AURA_ACTIONS.map((a) => [a.id, a]));
@@ -2060,7 +2090,7 @@ export function auraActionCatalog(): Array<{ id: string; label: string; module: 
   return AURA_ACTIONS.map(({ id, label, module, kind, description }) => ({ id, label, module, kind, description }));
 }
 
-const STAGE_ONE_READ_IDS = ["find_grants", "finance_overview", "donation_summary", "list_ops_projects", "se_portfolio_status"] as const;
+const STAGE_ONE_READ_IDS = ["find_grants", "finance_overview", "donation_summary", "list_ops_projects", "se_portfolio_status", "ip_tsdr_status"] as const;
 
 /** Read-only tools Aura may cite. Send and other execute tools are excluded. */
 export function auraStageOneReadSurface(): Array<{ id: string; module: AuraModule; kind: AuraActionKind }> {

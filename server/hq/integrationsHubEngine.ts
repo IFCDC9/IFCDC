@@ -251,6 +251,58 @@ async function buildSamGovCard(feed: Awaited<ReturnType<typeof getGrantFeedInteg
   };
 }
 
+async function buildUsptoTsdrCard(): Promise<IntegrationHubCard> {
+  const { usptoHubCardStatus, getIntellectualPropertyDashboard } = await import("./intellectualPropertyEngine");
+  const hub = usptoHubCardStatus();
+  let lastLive: string | null = null;
+  let connectivity = "unverified";
+  try {
+    const dash = await getIntellectualPropertyDashboard();
+    lastLive = dash.tsdr.lastLiveReadAt;
+    connectivity = dash.tsdr.connectivity;
+  } catch {
+    connectivity = "unverified";
+  }
+  const now = new Date().toISOString();
+  return {
+    id: "uspto_tsdr",
+    name: "USPTO TSDR",
+    category: "Intellectual Property",
+    description: "Read-only Trademark Status and Document Retrieval (casestatus). Never Connected without a live GET. Failures stay unverified.",
+    status: hub.status,
+    lastChecked: now,
+    environmentReadiness: {
+      ready: envSet("USPTO_TSDR_API_KEY") || envSet("USPTO_API_KEY"),
+      missing: envSet("USPTO_TSDR_API_KEY") || envSet("USPTO_API_KEY") ? [] : ["USPTO_TSDR_API_KEY"],
+      configured: envSet("USPTO_TSDR_API_KEY") || envSet("USPTO_API_KEY") ? ["USPTO_TSDR_API_KEY"] : [],
+    },
+    requiredCredentials: [credential("USPTO_TSDR_API_KEY", "USPTO TSDR API key")],
+    health: {
+      healthy: false,
+      message: connectivity === "live_read"
+        ? `Last live TSDR read ${lastLive}. Hub does not auto-probe. IP Center reports live_read — not Connected.`
+        : hub.message,
+    },
+    details: [
+      { label: "Connectivity", value: connectivity },
+      { label: "Serial", value: "99748115 (application serial, not a registration number)" },
+      { label: "Class", value: "041" },
+      { label: "Last live read", value: lastLive || "never" },
+      { label: "Connected", value: "no" },
+    ],
+    actions: [
+      { id: "open-ip", label: "Open IP Center", kind: "primary", action: "link", href: "/hq/intellectual-property" },
+      {
+        id: "test",
+        label: "Test Connection",
+        kind: "secondary",
+        action: "test",
+        reason: "Hub Test does not call TSDR (throttling). Founder refresh is on the IP Center.",
+      },
+    ],
+  };
+}
+
 async function buildPayPalCard(): Promise<IntegrationHubCard> {
   const {
     probePayPalApi,
@@ -998,6 +1050,7 @@ async function buildIntegrationsHubUncached() {
     buildTwilioCard(),
     buildWebsiteAppsCard(),
     buildQuickBooksCard(),
+    buildUsptoTsdrCard(),
   ]);
 
   const integrations: IntegrationHubCard[] = [];
@@ -1127,6 +1180,16 @@ export async function testIntegrationHubProvider(provider: string) {
         { label: "Fallback", value: domain?.usedFallback ? "Yes" : "No" },
         ...(live.domains || []).slice(0, 5).map((d) => ({ label: "Domain", value: `${d.name} (${d.status})` })),
       ],
+    };
+  }
+  if (provider === "uspto_tsdr") {
+    return {
+      success: false,
+      message:
+        "USPTO TSDR remains unverified on hub Test. Hub never auto-probes tsdrapi.uspto.gov. Founder-only live casestatus read is in Intellectual Property Center. Status is never Connected.",
+      provider,
+      testedAt: new Date().toISOString(),
+      details: [{ label: "Connected", value: "no" }, { label: "Status", value: "unverified" }],
     };
   }
   if (provider === "sam_gov") {

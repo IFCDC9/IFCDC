@@ -19,6 +19,25 @@ const call=(route:string,body?:any,token?:string,source='https://ifcdc.org')=>fe
 const input=()=>({id:crypto.randomUUID(),name:'Visitor Name',email:'visitor@example.test',topic:'General enquiry',message:'I would like to learn about community work.',consent:true,website:''});
 test.after(async()=>{await new Promise<void>(resolve=>server.close(()=>resolve()));await(await websiteDb()).close();rmSync(directory,{recursive:true,force:true});});
 const rootRequest = (headers: Record<string,string>) => new Promise<{text:string;headers:http.IncomingHttpHeaders}>((resolve,reject)=>{http.get(origin+'/',{headers},response=>{let text='';response.on('data',chunk=>text+=chunk);response.on('end',()=>resolve({text,headers:response.headers}));}).on('error',reject);});
+test('public home serves IFCDC service mark and USPTO TSDR verification link without claiming registration',async()=>{
+ const response=await rootRequest({Host:'ifcdc.org'});
+ assert.match(response.text,/IFCDC/);
+ assert.match(response.text,/℠/);
+ assert.match(response.text,/99748115/);
+ assert.match(response.text,/tsdr\.uspto\.gov/);
+ assert.doesNotMatch(response.text,/registered trademark of/);
+ assert.doesNotMatch(response.text,/®/);
+});
+test('public trademark API defaults to service mark and does not claim registration',async()=>{
+ const response=await call('/api/public/website/trademark');
+ assert.equal(response.status,200);
+ const body=await response.json() as {symbol:string;registrationClaim:boolean;serialNumber:string;tsdrUrl:string;notice:string};
+ assert.equal(body.symbol,'℠');
+ assert.equal(body.registrationClaim,false);
+ assert.equal(body.serialNumber,'99748115');
+ assert.match(body.tsdrUrl,/tsdr\.uspto\.gov/);
+ assert.match(body.notice,/not a registration/i);
+});
 test('only approved public hosts receive public root; HQ and forwarded-host injection retain existing root',async()=>{
  assert.equal(publicWebsiteHost('IFCDC.org:443'),true);assert.equal(publicWebsiteHost('hq.ifcdc.org'),false);assert.equal(publicWebsiteHost('ifcdc.org.evil.test'),false);
  for(const host of ['ifcdc.org','www.ifcdc.org']){const response=await rootRequest({Host:host});assert.match(response.text,/People first/);assert.equal(response.headers['x-frame-options'],'DENY');}
