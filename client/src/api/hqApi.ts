@@ -146,6 +146,8 @@ export interface AuraMusicCommandCenter {
       labMatrixPercent?: number | null;
       fullMasteryDomainsMastered?: number | null;
       fullMasteryDomainsTotal?: number | null;
+      live10LimitedCount?: number | null;
+      layeredCloseoutPercent?: number | null;
     };
     auraDjSerato?: {
       phase?: string;
