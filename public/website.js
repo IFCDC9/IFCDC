@@ -41,12 +41,12 @@ function mediaCard(item) {
     image.addEventListener('error',()=>{ image.remove(); }); article.append(image);
   }
   if (item.kind==='video') {
-    const stage=document.createElement('div'); stage.className='video-stage'; const play=document.createElement('button'); play.type='button'; play.textContent='▷ Play video'; play.setAttribute('aria-label',`Play ${item.title}`);
+    const stage=document.createElement('div'); stage.className='video-stage'; const play=document.createElement('button'); play.type='button'; play.textContent='Play video'; play.setAttribute('aria-label',`Play ${item.title}`);
     play.addEventListener('click',()=>{const frame=document.createElement('iframe'); frame.src=item.url; frame.title=item.title; frame.loading='lazy'; frame.referrerPolicy='no-referrer'; frame.allow='fullscreen; picture-in-picture'; frame.allowFullscreen=true; frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-presentation'); stage.replaceChildren(frame);}); stage.append(play); article.append(stage);
   }
   const copy=document.createElement('div'); copy.className='media-copy'; const section=document.createElement('p'); section.className='eyebrow'; section.textContent=item.section.toUpperCase();
   const title=document.createElement('h3'); title.textContent=item.title; const desc=document.createElement('p'); desc.textContent=item.description; copy.append(section,title,desc);
-  if(item.kind==='link') {const link=document.createElement('a'); link.href=item.url; link.textContent='Explore this work ↗'; link.target='_blank'; link.rel='noopener noreferrer'; copy.append(link);}
+  if(item.kind==='link') {const link=document.createElement('a'); link.href=item.url; const arrow=document.createElement('span'); arrow.className='icon-arrow'; arrow.setAttribute('aria-hidden','true'); link.append('Explore this work ', arrow); link.target='_blank'; link.rel='noopener noreferrer'; copy.append(link);}
   article.append(copy); return article;
 }
 function renderMedia() {
