@@ -36,6 +36,7 @@ import {
   Music2,
   Clapperboard,
   MapPinned,
+  Scale,
 } from "lucide-react";
 
 export interface HQNavItem {
@@ -60,6 +61,7 @@ export const HQ_NAV_ITEMS: HQNavItem[] = [
   { label: "Executive Dashboard", path: "/hq", icon: LayoutDashboard, section: "Command" },
   { label: "Founder Command Center", path: "/hq/founder", icon: Briefcase, section: "Command", badge: "New" },
   { label: "Founder Workspace", path: "/hq/founder-workspace", icon: Sparkles, section: "Command", badge: "AO" },
+  { label: "Intellectual Property", path: "/hq/intellectual-property", icon: Scale, section: "Command", badge: "℠" },
   { label: "AURA AI Command Center", path: "/hq/aura", icon: Sparkles, section: "Command" },
   { label: "AURA MUSIC", path: "/hq/aura-music", icon: Music2, section: "Command", badge: "Live" },
   { label: "AURA Resolve", path: "/hq/aura-resolve", icon: Clapperboard, section: "Command", badge: "Bridge" },

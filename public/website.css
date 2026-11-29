@@ -26,6 +26,9 @@
   background:#050505;
 }
 .site-brand strong{display:block;letter-spacing:.2em;font-size:18px;line-height:1.2;color:#f6e7bc}
+.service-mark{letter-spacing:0;font-size:.65em;vertical-align:super;margin-left:.15em}
+.trademark-verify{grid-column:1/-1;color:var(--muted);font-size:12px;line-height:1.5;margin-top:1rem}
+.trademark-verify a{color:#f6e7bc}
 .site-brand small{display:block;color:var(--muted);font-size:8px;line-height:1.45;margin-top:3px}
 .site-header nav{display:flex;align-items:center;flex-wrap:wrap;gap:4px 14px;justify-content:flex-end;flex:1}
 .site-header nav a{

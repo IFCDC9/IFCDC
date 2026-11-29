@@ -130,6 +130,7 @@ export type Permission =
   | "hq.intake.department"
   | "hq.intake.clinical"
   | "hq.intake.medical"
+  | "hq.ip"
   | "app.barbers"
   | "app.music"
   | "app.radio"
@@ -143,7 +144,7 @@ export const ROLE_PERMISSIONS: Record<EnterpriseRole, Permission[]> = {
     "hq.executive", "hq.hr", "hq.hr.manage", "hq.hr.approve", "hq.hr.self", "hq.payroll", "hq.grants", "hq.grants.manage",
     "hq.finance", "hq.finance.manage", "hq.donations", "hq.programs", "hq.clients", "hq.clients.manage", "hq.software", "hq.aura",
     "hq.analytics", "hq.notifications", "hq.settings", "hq.settings.manage", "hq.documents",
-    "hq.intake", "hq.intake.department", "hq.intake.clinical", "hq.intake.medical",
+    "hq.intake", "hq.intake.department", "hq.intake.clinical", "hq.intake.medical", "hq.ip",
     "app.barbers", "app.music", "app.radio", "app.tapis", "app.inclusive", "app.swiftware", "app.cryptocoin",
   ],
   executive: [
@@ -269,6 +270,7 @@ export const ROUTE_PERMISSIONS: Record<string, Permission> = {
   "/hq/donations": "hq.donations",
   "/hq/programs": "hq.programs",
   "/hq/detroit": "hq.programs",
+  "/hq/intellectual-property": "hq.ip",
   "/hq/clients": "hq.clients",
   "/hq/housing": "hq.programs",
   "/hq/scholarships": "hq.programs",

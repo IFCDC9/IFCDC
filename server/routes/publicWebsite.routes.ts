@@ -15,6 +15,11 @@ export function publicWebsiteRouter(libraryOptions: {fetchImpl?: typeof fetch} =
   router.get('/creative-library/themes',handle(async(_req,res)=>res.set('Cache-Control','public, max-age=3600').json(await creativeCatalog())));
   router.get('/creative-library/search',handle(async(req,res)=>res.json(await searchLibrary(req.query.topic,Number(req.query.offset||0),req.ip||'unknown',req.query.q||''))));
   router.get('/creative-library/assets/:id',handle(async(req,res)=>{await websiteLimit(req.ip||'unknown','read',180);return res.json({asset:await inspirationAsset(req.params.id)});}));
+  router.get('/trademark', handle(async (req,res) => {
+    await websiteLimit(req.ip || 'unknown', 'read', 180);
+    const { getPublicTrademarkMark } = await import('../hq/intellectualPropertyEngine');
+    return res.json(await getPublicTrademarkMark());
+  }));
   router.get('/content', handle(async (req,res) => {
     await websiteLimit(req.ip || 'unknown', 'read', 180);
     return res.json({ items: await (await websiteDb()).all('SELECT id,kind,section,title,description,url FROM ifcdc_website_content WHERE published = 1 ORDER BY updated_at DESC LIMIT 60') });

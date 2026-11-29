@@ -21,6 +21,7 @@ const MODULE_ROUTES: { keywords: string[]; path: string; label: string }[] = [
   { keywords: ["software", "barbers", "application", "app division"], path: "/hq/software", label: "Software Division" },
   { keywords: ["calendar", "event", "schedule meeting"], path: "/hq/calendar", label: "Organization Calendar" },
   { keywords: ["notification", "alert"], path: "/hq/notifications", label: "Notifications" },
+  { keywords: ["intellectual property", "trademark", "uspto", "tsdr", "service mark", "ifcdc sm"], path: "/hq/intellectual-property", label: "Intellectual Property Center" },
   { keywords: ["setting", "settings", "organization config"], path: "/hq/settings", label: "Organization Settings" },
 ];
 

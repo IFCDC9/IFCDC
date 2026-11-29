@@ -1,0 +1,302 @@
+import React, { useState } from "react";
+import { ExternalLink, RefreshCw, Scale, Shield } from "lucide-react";
+import HQLayout from "../../layouts/HQLayout";
+import { HqPanel } from "../../components/hq/HqPanel";
+import { StatusBadge } from "../../components/hq/StatusBadge";
+import { HqLoading } from "../../components/hq/HqLoading";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+type Dashboard = {
+  mark: {
+    wordMark: string;
+    serialNumber: string;
+    internationalClass: string;
+    website: string;
+    publicDisplay: string;
+    symbol: string;
+    founderApprovedRegisteredSymbol: boolean;
+    statusOverrideNote: string | null;
+  };
+  tsdr: {
+    connectivity: "unverified" | "live_read";
+    apiKeyConfigured: boolean;
+    lastLiveReadAt: string | null;
+    lastAttemptAt: string | null;
+    lastError: string | null;
+    parsed: {
+      statusText: string | null;
+      registrationNumber: string | null;
+      registrationDate: string | null;
+    };
+    publicTsdrUrl: string;
+    publicAssignmentUrl: string;
+  };
+  registeredSymbolGate: { ok: boolean; reason: string };
+  documents: Array<{ id: string; title: string; document_code: string | null; official_date: string | null }>;
+  deadlines: Array<{ id: string; label: string; due_at: string | null; notes: string | null }>;
+  evidence: Array<{
+    id: string;
+    url: string;
+    captured_at: string;
+    http_status: number | null;
+    sha256: string | null;
+    title_excerpt: string | null;
+    published: number;
+  }>;
+  forbidden: string[];
+};
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`/api/hq/intellectual-property${path}`, {
+    credentials: "include",
+    ...init,
+    headers: { "Content-Type": "application/json", ...init?.headers },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error((data as { error?: string }).error || "IP Center request failed");
+  return data as T;
+}
+
+const IntellectualPropertyCenterPage: React.FC = () => {
+  const client = useQueryClient();
+  const [message, setMessage] = useState("");
+  const [overrideNote, setOverrideNote] = useState("");
+  const [evidenceUrl, setEvidenceUrl] = useState("https://ifcdc.org/");
+  const [deadlineLabel, setDeadlineLabel] = useState("");
+  const [deadlineDue, setDeadlineDue] = useState("");
+
+  const query = useQuery({
+    queryKey: ["ip-center"],
+    queryFn: () => api<Dashboard>("/dashboard"),
+    staleTime: 30_000,
+    refetchInterval: false,
+  });
+
+  const applyDashboard = (data: { dashboard?: Dashboard; message?: string }) => {
+    if (data.dashboard) client.setQueryData(["ip-center"], data.dashboard);
+    setMessage(data.message || "");
+  };
+
+  const refresh = useMutation({
+    mutationFn: () => api<{ message: string; dashboard: Dashboard }>("/tsdr/refresh", { method: "POST", body: "{}" }),
+    onSuccess: applyDashboard,
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Refresh failed"),
+  });
+  const approve = useMutation({
+    mutationFn: () =>
+      api<{ message: string; dashboard: Dashboard }>("/symbol/approve-registered", {
+        method: "POST",
+        body: JSON.stringify({ confirm: true }),
+      }),
+    onSuccess: applyDashboard,
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Approval failed"),
+  });
+  const revoke = useMutation({
+    mutationFn: () => api<{ dashboard: Dashboard }>("/symbol/revoke-registered", { method: "POST", body: "{}" }),
+    onSuccess: (data) => applyDashboard({ ...data, message: "Public mark returned to ℠." }),
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Revoke failed"),
+  });
+  const override = useMutation({
+    mutationFn: () =>
+      api<{ message: string; dashboard: Dashboard }>("/status-override", {
+        method: "POST",
+        body: JSON.stringify({ note: overrideNote }),
+      }),
+    onSuccess: applyDashboard,
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Override failed"),
+  });
+  const evidence = useMutation({
+    mutationFn: () =>
+      api<{ message: string; dashboard: Dashboard }>("/evidence", {
+        method: "POST",
+        body: JSON.stringify({ url: evidenceUrl }),
+      }),
+    onSuccess: applyDashboard,
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Capture failed"),
+  });
+  const publish = useMutation({
+    mutationFn: (id: string) =>
+      api<{ message: string; dashboard: Dashboard }>(`/evidence/${id}/publish`, {
+        method: "POST",
+        body: JSON.stringify({ published: true }),
+      }),
+    onSuccess: applyDashboard,
+  });
+  const deadline = useMutation({
+    mutationFn: () =>
+      api<{ dashboard: Dashboard }>("/deadlines", {
+        method: "POST",
+        body: JSON.stringify({ label: deadlineLabel, dueAt: deadlineDue }),
+      }),
+    onSuccess: (data) => {
+      applyDashboard({ ...data, message: "Deadline recorded for Founder tracking." });
+      setDeadlineLabel("");
+      setDeadlineDue("");
+    },
+  });
+
+  const d = query.data;
+  const live = d?.tsdr.connectivity === "live_read";
+
+  return (
+    <HQLayout
+      title="Intellectual Property Management Center"
+      subtitle="Founder-exclusive desk — USPTO TSDR read-only · IFCDC℠ until registration + Founder approval"
+      auraModule="aura"
+    >
+      {query.isLoading && !d && <HqLoading message="Loading intellectual property desk…" />}
+      {query.isError && (
+        <p style={{ color: "var(--hq-danger)" }}>
+          {query.error instanceof Error ? query.error.message : "This desk is Founder-exclusive."}
+        </p>
+      )}
+      {message && <p className="hq-muted-text" style={{ marginBottom: "1rem" }}>{message}</p>}
+      {d && (
+        <>
+          <div className="hq-kpi-grid hq-fade-in" style={{ marginBottom: "1.25rem" }}>
+            <div className="hq-panel" style={{ padding: "1rem" }}>
+              <div className="hq-muted-text">Public mark</div>
+              <strong style={{ fontSize: "1.4rem" }}>{d.mark.publicDisplay}</strong>
+            </div>
+            <div className="hq-panel" style={{ padding: "1rem" }}>
+              <div className="hq-muted-text">TSDR connectivity</div>
+              <StatusBadge label={live ? "live read" : "unverified"} variant={live ? "success" : "warning"} />
+            </div>
+            <div className="hq-panel" style={{ padding: "1rem" }}>
+              <div className="hq-muted-text">Serial (not a registration)</div>
+              <strong>{d.mark.serialNumber}</strong>
+              <div className="hq-muted-text">Class {d.mark.internationalClass}</div>
+            </div>
+          </div>
+
+          <div className="hq-grid-2 hq-fade-in">
+            <HqPanel title="USPTO TSDR (read-only)" subtitle="Authorized casestatus GET only · no TEAS · no payments">
+              <p className="hq-muted-text">
+                API key: {d.tsdr.apiKeyConfigured ? "configured" : "missing"}. Last live read: {d.tsdr.lastLiveReadAt || "never"}.
+                Last attempt: {d.tsdr.lastAttemptAt || "never"}.
+              </p>
+              {!live && <p>{d.tsdr.lastError}</p>}
+              <p>TSDR-reported status: {d.tsdr.parsed.statusText || "not stated (unverified or absent from last payload)"}</p>
+              <p>Registration number: {d.tsdr.parsed.registrationNumber || "none on last live payload"}</p>
+              <p>Registration date: {d.tsdr.parsed.registrationDate || "none on last live payload"}</p>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.75rem" }}>
+                <button type="button" className="hq-btn hq-btn-primary hq-btn-sm" disabled={refresh.isPending} onClick={() => refresh.mutate()}>
+                  <RefreshCw size={14} /> Manual TSDR refresh
+                </button>
+                <a className="hq-btn hq-btn-secondary hq-btn-sm" href={d.tsdr.publicTsdrUrl} target="_blank" rel="noopener noreferrer">
+                  Official TSDR <ExternalLink size={14} />
+                </a>
+                <a className="hq-btn hq-btn-secondary hq-btn-sm" href={d.tsdr.publicAssignmentUrl} target="_blank" rel="noopener noreferrer">
+                  Assignment search <ExternalLink size={14} />
+                </a>
+              </div>
+            </HqPanel>
+
+            <HqPanel title="® symbol controls" subtitle="Default remains ℠ · serial is not registration">
+              <p>{d.registeredSymbolGate.reason}</p>
+              <p className="hq-muted-text">Founder approval on file: {d.mark.founderApprovedRegisteredSymbol ? "yes" : "no"}</p>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.75rem" }}>
+                <button type="button" className="hq-btn hq-btn-primary hq-btn-sm" disabled={approve.isPending} onClick={() => approve.mutate()}>
+                  <Scale size={14} /> Founder approve ®
+                </button>
+                <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={revoke.isPending} onClick={() => revoke.mutate()}>
+                  Return to ℠
+                </button>
+              </div>
+              <label className="hq-muted-text" style={{ display: "block", marginTop: "1rem" }}>
+                Status override note (does not mark Connected)
+                <textarea value={overrideNote} onChange={(e) => setOverrideNote(e.target.value)} rows={3} style={{ width: "100%", marginTop: "0.35rem" }} />
+              </label>
+              <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={override.isPending} onClick={() => override.mutate()}>
+                Save Founder override
+              </button>
+              {d.mark.statusOverrideNote && <p className="hq-muted-text">Current note: {d.mark.statusOverrideNote}</p>}
+            </HqPanel>
+
+            <HqPanel title="Official documents" subtitle="Metadata from TSDR casedocs read">
+              <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                {d.documents.map((doc) => (
+                  <li key={doc.id}>
+                    {doc.title} {doc.document_code ? `(${doc.document_code})` : ""} {doc.official_date || ""}
+                  </li>
+                ))}
+                {!d.documents.length && <li className="hq-muted-text">No document index stored until a live TSDR documents read succeeds.</li>}
+              </ul>
+            </HqPanel>
+
+            <HqPanel title="Deadlines" subtitle="Founder-tracked · not invented USPTO dates">
+              <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                {d.deadlines.map((item) => (
+                  <li key={item.id}>
+                    {item.label} {item.due_at ? `· ${item.due_at}` : ""}
+                  </li>
+                ))}
+                {!d.deadlines.length && <li className="hq-muted-text">No Founder-entered deadlines yet.</li>}
+              </ul>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.75rem" }}>
+                <input value={deadlineLabel} onChange={(e) => setDeadlineLabel(e.target.value)} placeholder="Deadline label" />
+                <input type="date" value={deadlineDue} onChange={(e) => setDeadlineDue(e.target.value)} />
+                <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={!deadlineLabel || deadline.isPending} onClick={() => deadline.mutate()}>
+                  Add
+                </button>
+              </div>
+            </HqPanel>
+
+            <HqPanel title="Use evidence archive" subtitle="Genuine ifcdc.org captures · URL + date + hash">
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
+                <input value={evidenceUrl} onChange={(e) => setEvidenceUrl(e.target.value)} style={{ minWidth: "16rem" }} />
+                <button type="button" className="hq-btn hq-btn-primary hq-btn-sm" disabled={evidence.isPending} onClick={() => evidence.mutate()}>
+                  Capture ifcdc.org
+                </button>
+              </div>
+              <table className="hq-table" style={{ marginTop: "0.75rem" }}>
+                <thead>
+                  <tr>
+                    <th>URL</th>
+                    <th>Captured</th>
+                    <th>HTTP</th>
+                    <th>Publish</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {d.evidence.map((row) => (
+                    <tr key={row.id}>
+                      <td>
+                        <a href={row.url} target="_blank" rel="noopener noreferrer">{row.url}</a>
+                        {row.title_excerpt ? <div className="hq-muted-text">{row.title_excerpt}</div> : null}
+                      </td>
+                      <td>{row.captured_at}</td>
+                      <td>{row.http_status ?? "—"}</td>
+                      <td>
+                        {row.published ? (
+                          "Published"
+                        ) : (
+                          <button type="button" className="hq-btn hq-btn-sm hq-btn-ghost" onClick={() => publish.mutate(row.id)}>
+                            Founder publish
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </HqPanel>
+
+            <HqPanel title="Forbidden from this desk" subtitle="Architecture freeze · no USPTO writes">
+              <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                {d.forbidden.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+              <p className="hq-muted-text" style={{ marginTop: "0.75rem" }}>
+                <Shield size={14} /> Website: {d.mark.website}. Notifications use existing @ifcdc/notifications. No new microservice.
+              </p>
+            </HqPanel>
+          </div>
+        </>
+      )}
+    </HQLayout>
+  );
+};
+
+export default IntellectualPropertyCenterPage;

@@ -93,6 +93,9 @@ export async function initializeHqModules(founder: FounderSeedConfig): Promise<v
   await ensureEnterpriseReadinessCertificationTables();
   const { ensureAutonomousOperationsTables } = await import("../hq/auraAutonomousOperations");
   await ensureAutonomousOperationsTables();
+  const { ensureIntellectualPropertyTables, startIntellectualPropertyScheduler } = await import("../hq/intellectualPropertyEngine");
+  await ensureIntellectualPropertyTables();
+  startIntellectualPropertyScheduler();
   // Deferred code index refresh (never blocks boot).
   setTimeout(() => {
     void import("../hq/auraCodeIndexEngine")

@@ -5,6 +5,7 @@
 export const HQ_NAV_AUDIT_PATHS = [
   "/hq",
   "/hq/founder",
+  "/hq/intellectual-property",
   "/hq/analytics",
   "/hq/reports",
   "/hq/calendar",
