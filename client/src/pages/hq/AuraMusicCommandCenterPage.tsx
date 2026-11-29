@@ -773,9 +773,12 @@ function ModuleStatusPanel({ modules }: { modules: NonNullable<AuraMusicCommandC
     { name: "Mastering Engine", ...modules.masteringEngine },
   ];
   const mastery = modules.abletonMastery;
-  const continuing =
-    mastery.fullAbletonCapabilityMasteryPercent ?? mastery.overallPercent;
+  const labPercent = mastery.labMatrixPercent ?? mastery.fullAbletonCapabilityMasteryPercent ?? mastery.overallPercent;
   const core = mastery.coreProductionReadiness || "PRODUCTION_READY";
+  const domains =
+    mastery.fullMasteryDomainsMastered != null
+      ? `${mastery.fullMasteryDomainsMastered}/${mastery.fullMasteryDomainsTotal ?? "?"}`
+      : "—";
   return (
     <HqPanel title="AURA module state" subtitle="Core readiness vs continuing Ableton capability">
       <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: "0.65rem" }}>
@@ -793,17 +796,19 @@ function ModuleStatusPanel({ modules }: { modules: NonNullable<AuraMusicCommandC
         <div className="hq-kpi-meta">Core Production Readiness</div>
         <div style={{ fontWeight: 700, fontSize: "1.1rem", color: "var(--hq-success, #3d9a6a)" }}>{core}</div>
         <div className="hq-kpi-meta" style={{ marginTop: "0.75rem" }}>
-          Full Ableton Capability Mastery (continuing)
+          Full Ableton Capability Mastery (eligible lab matrix)
         </div>
         <div style={{ fontWeight: 700, fontSize: "1.25rem", color: "var(--hq-gold)" }}>
-          {continuing != null ? `${continuing}%` : "—"}
+          {labPercent != null ? `${labPercent}%` : "—"}
         </div>
         <div className="hq-kpi-meta" style={{ marginTop: "0.35rem" }}>
-          Not the same as Core Ready · Advances via real projects · Lab matrix{" "}
-          {mastery.labMatrixPercent != null ? `${mastery.labMatrixPercent}%` : "—"} · Domains MASTERED{" "}
-          {mastery.fullMasteryDomainsMastered != null
-            ? `${mastery.fullMasteryDomainsMastered}/${mastery.fullMasteryDomainsTotal ?? "?"}`
-            : "—"}
+          Eligible MASTERED {domains}
+          {mastery.live10LimitedCount
+            ? ` · ${mastery.live10LimitedCount} Live 10 limitation (not in the 100% gate)`
+            : ""}
+          {mastery.layeredCloseoutPercent != null
+            ? ` · Layered/future closeout meter remains ${mastery.layeredCloseoutPercent}% (Live 11+ / historical 49.6)`
+            : ""}
         </div>
         <div className="hq-kpi-meta" style={{ marginTop: "0.35rem" }}>
           Level 7 {mastery.level7Complete ? "complete" : "in progress"} · Level 9 {mastery.level9Complete ? "complete" : "pending"}
@@ -1494,13 +1499,16 @@ function AbletonMasteryPanel({ onDone }: { onDone: () => void }) {
   const dash = (lastVal?.result as Record<string, any>) || mastery || {};
   const foundation = dash.foundationReadiness || {};
   const percent =
-    typeof dash.fullAbletonCapabilityMasteryPercent === "number"
-      ? dash.fullAbletonCapabilityMasteryPercent
-      : typeof foundation.fullAbletonCapabilityMasteryPercent === "number"
-        ? foundation.fullAbletonCapabilityMasteryPercent
-        : typeof dash.overallMasteryPercent === "number"
-          ? dash.overallMasteryPercent
-          : masteryQuery.data?.overallMasteryPercent ?? 49.6;
+    typeof dash.labMatrixMasteryPercent === "number"
+      ? dash.labMatrixMasteryPercent
+      : typeof masteryQuery.data?.labMatrixPercent === "number"
+        ? masteryQuery.data.labMatrixPercent
+        : typeof dash.fullAbletonCapabilityMasteryPercent === "number" &&
+            dash.fullAbletonCapabilityMasteryPercent >= 90
+          ? dash.fullAbletonCapabilityMasteryPercent
+          : typeof dash.overallMasteryPercent === "number" && dash.overallMasteryPercent >= 90
+            ? dash.overallMasteryPercent
+            : masteryQuery.data?.labMatrixPercent ?? masteryQuery.data?.overallMasteryPercent ?? null;
   const coreReady =
     dash.coreProductionReadiness || foundation.coreProductionReadiness || "PRODUCTION_READY";
   const levels = (dash.levels || dash.dashboard?.levels || {}) as Record<
@@ -1633,13 +1641,13 @@ function AbletonMasteryPanel({ onDone }: { onDone: () => void }) {
         <ServiceCard label="Core Production Readiness" value={String(coreReady)} meta="Cleared for normal production use" />
         <ServiceCard
           label="Full Ableton Capability Mastery"
-          value={`${percent}%`}
-          meta="Continuing — real projects advance this · not auto-set to 100%"
+          value={percent != null ? `${percent}%` : "—"}
+          meta="Eligible lab matrix (excludes Live 10 compatibility limitations). Not the historical 49.6% layered/future closeout meter."
         />
         <ServiceCard
           label="Full-mastery domains (MASTERED)"
           value={totalDomains ? `${masteredDomains}/${totalDomains}` : String(masteredDomains ?? "—")}
-          meta="Capability matrix domains with MASTERED status — not Core Ready"
+          meta="Eligible capabilities MASTERED / eligible total — Group Tracks is Live 10 limited, not counted here"
         />
         <ServiceCard label="Learning" value={String(counts.learning ?? "—")} />
         <ServiceCard

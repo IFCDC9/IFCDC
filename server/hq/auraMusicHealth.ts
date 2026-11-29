@@ -87,7 +87,16 @@ export interface AuraMusicCommandCenter {
     samplingMastery: { status: string; label: string; mastered?: string };
     vocalProductionGate: { status: string; label: string };
     masteringEngine: { status: string; label: string };
-    abletonMastery: { overallPercent: number | null; level9Complete: boolean; level7Complete: boolean };
+    abletonMastery: {
+      overallPercent: number | null;
+      level9Complete: boolean;
+      level7Complete: boolean;
+      labMatrixPercent?: number | null;
+      fullMasteryDomainsMastered?: number | null;
+      fullMasteryDomainsTotal?: number | null;
+      live10LimitedCount?: number | null;
+      layeredCloseoutPercent?: number | null;
+    };
   };
 }
 
@@ -220,6 +229,27 @@ function readJobs(): { current: AuraMusicJob | null; queue: AuraMusicJob[] } {
   return { current, queue };
 }
 
+/** Eligible lab mastery — LIVE_10_COMPATIBILITY_LIMITATION is excluded from the 100% gate. */
+export function computeLabMastery(caps: Array<{ status?: string }>): {
+  catalogTotal: number;
+  mastered: number;
+  eligibleTotal: number;
+  live10Limited: number;
+  labMatrixPercent: number | null;
+} {
+  const catalogTotal = caps.length;
+  const live10Limited = caps.filter((c) => c.status === "LIVE_10_COMPATIBILITY_LIMITATION").length;
+  const eligible = caps.filter((c) => c.status !== "LIVE_10_COMPATIBILITY_LIMITATION");
+  const mastered = eligible.filter((c) => c.status === "MASTERED").length;
+  const eligibleTotal = eligible.length;
+  const labMatrixPercent = eligibleTotal
+    ? Math.round((mastered / eligibleTotal) * 1000) / 10
+    : catalogTotal
+      ? 0
+      : null;
+  return { catalogTotal, mastered, eligibleTotal, live10Limited, labMatrixPercent };
+}
+
 function readMasterySnapshot() {
   const masteryRoot = join(MUSIC_ROOT, "mastery");
   const read = (name: string) => readJsonFile<Record<string, unknown>>(join(masteryRoot, name));
@@ -239,8 +269,8 @@ function readMasterySnapshot() {
   );
 
   const foundation = readJsonFile<Record<string, unknown>>(join(masteryRoot, "foundation-readiness.json"));
-  // Prefer preserved continuing meter (49.6) — never silently replace with lab 100%
-  const continuing =
+  // Layered/future closeout meter (historical 49.6) — not the lab catalog.
+  const layeredCloseoutPercent =
     typeof foundation?.fullAbletonCapabilityMasteryPercent === "number"
       ? (foundation.fullAbletonCapabilityMasteryPercent as number)
       : 49.6;
@@ -248,13 +278,13 @@ function readMasterySnapshot() {
   let labMatrixPercent: number | null = null;
   let fullMasteryDomainsMastered: number | null = null;
   let fullMasteryDomainsTotal: number | null = null;
+  let live10LimitedCount: number | null = null;
   if (matrix?.capabilities && Array.isArray(matrix.capabilities)) {
-    const caps = matrix.capabilities as Array<{ status?: string }>;
-    fullMasteryDomainsTotal = caps.length;
-    fullMasteryDomainsMastered = caps.filter((c) => c.status === "MASTERED").length;
-    labMatrixPercent = caps.length
-      ? Math.round((fullMasteryDomainsMastered / caps.length) * 1000) / 10
-      : null;
+    const lab = computeLabMastery(matrix.capabilities as Array<{ status?: string }>);
+    fullMasteryDomainsTotal = lab.eligibleTotal;
+    fullMasteryDomainsMastered = lab.mastered;
+    labMatrixPercent = lab.labMatrixPercent;
+    live10LimitedCount = lab.live10Limited;
   }
 
   const seratoStatus = readJsonFile<Record<string, unknown>>(
@@ -272,12 +302,14 @@ function readMasterySnapshot() {
   const crates = liveSerato?.crates || [];
 
   return {
-    overallPercent: continuing,
-    fullAbletonCapabilityMasteryPercent: continuing,
+    overallPercent: labMatrixPercent,
+    fullAbletonCapabilityMasteryPercent: labMatrixPercent,
+    layeredCloseoutPercent,
     labMatrixPercent,
     coreProductionReadiness: (foundation?.coreProductionReadiness as string) || "PRODUCTION_READY",
     fullMasteryDomainsMastered,
     fullMasteryDomainsTotal,
+    live10LimitedCount,
     level7Complete,
     level9Complete,
     level10Complete,
@@ -360,6 +392,8 @@ function moduleBlock(remote?: {
     labMatrixPercent: local.labMatrixPercent,
     fullMasteryDomainsMastered: local.fullMasteryDomainsMastered,
     fullMasteryDomainsTotal: local.fullMasteryDomainsTotal,
+    live10LimitedCount: local.live10LimitedCount ?? null,
+    layeredCloseoutPercent: local.layeredCloseoutPercent ?? null,
     auraDjSerato,
   };
   return {
@@ -392,6 +426,8 @@ function moduleBlock(remote?: {
       labMatrixPercent: m.labMatrixPercent ?? null,
       fullMasteryDomainsMastered: m.fullMasteryDomainsMastered ?? null,
       fullMasteryDomainsTotal: m.fullMasteryDomainsTotal ?? null,
+      live10LimitedCount: m.live10LimitedCount ?? null,
+      layeredCloseoutPercent: m.layeredCloseoutPercent ?? null,
     },
     auraDjSerato: m.auraDjSerato || null,
   };
@@ -574,6 +610,11 @@ function fromRemoteNodeSnapshot(snap: {
     masterySnapshot?: {
       overallPercent?: number | null;
       fullAbletonCapabilityMasteryPercent?: number | null;
+      labMatrixPercent?: number | null;
+      fullMasteryDomainsMastered?: number | null;
+      fullMasteryDomainsTotal?: number | null;
+      live10LimitedCount?: number | null;
+      layeredCloseoutPercent?: number | null;
       level7Complete?: boolean;
       level9Complete?: boolean;
       vocalComplete?: boolean;
@@ -597,6 +638,8 @@ function fromRemoteNodeSnapshot(snap: {
   const remoteMastery = {
     ...(hb.masterySnapshot || {}),
     overallPercent:
+      hb.masterySnapshot?.labMatrixPercent ??
+      hb.modules?.abletonMastery?.labMatrixPercent ??
       hb.masterySnapshot?.fullAbletonCapabilityMasteryPercent ??
       hb.masterySnapshot?.overallPercent ??
       hb.modules?.abletonMastery?.overallPercent ??
