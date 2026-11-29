@@ -111,7 +111,7 @@ function paymentAvailability(ready) {
     const status = byId(`${kind}-availability`); status.replaceChildren();
     if (ready) { status.textContent = kind === 'donation' ? 'Secure one-time checkout · choose an amount to begin.' : 'Monthly support · your amount, your choice.'; continue; }
     status.append(document.createTextNode('Online payments are not open yet. You can explore amounts. '));
-    const contact = document.createElement('a'); contact.href = 'mailto:service@ifcdc.org'; contact.textContent = 'Contact IFCDC for updates ↗'; status.append(contact);
+    const contact = document.createElement('a'); contact.href = 'mailto:service@ifcdc.org'; contact.textContent = 'Contact IFCDC for updates'; status.append(contact);
     byId(`${kind}-start`).textContent = 'Online payments coming soon';
     byId(`${kind}-start`).setAttribute('aria-describedby', `${kind}-availability`);
   }
