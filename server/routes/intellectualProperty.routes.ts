@@ -5,6 +5,7 @@ import {
   approveRegisteredSymbol,
   captureWebsiteEvidence,
   getIntellectualPropertyDashboard,
+  importFounderOfficialDocument,
   probeOdpConnection,
   probeTsdrConnection,
   publishEvidence,
@@ -39,16 +40,40 @@ router.post("/tsdr/refresh", async (req, res) => {
   res.json({ ...result, dashboard: await getIntellectualPropertyDashboard() });
 });
 
+function connectionTestBlocked(message: string): boolean {
+  return /in flight|cooldown/i.test(message);
+}
+
 router.post("/tsdr/test", async (req, res) => {
   if (!founderRequired(req, res)) return;
-  const result = await probeTsdrConnection({ actorEmail: req.hqUser?.email || null });
-  res.json({ ...result, dashboard: await getIntellectualPropertyDashboard() });
+  const result = await probeTsdrConnection({ actorEmail: req.hqUser?.email || null, enforceGuards: true });
+  res.status(connectionTestBlocked(result.message) ? 429 : 200).json({
+    ...result,
+    dashboard: await getIntellectualPropertyDashboard(),
+  });
 });
 
 router.post("/odp/test", async (req, res) => {
   if (!founderRequired(req, res)) return;
-  const result = await probeOdpConnection({ actorEmail: req.hqUser?.email || null, source: "connection_test" });
-  res.json({ ...result, dashboard: await getIntellectualPropertyDashboard() });
+  const result = await probeOdpConnection({
+    actorEmail: req.hqUser?.email || null,
+    source: "connection_test",
+    enforceGuards: true,
+  });
+  res.status(connectionTestBlocked(result.message) ? 429 : 200).json({
+    ...result,
+    dashboard: await getIntellectualPropertyDashboard(),
+  });
+});
+
+router.post("/documents/import", async (req, res) => {
+  if (!founderRequired(req, res)) return;
+  const result = await importFounderOfficialDocument({
+    actorEmail: req.hqUser!.email,
+    fileName: String(req.body?.fileName ?? ""),
+    base64: String(req.body?.base64 ?? ""),
+  });
+  res.status(result.ok ? 201 : 400).json({ ...result, dashboard: await getIntellectualPropertyDashboard() });
 });
 
 router.post("/symbol/approve-registered", async (req, res) => {

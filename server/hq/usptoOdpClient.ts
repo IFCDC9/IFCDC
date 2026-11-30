@@ -2,7 +2,11 @@
  * USPTO Open Data Portal — Trademark Decisions and Proceedings (read-only).
  * Separate credential and host from TSDR. Never TEAS, payments, or record mutation.
  */
-import { USPTO_ODP_API_ORIGIN, USPTO_ODP_TMD_SEARCH_PATH } from "../../shared/ifcdcIntellectualProperty";
+import {
+  USPTO_ODP_API_ORIGIN,
+  USPTO_ODP_TMD_SEARCH_PATH,
+  fingerprintOdpDecisions,
+} from "../../shared/ifcdcIntellectualProperty";
 
 export type OdpReadResult = {
   ok: boolean;
@@ -72,10 +76,7 @@ export async function fetchOdpTrademarkDecisions(): Promise<OdpReadResult> {
     }
     const json = (await response.json()) as { count?: number; patentFileWrapperDataBag?: unknown; trademarkDecisionBag?: unknown };
     const count = typeof json.count === "number" ? json.count : null;
-    const fingerprint = JSON.stringify({
-      count,
-      keys: json && typeof json === "object" ? Object.keys(json).sort() : [],
-    }).slice(0, 2000);
+    const fingerprint = fingerprintOdpDecisions(json).slice(0, 8000);
     return {
       ok: true,
       connectivity: "live_read",

@@ -53,6 +53,15 @@ type Dashboard = {
     dueAt: string | null;
     source: string | null;
     noticeOfAllowanceDate: string | null;
+    noticeOfAllowanceAuthority?: string;
+    dueAtAuthority?: string;
+    grantedExtensionCount?: number;
+    formula?: string;
+    initialCalculatedDue?: string;
+    confirmedNoaDefault?: string;
+    recommendation?: string;
+    recommendationAuthority?: string;
+    ituFormsUrl?: string;
     alertWindows: number[];
     officialDocumentBundleStored: boolean;
     officialDocumentBundleVerification?: string;
@@ -60,7 +69,14 @@ type Dashboard = {
     officialDocumentBytes?: number | null;
   };
   registeredSymbolGate: { ok: boolean; reason: string };
-  documents: Array<{ id: string; title: string; document_code: string | null; official_date: string | null }>;
+  documents: Array<{
+    id: string;
+    title: string;
+    document_code: string | null;
+    official_date: string | null;
+    source?: string;
+    original_filename?: string | null;
+  }>;
   deadlines: Array<{ id: string; label: string; due_at: string | null; notes: string | null }>;
   evidence: Array<{
     id: string;
@@ -92,6 +108,7 @@ const IntellectualPropertyCenterPage: React.FC = () => {
   const [evidenceUrl, setEvidenceUrl] = useState("https://ifcdc.org/programs");
   const [deadlineLabel, setDeadlineLabel] = useState("");
   const [deadlineDue, setDeadlineDue] = useState("");
+  const [importName, setImportName] = useState("");
 
   const query = useQuery({
     queryKey: ["ip-center"],
@@ -159,6 +176,15 @@ const IntellectualPropertyCenterPage: React.FC = () => {
         body: JSON.stringify({ published: true }),
       }),
     onSuccess: applyDashboard,
+  });
+  const importDoc = useMutation({
+    mutationFn: (body: { fileName: string; base64: string }) =>
+      api<{ message: string; dashboard: Dashboard }>("/documents/import", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    onSuccess: applyDashboard,
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Import failed"),
   });
   const deadline = useMutation({
     mutationFn: () =>
@@ -257,7 +283,7 @@ const IntellectualPropertyCenterPage: React.FC = () => {
               {d.mark.statusOverrideNote && <p className="hq-muted-text">Current note: {d.mark.statusOverrideNote}</p>}
             </HqPanel>
 
-            <HqPanel title="Official documents" subtitle="TSDR casedocs metadata · NOA PDF only if live TSDR document GET succeeds">
+            <HqPanel title="Official documents" subtitle="TSDR casedocs metadata · Founder-only manual import while TSDR API is unavailable">
               <p className="hq-muted-text">
                 Official document bundle: {d.souDeadline?.officialDocumentBundleStored ? "stored under HQ data/ip/99748115" : "unverified"}.
                 Verification: {d.souDeadline?.officialDocumentBundleVerification || "unverified"}.
@@ -265,13 +291,40 @@ const IntellectualPropertyCenterPage: React.FC = () => {
                   ? ` SHA-256 ${d.souDeadline.officialDocumentSha256.slice(0, 12)}… (${d.souDeadline.officialDocumentBytes ?? 0} bytes).`
                   : " XML/metadata may exist while the PDF GET remains unverified."}
               </p>
+              <p className="hq-muted-text">
+                Founder import records source=manual_founder_import with capture date, original filename, SHA-256, and size. PDF/XML magic-byte checks only — no virus-scan service is wired in HQ. Does not fabricate first use.
+              </p>
+              <label className="hq-muted-text" style={{ display: "block", marginTop: "0.75rem" }}>
+                Import official USPTO PDF or XML
+                <input
+                  type="file"
+                  accept=".pdf,.xml,application/pdf,text/xml,application/xml"
+                  style={{ display: "block", marginTop: "0.35rem" }}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      const raw = String(reader.result ?? "");
+                      const base64 = raw.includes(",") ? raw.split(",")[1] : raw;
+                      setImportName(file.name);
+                      importDoc.mutate({ fileName: file.name, base64 });
+                    };
+                    reader.readAsDataURL(file);
+                    event.target.value = "";
+                  }}
+                />
+              </label>
+              {importName && <p className="hq-muted-text">Last selected: {importName}</p>}
               <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
                 {d.documents.map((doc) => (
                   <li key={doc.id}>
-                    {doc.title} {doc.document_code ? `(${doc.document_code})` : ""} {doc.official_date || ""}
+                    {doc.title} {doc.document_code ? `(${doc.document_code})` : ""} {doc.official_date || ""}{" "}
+                    {doc.source === "manual_founder_import" ? "· Founder import" : ""}{" "}
+                    {doc.original_filename ? `· ${doc.original_filename}` : ""}
                   </li>
                 ))}
-                {!d.documents.length && <li className="hq-muted-text">No document index stored until a live TSDR documents read succeeds. Use the public TSDR Documents tab while unverified.</li>}
+                {!d.documents.length && <li className="hq-muted-text">No document index stored until a live TSDR documents read succeeds. Use the public TSDR Documents tab while unverified, or Founder-import an official PDF/XML.</li>}
               </ul>
             </HqPanel>
 
@@ -296,13 +349,27 @@ const IntellectualPropertyCenterPage: React.FC = () => {
               </div>
             </HqPanel>
 
-            <HqPanel title="Deadlines" subtitle="SOU/extension from live TSDR NOA date · 30/14/7 AURA alerts">
+            <HqPanel title="Deadlines" subtitle="Confirmed USPTO facts vs calculated TMEP windows vs recommendations">
               <p>
-                Verified SOU or Extension due: {d.souDeadline?.dueAt || "unverified"}.
-                Source: {d.souDeadline?.source || "none"}.
-                NOA date on last live payload: {d.souDeadline?.noticeOfAllowanceDate || "not in payload"}.
+                <strong>Confirmed USPTO:</strong> Notice of Allowance date {d.souDeadline?.noticeOfAllowanceDate || "not on last live TSDR payload"} ({d.souDeadline?.noticeOfAllowanceAuthority || "unverified"}).
               </p>
-              <p className="hq-muted-text">Alert windows: {(d.souDeadline?.alertWindows || [30, 14, 7]).join(", ")} days before a TSDR-verified due date. Founder-entered rows below are tracking notes only.</p>
+              <p>
+                <strong>Calculated deadline:</strong> SOU or extension window {d.souDeadline?.dueAt || "unverified"} ({d.souDeadline?.dueAtAuthority || "unverified"}).
+                Granted extensions counted: {d.souDeadline?.grantedExtensionCount ?? 0}. Source: {d.souDeadline?.source || "none"}.
+              </p>
+              <p className="hq-muted-text">
+                Recorded official NOA {d.souDeadline?.confirmedNoaDefault} → initial calculated due {d.souDeadline?.initialCalculatedDue} with zero extensions (TMEP 1108.01). Calculated dates are not USPTO-stated filing-requirement text unless the TSDR payload includes that due date.
+              </p>
+              <p className="hq-muted-text">{d.souDeadline?.formula}</p>
+              <p>
+                <strong>Recommendation:</strong> {d.souDeadline?.recommendation} ({d.souDeadline?.recommendationAuthority || "recommendation"}).
+              </p>
+              {d.souDeadline?.ituFormsUrl && (
+                <p className="hq-muted-text">
+                  <a href={d.souDeadline.ituFormsUrl} target="_blank" rel="noopener noreferrer">USPTO Intent-to-Use forms</a>
+                </p>
+              )}
+              <p className="hq-muted-text">Alert windows: {(d.souDeadline?.alertWindows || [30, 14, 7]).join(", ")} days before a calculated due date from a live TSDR NOA. Founder-entered rows below are tracking notes only.</p>
               <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
                 {d.deadlines.map((item) => (
                   <li key={item.id}>

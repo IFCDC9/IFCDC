@@ -17,8 +17,8 @@
 | Services | Academic mentoring services for charitable purposes. | TSDR Goods and Services |
 | Application filing | Apr. 07, 2026 | TSDR |
 | Publication | Aug. 18, 2026 | TSDR |
-| Notice of Allowance date | Oct. 13, 2026 | TSDR Status + Documents tab |
-| SOU or Extension due | Apr. 13, 2027 | Six calendar months after TSDR NOA date (not Founder calculation alone) |
+| Notice of Allowance date | Oct. 13, 2026 | **Confirmed USPTO** fact (TSDR Status + Documents tab) |
+| Initial SOU or Extension due | Apr. 13, 2027 | **Calculated deadline** from confirmed NOA + 6 months with zero granted extensions (TMEP 1108.01 / 37 C.F.R. §2.89). Not USPTO-stated requirement text unless TSDR includes that due date. Later extensions: `NOA + 6 months × (1 + granted_extension_count)` measured from the **original** NOA date, never rebased from an extension filing or grant date. Official: https://www.uspto.gov/trademarks/apply/intent-use-itu-forms |
 
 Continue **IFCDC℠** until federal registration is issued **and** Founder approves ®. Serial is not a registration number.
 
@@ -59,7 +59,9 @@ Public TSDR: [serial 99748115](https://tsdr.uspto.gov/#caseNumber=99748115&caseS
 
 ## Alerts
 
-AURA / `@ifcdc/notifications` Founder alerts at **30, 14, and 7 days** before a due date stored from a **live TSDR payload** (NOA + six calendar months, or extension date + six months). Unique HQ row per deadline + window + due date. If email send fails, the marker is **not** kept (retry-safe). SOU filed, registration, or abandonment on official TSDR cancels the clock and obsolete markers. No new microservice.
+AURA / `@ifcdc/notifications` Founder alerts at **30, 14, and 7 days** before a **calculated** due date stored from a live TSDR NOA (TMEP 1108.01). Delivery is **per channel** (in-app vs email): an email failure does not duplicate in-app rows; email is retried independently. HQ/AURA labels distinguish **confirmed USPTO** facts, **calculated deadlines**, **recommendations**, and **unverified**. SOU filed, registration, or abandonment on official TSDR cancels the clock. Founder-only manual PDF/XML import into `data/ip/99748115/` (gitignored, 0700) while TSDR GET is unavailable — source=`manual_founder_import`, hash/type checks, no fabricated first use. No new microservice.
+
+ODP Trademark Decisions and Proceedings path (official catalog fetched 2026-11-30): [Search](https://data.uspto.gov/apis/trademark-decisions/search) → `GET https://api.uspto.gov/api/v1/trademark/decision-proceeding/search`. Meaningful-event fingerprints use document identifiers, action dates, document types, and content — not record counts alone. Founder **Test TSDR** / **Test ODP** reject overlapping in-flight probes and apply a 60s cooldown per connector.
 
 ## Architecture freeze
 
