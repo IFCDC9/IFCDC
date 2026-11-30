@@ -4,6 +4,7 @@
  */
 import {
   USPTO_TSDR_API_ORIGIN,
+  USPTO_TSDR_DOCS_PDF_PATH,
   USPTO_TSDR_DOCS_XML_PATH,
   USPTO_TSDR_STATUS_JSON_PATH,
   classifyTsdrHttpFailure,
@@ -22,7 +23,8 @@ export type TsdrReadResult = {
 const TSDR_TIMEOUT_MS = 12_000;
 
 function apiKey(): string {
-  return (process.env.USPTO_TSDR_API_KEY || process.env.USPTO_API_KEY || "").trim();
+  // TSDR key only. ODP X-API-KEY credentials are not interchangeable.
+  return (process.env.USPTO_TSDR_API_KEY || "").trim();
 }
 
 export function tsdrKeyConfigured(): boolean {
@@ -117,6 +119,94 @@ export async function fetchTsdrCaseStatus(): Promise<TsdrReadResult> {
 
 export async function fetchTsdrDocumentIndex(): Promise<TsdrReadResult> {
   return tsdrGet(USPTO_TSDR_DOCS_XML_PATH, "application/xml, text/xml");
+}
+
+export async function fetchTsdrDocumentBundlePdf(): Promise<TsdrReadResult & { bytes: Buffer | null; contentType: string | null }> {
+  const fetchedAt = new Date().toISOString();
+  const key = apiKey();
+  if (!key) {
+    return {
+      ok: false,
+      connectivity: "unverified",
+      httpStatus: null,
+      latencyMs: 0,
+      error: "USPTO_TSDR_API_KEY is not configured — document retrieval unverified.",
+      payload: null,
+      fetchedAt,
+      bytes: null,
+      contentType: null,
+    };
+  }
+  const started = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TSDR_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${USPTO_TSDR_API_ORIGIN}${USPTO_TSDR_DOCS_PDF_PATH}`, {
+      method: "GET",
+      redirect: "error",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/pdf",
+        "USPTO-API-KEY": key,
+      },
+    });
+    const latencyMs = Date.now() - started;
+    if (!response.ok) {
+      return {
+        ok: false,
+        connectivity: "unverified",
+        httpStatus: response.status,
+        latencyMs,
+        error: classifyTsdrHttpFailure(response.status, false),
+        payload: null,
+        fetchedAt,
+        bytes: null,
+        contentType: response.headers.get("content-type"),
+      };
+    }
+    const buffer = Buffer.from(await response.arrayBuffer());
+    const contentType = response.headers.get("content-type") || "";
+    const looksPdf = contentType.includes("pdf") || buffer.subarray(0, 5).toString("utf8") === "%PDF-";
+    if (!looksPdf) {
+      return {
+        ok: false,
+        connectivity: "unverified",
+        httpStatus: response.status,
+        latencyMs,
+        error: "TSDR document bundle was not a PDF — status unverified.",
+        payload: null,
+        fetchedAt,
+        bytes: null,
+        contentType,
+      };
+    }
+    return {
+      ok: true,
+      connectivity: "live_read",
+      httpStatus: response.status,
+      latencyMs,
+      error: null,
+      payload: null,
+      fetchedAt,
+      bytes: buffer,
+      contentType,
+    };
+  } catch (error) {
+    const timeout = error instanceof Error && error.name === "AbortError";
+    return {
+      ok: false,
+      connectivity: "unverified",
+      httpStatus: null,
+      latencyMs: Date.now() - started,
+      error: classifyTsdrHttpFailure(null, timeout),
+      payload: null,
+      fetchedAt,
+      bytes: null,
+      contentType: null,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function parseDocumentIndexXml(xml: string): Array<{ title: string; date: string | null; code: string | null }> {

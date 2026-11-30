@@ -16,11 +16,57 @@ export const USPTO_TSDR_PUBLIC_URL =
 export const USPTO_ASSIGNMENT_PUBLIC_URL =
   "https://assignment.uspto.gov/trademark/index.html#/trademark/search/resultFilter?searchInput=99748115&searchType=SERIAL_NUMBER";
 
-/** Authorized read-only TSDR API (casestatus). */
+/** Authorized read-only TSDR API (casestatus / casedocs). Separate from ODP. */
 export const USPTO_TSDR_API_ORIGIN = "https://tsdrapi.uspto.gov";
 
 export const USPTO_TSDR_STATUS_JSON_PATH = `/ts/cd/casestatus/sn${IFCDC_TRADEMARK_SERIAL}/info.json`;
 export const USPTO_TSDR_DOCS_XML_PATH = `/ts/cd/casedocs/bundle.xml?sn=${IFCDC_TRADEMARK_SERIAL}`;
+/** Official all-documents PDF (TSDR user guide). Rate-limited; Founder/manual + daily schedule only. */
+export const USPTO_TSDR_DOCS_PDF_PATH = `/ts/cd/casedocs/bundle.pdf?sn=${IFCDC_TRADEMARK_SERIAL}`;
+
+/**
+ * Official ODP Trademark Decisions and Proceedings search (fetched 2026-11-30):
+ * https://data.uspto.gov/apis/trademark-decisions/search
+ * Endpoint: GET/POST https://api.uspto.gov/api/v1/trademark/decision-proceeding/search
+ */
+export const USPTO_ODP_API_ORIGIN = "https://api.uspto.gov";
+export const USPTO_ODP_TMD_SEARCH_PATH = `/api/v1/trademark/decision-proceeding/search?q=serialNumber:${IFCDC_TRADEMARK_SERIAL}`;
+export const USPTO_ODP_TMD_PUBLIC_URL = "https://data.uspto.gov/apis/trademark-decisions/search";
+export const USPTO_ODP_MANAGE_KEY_URL = "https://data.uspto.gov/apis";
+/** USPTO Intent-to-Use forms (TMEP 1108.01 note: six-month periods from original NOA issue date). */
+export const USPTO_ITU_FORMS_URL = "https://www.uspto.gov/trademarks/apply/intent-use-itu-forms";
+
+/**
+ * Confirmed TSDR Notice of Allowance issue date for serial 99748115.
+ * Authority: confirmed USPTO fact (TSDR Status + Documents).
+ */
+export const IFCDC_NOA_DATE_CONFIRMED = "2026-10-13";
+/**
+ * Initial SOU or extension window end: NOA + 6 months with zero granted extensions.
+ * Authority: calculated_deadline from confirmed NOA (TMEP 1108.01 / 37 C.F.R. §2.89) — not USPTO-stated
+ * filing-requirement text unless a live TSDR payload includes that due date.
+ */
+export const IFCDC_INITIAL_SOU_OR_EXTENSION_DUE_CALCULATED = "2027-04-13";
+/** Statutory maximum SOU period: 36 months from original NOA (five six-month extensions). */
+export const SOU_MAX_EXTENSIONS = 5;
+export const CONNECTION_TEST_COOLDOWN_MS = 60_000;
+export const FOUNDER_IMPORT_MAX_BYTES = 15 * 1024 * 1024;
+/** Official TSDR key manager (still cited by live tsdrapi 401 body). MyUSPTO SPA; sign in first. */
+export const USPTO_TSDR_API_MANAGER_URL = "https://account.uspto.gov/api-manager/";
+export const USPTO_TSDR_FAQ_URL = "https://tsdr.uspto.gov/faqview";
+export const USPTO_TSDR_BULK_DATA_URL =
+  "https://www.uspto.gov/trademarks/apply/check-status-view-documents/trademark-bulk-data";
+export const USPTO_TSDR_KEY_GUIDE_PDF_URL =
+  "https://www.uspto.gov/sites/default/files/documents/tm-enterprise-api-user-guide-v2.pdf";
+export const USPTO_TSDR_HELP_EMAIL = "APIhelp@uspto.gov";
+
+export const SOU_OR_EXTENSION_DEADLINE_ID = "sou-or-extension-after-noa";
+export const DEADLINE_ALERT_WINDOWS_DAYS = [30, 14, 7] as const;
+
+export const GENUINE_EVIDENCE_URLS = [
+  "https://ifcdc.org/",
+  "https://ifcdc.org/programs",
+] as const;
 
 export const MIN_TSDR_MANUAL_REFRESH_MS = 60_000;
 export const MIN_TSDR_SCHEDULED_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -29,6 +75,10 @@ export const ALLOWED_EVIDENCE_HOSTS = ["ifcdc.org", "www.ifcdc.org"] as const;
 
 export type TsdrConnectivity = "unverified" | "live_read";
 export type PublicMarkSymbol = "℠" | "®";
+/** HQ/AURA labeling — never present calculated math as a USPTO-confirmed requirement. */
+export type IpFactAuthority = "confirmed_uspto" | "calculated_deadline" | "recommendation" | "unverified";
+/** How the NOA date was verified — imported PDFs/XML are never live TSDR API. */
+export type IpNoaVerificationMethod = "live_tsdr_api" | "manual_founder_verification" | "unverified";
 
 export type TrademarkSymbolGate = {
   serialNumber: string;
@@ -141,6 +191,13 @@ export function parseTsdrSnapshot(payload: unknown): {
   registrationDate: string | null;
   filingDate: string | null;
   classNumber: string | null;
+  goodsServices: string | null;
+  noticeOfAllowanceDate: string | null;
+  publicationDate: string | null;
+  statementOfUseDate: string | null;
+  extensionGrantedDate: string | null;
+  abandonmentDate: string | null;
+  grantedExtensionCount: number;
 } {
   const keys = (names: string[]) => walkFind(payload, names.map((n) => n.toLowerCase()));
   return {
@@ -152,17 +209,374 @@ export function parseTsdrSnapshot(payload: unknown): {
     registrationDate: keys(["registrationdate"]),
     filingDate: keys(["filingdate", "applicationdate"]),
     classNumber: keys(["internationalclass", "internationalclassnumber", "classnumber"]),
+    goodsServices: keys(["goodsservicesdescriptiontext", "goodsandservices", "descriptionofgoodsandservices"]),
+    noticeOfAllowanceDate: keys(["noticeofallowancedate", "noadate", "noticeofallowanceissuedate"]),
+    publicationDate: keys(["publicationdate", "officialgazettedate"]),
+    statementOfUseDate: keys([
+      "statementofusedate",
+      "soufileddate",
+      "dateofstatementofuse",
+      "statementofusefilingdate",
+    ]),
+    extensionGrantedDate: keys([
+      "extensionoftimegranteddate",
+      "extensiongranteddate",
+      "extenddate",
+    ]),
+    abandonmentDate: keys(["abandonmentdate", "abandonmentdateof", "dateabandoned"]),
+    grantedExtensionCount: countGrantedSouExtensions(payload),
   };
 }
 
-export function fingerprintTsdrChange(parsed: ReturnType<typeof parseTsdrSnapshot>): string {
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function walkNumeric(node: unknown, keys: string[]): number | null {
+  if (node == null) return null;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = walkNumeric(item, keys);
+      if (found != null) return found;
+    }
+    return null;
+  }
+  const rec = asRecord(node);
+  if (!rec) return null;
+  for (const key of Object.keys(rec)) {
+    if (keys.includes(key.toLowerCase())) {
+      const n = Number(extractPlain(rec[key]));
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+  }
+  for (const value of Object.values(rec)) {
+    const found = walkNumeric(value, keys);
+    if (found != null) return found;
+  }
+  return null;
+}
+
+/**
+ * Count granted SOU extensions from official TSDR events/fields.
+ * Dates of filing or grant are identifiers only — they do not rebase the six-month clock.
+ */
+function eventLooksLikeGrantedSouExtension(blob: string): boolean {
+  const text = blob.toLowerCase();
+  if (!/extension of time/.test(text) && !/\bsou extension\b/.test(text)) return false;
+  if (/\b(denied|abandoned|withdrawn|not granted)\b/.test(text)) return false;
+  const granted = /\b(granted|grant)\b/.test(text);
+  const filedOnly = /\b(filed|pending|submitted|requested|request for extension)\b/.test(text);
+  if (filedOnly && !granted) return false;
+  return granted;
+}
+
+export function countGrantedSouExtensions(payload: unknown): number {
+  const explicit = walkNumeric(payload, [
+    "grantedextensioncount",
+    "numberofextensionsgranted",
+    "extensionsgranted",
+  ]);
+  const grantIds = new Set<string>();
+  const visit = (node: unknown): void => {
+    if (node == null) return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    const rec = asRecord(node);
+    if (!rec) return;
+    const blob = Object.values(rec)
+      .map((v) => (typeof v === "string" || typeof v === "number" ? String(v) : ""))
+      .join(" ")
+      .toLowerCase();
+    if (eventLooksLikeGrantedSouExtension(blob)) {
+      const id =
+        extractPlain(rec.documentidentifier) ||
+        extractPlain(rec.id) ||
+        extractPlain(rec.eventcode) ||
+        extractPlain(rec.documentcode) ||
+        `${extractPlain(rec.date) || extractPlain(rec.officialdate) || ""}|${blob.slice(0, 80)}`;
+      grantIds.add(id);
+    }
+    for (const value of Object.values(rec)) visit(value);
+  };
+  visit(payload);
+  const fromEvents = grantIds.size;
+  const fromDate = walkFind(payload, [
+    "extensionoftimegranteddate",
+    "extensiongranteddate",
+    "extenddate",
+  ])
+    ? 1
+    : 0;
+  const n = Math.max(explicit ?? 0, fromEvents, fromDate);
+  return Math.max(0, Math.min(SOU_MAX_EXTENSIONS, Math.floor(n)));
+}
+
+/** Parse an official USPTO XML Notice of Allowance date. Never treats PDF bytes as live TSDR. */
+export function extractNoticeOfAllowanceDateFromOfficialXml(xml: string): string | null {
+  const text = String(xml ?? "");
+  const tagged = text.match(/<[^>]*noticeofallowancedate[^>]*>([^<]+)</i);
+  if (tagged?.[1]) return normalizeUsptoDate(tagged[1]);
+  const labeled = text.match(/notice of allowance[^0-9]{0,48}((?:19|20)\d{2}[-/]?\d{1,2}[-/]?\d{1,2})/i);
+  if (labeled?.[1]) return normalizeUsptoDate(labeled[1]);
+  return null;
+}
+
+/** Normalize USPTO date strings (YYYYMMDD, YYYY-MM-DD, Mon. DD, YYYY) to YYYY-MM-DD. */
+export function normalizeUsptoDate(value: string | null | undefined): string | null {
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  const compact = raw.replace(/\D/g, "");
+  if (compact.length >= 8) {
+    const y = Number(compact.slice(0, 4));
+    const m = Number(compact.slice(4, 6));
+    const d = Number(compact.slice(6, 8));
+    if (y >= 1900 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    }
+  }
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) return null;
+  const dt = new Date(parsed);
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+}
+
+/** Calendar-month add in UTC (NOA Oct 13, 2026 + 6 months → Apr 13, 2027). */
+export function addCalendarMonthsUtc(isoDate: string, months: number): string | null {
+  const normalized = normalizeUsptoDate(isoDate);
+  if (!normalized) return null;
+  const [y, m, d] = normalized.split("-").map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  date.setUTCMonth(date.getUTCMonth() + months);
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
+}
+
+/**
+ * TMEP §1108.01 / 37 C.F.R. §2.89: successive six-month periods measured from the original
+ * Notice of Allowance issue date, not from the date an extension is filed or granted.
+ * due = NOA + 6 months × (1 + granted_extension_count). Zero extensions → initial statutory window.
+ * Official: https://www.uspto.gov/trademarks/apply/intent-use-itu-forms
+ */
+export function statementOfUseOrExtensionDue(
+  noticeOfAllowanceDate: string | null | undefined,
+  grantedExtensionCount = 0,
+): string | null {
+  const count = Math.max(0, Math.min(SOU_MAX_EXTENSIONS, Math.floor(Number(grantedExtensionCount) || 0)));
+  return addCalendarMonthsUtc(String(noticeOfAllowanceDate ?? ""), 6 * (1 + count));
+}
+
+export function odpDecisionBag(payload: unknown): Array<Record<string, unknown>> {
+  const rec = asRecord(payload);
+  if (!rec) return [];
+  for (const key of Object.keys(rec)) {
+    const lower = key.toLowerCase();
+    if (
+      lower.includes("trademarkdecisionsdatabag") ||
+      lower === "trademarkdecisionbag" ||
+      lower === "trademarkdecisionsdatabag"
+    ) {
+      const bag = rec[key];
+      if (Array.isArray(bag)) return bag.map((item) => asRecord(item) || {}).filter((row) => Object.keys(row).length);
+    }
+  }
+  return [];
+}
+
+/**
+ * Meaningful ODP change detection: record identifiers, event dates, document types, and
+ * content fingerprints — not record counts alone.
+ */
+function fieldCI(row: Record<string, unknown>, names: string[]): string | null {
+  const want = new Set(names.map((n) => n.toLowerCase()));
+  for (const [key, value] of Object.entries(row)) {
+    if (want.has(key.toLowerCase())) {
+      const plain = extractPlain(value);
+      if (plain) return plain;
+    }
+  }
+  return null;
+}
+
+export function fingerprintOdpDecisions(payload: unknown): string {
+  const events = odpDecisionBag(payload).map((row) => {
+    const id =
+      fieldCI(row, ["documentIdentifier", "petitionNumber", "investigationNumber"]) || "";
+    const date = fieldCI(row, ["decisionActionDate", "lastModifiedDateTime"]) || "";
+    const type =
+      fieldCI(row, [
+        "documentTypeDescriptionText",
+        "proceedingTypeCategory",
+        "decisionProceedingCategory",
+      ]) || "";
+    const serial = fieldCI(row, ["serialNumber"]) || "";
+    const content = [
+      fieldCI(row, ["fileName"]),
+      fieldCI(row, ["fileSize"]),
+      fieldCI(row, ["ocrSearchText"])?.slice(0, 240),
+      fieldCI(row, ["markLiteralText"]),
+      fieldCI(row, ["fileDownloadURI"]),
+    ]
+      .map((v) => String(v ?? "").trim())
+      .join("~");
+    return [id, serial, date, type, content].join("|");
+  });
+  events.sort();
+  return events.join("\n");
+}
+
+export function fingerprintTsdrChange(
+  parsed: ReturnType<typeof parseTsdrSnapshot>,
+  extras?: { documentFingerprint?: string | null; odpFingerprint?: string | null },
+): string {
   return [
     parsed.statusText,
     parsed.statusCode,
     parsed.registrationNumber,
     parsed.registrationDate,
+    parsed.noticeOfAllowanceDate,
+    parsed.statementOfUseDate,
+    parsed.extensionGrantedDate,
+    String(parsed.grantedExtensionCount ?? 0),
+    parsed.abandonmentDate,
     parsed.serialNumber,
+    extras?.documentFingerprint ?? "",
+    extras?.odpFingerprint ?? "",
   ]
     .map((v) => String(v ?? "").trim())
     .join("|");
+}
+
+export function fingerprintDocumentList(
+  docs: Array<{ title: string; date: string | null; code: string | null }>,
+): string {
+  return docs
+    .map((d) => `${d.code || ""}|${d.date || ""}|${d.title}`)
+    .sort()
+    .join("\n");
+}
+
+function statusLooksAbandoned(parsed: ReturnType<typeof parseTsdrSnapshot>): boolean {
+  const blob = `${parsed.statusText || ""} ${parsed.statusCode || ""}`.toLowerCase();
+  return Boolean(parsed.abandonmentDate) || /\babandon/.test(blob);
+}
+
+function statusLooksRegistered(parsed: ReturnType<typeof parseTsdrSnapshot>, serial = IFCDC_TRADEMARK_SERIAL): boolean {
+  return Boolean(isRegistrationNumber(parsed.registrationNumber, serial) && parsed.registrationDate);
+}
+
+/** Recompute SOU/extension due date from last successful official payload. */
+export function reconcileSouOrExtensionDeadline(
+  parsed: ReturnType<typeof parseTsdrSnapshot>,
+  serial = IFCDC_TRADEMARK_SERIAL,
+  opts?: { verification?: IpNoaVerificationMethod },
+): {
+  active: boolean;
+  dueAt: string | null;
+  source: string;
+  reason: string;
+  grantedExtensionCount: number;
+  noticeOfAllowanceDate: string | null;
+  noticeOfAllowanceAuthority: IpFactAuthority;
+  noaVerificationMethod: IpNoaVerificationMethod;
+  dueAtAuthority: IpFactAuthority;
+  recommendation: string;
+  recommendationAuthority: IpFactAuthority;
+  formula: string;
+} {
+  const formula =
+    "TMEP 1108.01: due = original NOA date + 6 months × (1 + granted_extension_count). Periods are not rebased from extension filing or grant dates.";
+  const recommendation =
+    "Recommendation: file a Statement of Use or a request for extension of time before the calculated window expires. This HQ desk does not file or pay USPTO fees.";
+  const noa = normalizeUsptoDate(parsed.noticeOfAllowanceDate);
+  const verification: IpNoaVerificationMethod = opts?.verification ?? "live_tsdr_api";
+  const noaAuthority: IpFactAuthority = noa ? "confirmed_uspto" : "unverified";
+  const count = Math.max(0, Math.min(SOU_MAX_EXTENSIONS, Math.floor(parsed.grantedExtensionCount || 0)));
+  const founderSource = count > 0 ? "founder_verified_extension" : "founder_verified_noa";
+  const tsdrSource = count > 0 ? "tsdr_extension" : "tsdr_noa";
+  const base = {
+    grantedExtensionCount: count,
+    noticeOfAllowanceDate: noa,
+    noticeOfAllowanceAuthority: noaAuthority,
+    noaVerificationMethod: noa ? verification : ("unverified" as const),
+    recommendation,
+    recommendationAuthority: "recommendation" as const,
+    formula,
+  };
+  if (statusLooksRegistered(parsed, serial)) {
+    return {
+      active: false,
+      dueAt: null,
+      source: "tsdr_registered",
+      reason: "Official TSDR payload includes a registration number and date. SOU/extension alerts are cancelled.",
+      dueAtAuthority: "confirmed_uspto",
+      ...base,
+    };
+  }
+  if (statusLooksAbandoned(parsed)) {
+    return {
+      active: false,
+      dueAt: null,
+      source: "tsdr_abandoned",
+      reason: "Official TSDR payload indicates abandonment. SOU/extension alerts are cancelled.",
+      dueAtAuthority: "confirmed_uspto",
+      ...base,
+    };
+  }
+  if (normalizeUsptoDate(parsed.statementOfUseDate)) {
+    return {
+      active: false,
+      dueAt: null,
+      source: "tsdr_sou_filed",
+      reason: "Official TSDR payload includes a Statement of Use date. SOU/extension clock alerts are cancelled.",
+      dueAtAuthority: "confirmed_uspto",
+      ...base,
+    };
+  }
+  const due = statementOfUseOrExtensionDue(noa, count);
+  if (noa && due) {
+    return {
+      active: true,
+      dueAt: due,
+      source: verification === "manual_founder_verification" ? founderSource : tsdrSource,
+      reason: `Calculated deadline ${due} from confirmed NOA ${noa} with ${count} granted extension(s). Not USPTO-stated requirement text unless the TSDR payload includes that due date.`,
+      dueAtAuthority: "calculated_deadline",
+      ...base,
+    };
+  }
+  return {
+    active: false,
+    dueAt: null,
+    source: "unverified",
+    reason: "No official NOA date on the last successful TSDR payload. Deadline remains unverified.",
+    dueAtAuthority: "unverified",
+    ...base,
+  };
+}
+
+export function sanitizeFounderImportFileName(originalFileName: string): string {
+  const base = originalFileName.replace(/\\/g, "/").split("/").pop() || "uspto-document";
+  const cleaned = base.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 180);
+  return cleaned || "uspto-document";
+}
+
+export function validateFounderUsptoImport(
+  bytes: Uint8Array,
+  originalFileName: string,
+): { ok: true; kind: "pdf" | "xml"; safeName: string } | { ok: false; error: string } {
+  const safeName = sanitizeFounderImportFileName(originalFileName);
+  const ext = safeName.includes(".") ? safeName.slice(safeName.lastIndexOf(".")).toLowerCase() : "";
+  if (bytes.length <= 0) return { ok: false, error: "Empty file." };
+  if (bytes.length > FOUNDER_IMPORT_MAX_BYTES) {
+    return { ok: false, error: "File exceeds 15 MB limit." };
+  }
+  const head = Array.from(bytes.subarray(0, 5), (b) => String.fromCharCode(b)).join("");
+  const textStart = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 64)).trimStart();
+  const isPdf = head.startsWith("%PDF") && (ext === ".pdf" || ext === "");
+  const isXml =
+    (ext === ".xml" || ext === ".txt") &&
+    (textStart.startsWith("<?xml") || textStart.startsWith("<"));
+  if (isPdf) return { ok: true, kind: "pdf", safeName: safeName.endsWith(".pdf") ? safeName : `${safeName}.pdf` };
+  if (isXml) return { ok: true, kind: "xml", safeName: safeName.endsWith(".xml") ? safeName : `${safeName}.xml` };
+  return { ok: false, error: "Only official USPTO PDF or XML documents are accepted (magic-byte and type checks)." };
 }

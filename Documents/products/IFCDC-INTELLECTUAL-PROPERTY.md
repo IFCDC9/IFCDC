@@ -1,7 +1,6 @@
 # IFCDC Intellectual Property and Trademark Integration
 
-**Status:** Submitted for Founder review — **not deployed**  
-**Date:** 2026-11-29  
+**Status:** Live on production SHA `ef75684` (PR #86) plus follow-up read-only USPTO wiring (this change).  
 **Product:** IFCDC Headquarters + ifcdc.org  
 **HQ route:** `/hq/intellectual-property`  
 **API:** `/api/hq/intellectual-property/*`  
@@ -9,50 +8,61 @@
 
 ## Official facts used
 
-| Item | Value |
+| Item | Value | Independent validation |
+|---|---|---|
+| Website | https://ifcdc.org | Live site |
+| Mark | IFCDC | TSDR status page 2026-11-30 |
+| USPTO serial | 99748115 (application serial, **not** a registration number) | TSDR |
+| International Class | 041 | TSDR Goods and Services |
+| Services | Academic mentoring services for charitable purposes. | TSDR Goods and Services |
+| Application filing | Apr. 07, 2026 | TSDR |
+| Publication | Aug. 18, 2026 | TSDR |
+| Notice of Allowance date | Oct. 13, 2026 | **Confirmed USPTO** fact (TSDR Status + Documents tab) |
+| Initial SOU or Extension due | Apr. 13, 2027 | **Calculated deadline** from confirmed NOA + 6 months with zero granted extensions (TMEP 1108.01 / 37 C.F.R. §2.89). Not USPTO-stated requirement text unless TSDR includes that due date. Later extensions: `NOA + 6 months × (1 + granted_extension_count)` measured from the **original** NOA date, never rebased from an extension filing or grant date. Official: https://www.uspto.gov/trademarks/apply/intent-use-itu-forms |
+
+Continue **IFCDC℠** until federal registration is issued **and** Founder approves ®. Serial is not a registration number.
+
+## Keys (keep separate)
+
+| Env var | Header | Host | Purpose |
+|---|---|---|---|
+| `USPTO_TSDR_API_KEY` | `USPTO-API-KEY` | `tsdrapi.uspto.gov` | Casestatus + casedocs |
+| `USPTO_ODP_API_KEY` | `X-API-KEY` | `api.uspto.gov` | Trademark Decisions and Proceedings only |
+
+Official docs do **not** treat ODP and TSDR keys as interchangeable.
+
+### TSDR key process (verified 2026-11-30, no credential used)
+
+| URL | What was verified |
 |---|---|
-| Website | https://ifcdc.org |
-| Mark | IFCDC |
-| USPTO serial | 99748115 (application serial, **not** a registration number) |
-| International Class | 041 |
+| https://account.uspto.gov/api-manager/ | **HTTP 200**, `text/html`, title **MyUSPTO** (SPA shell; unauthenticated fetch is the login app, last-modified 2026-10-23). Anonymous HTTP clients that do not execute the SPA may report 404; `curl` received 200. |
+| https://account.uspto.gov/ | HTTP 200, same MyUSPTO shell. Sign in here first if the manager route looks empty. |
+| https://tsdrapi.uspto.gov/ (no key) | **HTTP 401** body still says: “Register for an API key at https://account.uspto.gov/api-manager/.” This is the live TSDR gateway’s own onboarding URL. |
+| https://tsdr.uspto.gov/faqview | HTTP 200. FAQ: “As of October 2, 2020, you must register… See https://account.uspto.gov/api-manager/.” |
+| https://www.uspto.gov/trademarks/apply/check-status-view-documents/trademark-bulk-data | HTTP 200. “You must register for an API key in order to use the TSDR APIs.” Help: APIhelp@uspto.gov. |
+| https://www.uspto.gov/sites/default/files/documents/tm-enterprise-api-user-guide-v2.pdf | HTTP 200, real PDF (`%PDF`). Quote: “Sign in to the API Key Manager at https://account.uspto.gov/api-manager/” then “Select TSDR… Request API key.” Header name must be exactly `USPTO-API-KEY`. |
+| https://developer.uspto.gov/api-catalog/tsdr-data-api | HTTP 301 → **https://data.uspto.gov/home** (ODP). Not a TSDR key manager. |
+| https://developer.uspto.gov/files/tsdr-api-key-manager-user-guide | Same redirect to ODP home. |
+| https://data.uspto.gov/documents/documents/TSDR-API-Key-Manager-user-guide.pdf | HTTP 200 but **HTML SPA** (~12 KB), not the PDF (ODP login wall). |
 
-No other trademark facts were invented. This desk does **not** claim registration, partners, or Live/Registered unless a live TSDR payload contains those fields.
+**Working Founder path:** USPTO.gov account → sign in at https://account.uspto.gov/ → open https://account.uspto.gov/api-manager/ → select **TSDR (Trademark Search and Data Retrieval) API** → Request API key → store only as `USPTO_TSDR_API_KEY`. Do not paste that value into ODP (`X-API-KEY` / `USPTO_ODP_API_KEY`).
 
-## ℠ vs ®
+ODP key management remains https://data.uspto.gov/apis (already active for Founder). TSDR casestatus is **not** an ODP product.
 
-Default public display is **IFCDC℠**.
+## Connectivity
 
-® is enabled only when **all** of the following are true:
+Connection **health** is the last probe result. A cached successful payload is stored separately and is **not** shown as Connected / live probe when the last probe is stale or failed.
 
-1. Last **successful** USPTO TSDR casestatus read includes a **registration number** that is not serial 99748115  
-2. That payload includes a **registration date**  
-3. **Founder-exclusive** approval is recorded in HQ  
+**unverified** unless the last probe was a live GET. 401 / 429 / timeout / missing key → unverified. Hub GET does not probe. Founder **Test TSDR** and **Test ODP** are independent; missing the other key must not fail the one being tested. Manual TSDR refresh (casestatus + casedocs) and 24h scheduled reads. No aggressive polling. PDF GET is rate-limited (4/min per TSDR guide).
 
-Revoking Founder approval returns the public site to ℠. Connectivity failures never enable ®.
+Public TSDR: [serial 99748115](https://tsdr.uspto.gov/#caseNumber=99748115&caseSearchType=US_APPLICATION&caseType=DEFAULT&searchType=statusSearch)
 
-## TSDR connectivity
+## Alerts
 
-Authorized **read-only** GET:
+AURA / `@ifcdc/notifications` Founder alerts at **30, 14, and 7 days** before a **calculated** due date stored from a live TSDR NOA (TMEP 1108.01). Delivery is **per channel** (in-app vs email): an email failure does not duplicate in-app rows; email is retried independently. HQ/AURA labels distinguish **confirmed USPTO** facts, **calculated deadlines**, **recommendations**, and **unverified**. SOU filed, registration, or abandonment on official TSDR cancels the clock. Founder-only manual PDF/XML import into `data/ip/99748115/` (gitignored, 0700) while TSDR GET is unavailable — source=`manual_founder_import`, hash/type checks, no fabricated first use. No new microservice.
 
-- `https://tsdrapi.uspto.gov/ts/cd/casestatus/sn99748115/info.json`
-- `https://tsdrapi.uspto.gov/ts/cd/casedocs/bundle.xml?sn=99748115`
-- Header: `USPTO-API-KEY` from `USPTO_TSDR_API_KEY`
-
-**unverified** unless a live read is stored. 401 / 429 / timeout / missing key → unverified, never “connected”. Hub GET does not probe TSDR (SAM.gov throttling lesson). Manual Founder refresh + 24h scheduled check only.
-
-Public verification: [USPTO TSDR serial 99748115](https://tsdr.uspto.gov/#caseNumber=99748115&caseSearchType=US_APPLICATION&caseType=DEFAULT&searchType=statusSearch)
+ODP Trademark Decisions and Proceedings path (official catalog fetched 2026-11-30): [Search](https://data.uspto.gov/apis/trademark-decisions/search) → `GET https://api.uspto.gov/api/v1/trademark/decision-proceeding/search`. Meaningful-event fingerprints use document identifiers, action dates, document types, and content — not record counts alone. Founder **Test TSDR** / **Test ODP** reject overlapping in-flight probes and apply a 60s cooldown per connector.
 
 ## Architecture freeze
 
-No new `@ifcdc` package, microservice, or top-level folder. HQ SQLite tables + existing `@ifcdc/notifications`. Forbidden: TEAS, USPTO payments, filings, record mutation, production deploy.
-
-## Conflict with PR #85
-
-PR [#85](https://github.com/IFCDC9/IFCDC/pull/85) (`website/ifcdc-org-black-gold`) **already merged** to `main` (2026-11-29). This work is based on that HTML. It was **not** merged by this project. If a local copy of #85 is still open, public HTML will conflict; keep IP ℠ + TSDR footer/header changes.
-
-## Production-readiness (not production)
-
-- Founder-gated desk and mutations  
-- No secrets committed  
-- Evidence archive: GET https://ifcdc.org only (URL + capture date + hash)  
-- **Not deployed.** Founder must review before any live site publish.
+No new `@ifcdc` package, microservice, or top-level folder. Forbidden: TEAS, USPTO payments, filings, record mutation, Blueprint-sync, production deploy from this desk.
