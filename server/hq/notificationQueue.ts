@@ -6,6 +6,7 @@ import { getDb } from "../db";
 import crypto from "crypto";
 import { buildEnterpriseNotifications, type EnterpriseNotification } from "./enterpriseHub";
 import { scanKpiAnomalies } from "./anomalyMonitor";
+import { getFounderEmail } from "./auraFounderTrustEngine";
 
 export interface AlertThreshold {
   id: string;
@@ -69,6 +70,51 @@ export async function ensureNotificationQueueTables(): Promise<void> {
   }
 }
 
+export function isFounderTargetedTestQueueRow(row: Record<string, unknown>): boolean {
+  const title = String(row.title || "");
+  if (title.includes("TEST — IFCDC HQ")) return true;
+  try {
+    const payload = row.payload_json ? JSON.parse(String(row.payload_json)) : null;
+    return Boolean(payload && typeof payload === "object" && (payload as { test?: unknown }).test === true);
+  } catch {
+    return false;
+  }
+}
+
+export function viewerMaySeeQueueRow(
+  row: Record<string, unknown>,
+  viewer?: { email?: string | null; isFounder?: boolean },
+): boolean {
+  if (!isFounderTargetedTestQueueRow(row)) return true;
+  const founder = getFounderEmail().toLowerCase();
+  const target = String(row.target_email || "").toLowerCase();
+  if (target && target !== founder) return false;
+  const viewerEmail = (viewer?.email || "").toLowerCase();
+  return viewer?.isFounder === true || viewerEmail === founder;
+}
+
+export async function getNotificationQueueRow(id: string): Promise<Record<string, unknown> | null> {
+  await ensureNotificationQueueTables();
+  const db = await getDb();
+  const row = await db.get("SELECT * FROM hq_notification_queue WHERE id = ?", id);
+  return (row as Record<string, unknown> | undefined) ?? null;
+}
+
+export async function listHqQueueInboxForViewer(
+  viewer?: { email?: string | null; isFounder?: boolean },
+  limit = 50,
+): Promise<Record<string, unknown>[]> {
+  await ensureNotificationQueueTables();
+  const db = await getDb();
+  const rows = await db.all(
+    `SELECT * FROM hq_notification_queue
+     WHERE status IN ('pending', 'delivered')
+     ORDER BY created_at DESC LIMIT ?`,
+    limit,
+  ).catch(() => []);
+  return (rows as Record<string, unknown>[]).filter((row) => viewerMaySeeQueueRow(row, viewer));
+}
+
 export async function enqueueNotification(opts: {
   type: string;
   title: string;
@@ -94,7 +140,10 @@ export async function enqueueNotification(opts: {
   return id;
 }
 
-export async function buildNotificationPriorityQueue(limit = 50) {
+export async function buildNotificationPriorityQueue(
+  limit = 50,
+  viewer?: { email?: string | null; isFounder?: boolean },
+) {
   await ensureNotificationQueueTables();
   const db = await getDb();
 
@@ -109,7 +158,9 @@ export async function buildNotificationPriorityQueue(limit = 50) {
     scanKpiAnomalies().catch(() => []),
   ]);
 
-  const queueNotifs: EnterpriseNotification[] = (queueRows as Record<string, unknown>[]).map((r) => ({
+  const visibleQueueRows = (queueRows as Record<string, unknown>[]).filter((r) => viewerMaySeeQueueRow(r, viewer));
+
+  const queueNotifs: EnterpriseNotification[] = visibleQueueRows.map((r) => ({
     id: String(r.id),
     type: String(r.notification_type) as EnterpriseNotification["type"],
     title: String(r.title),

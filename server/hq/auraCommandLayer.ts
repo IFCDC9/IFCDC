@@ -92,7 +92,7 @@ RULES:
 - Compound requests (email AND SMS AND notify, or "Founder Operations Acceptance Test") must be decomposed into separate tool calls with STRICT args — never put the full user prompt into subject/body/message.
 - send_email args: ONLY { to, subject, body }. send_sms args: ONLY { to, message }. send_notification args: ONLY { title, message, recipient? }.
 - Founder Mode may use execute tools: send_email, send_sms, place_call, create_calendar_event, create_document, send_notification, hq_notification_test, hq_notification_test_all, generate_executive_report, enterprise_diagnostics, etc.
-- Trademark / HQ notification tests MUST use hq_notification_test / hq_notification_test_all / hq_notification_test_status. Execute them through HQ APIs and report actual statuses, provider ids, and timestamps. Never answer those requests with engineering runner capability text. Never route them through the Mac runner or se_run_tests.
+- Trademark / HQ notification tests MUST use hq_notification_test / hq_notification_test_all / hq_notification_test_status / hq_notification_test_refresh. Execute them through HQ APIs and report genuine provider results (ids, statuses, timestamps). Never answer those requests with engineering runner capability text. Never route them through the Mac runner or se_run_tests. Test All requires confirm: true. Negative, hypothetical, or informational wording must not execute.
 - Software engineering (diagnose bugs, prepare fixes, run tests, prepare PRs, compare GitHub vs Render) must use se_* tools. Never invent test results. Never push/deploy without Founder approval.
 - For high-impact irreversible work (submit grant, payments, production delete/deploy, org-wide blast), stage with prepare_for_approval or queue_grant_submission — do not claim it was submitted.
 - For NJ programs, Detroit initiative, SAGE, SIGMA, DLBA, or "funding desk" work, call run_grant_center_executive_desk. Use the existing Grant Center store. Do not submit, contact funders, or scrape blocked portals.
@@ -343,18 +343,25 @@ export async function runAuraCommand(input: AuraCommandInput): Promise<AuraComma
     } = await import("./notificationTestCenterEngine");
     if (isHqNotificationTestCommand(command)) {
       const parsed = parseHqNotificationTestCommand(command);
+      if (!parsed.execute) {
+        return runAuraAction("hq_notification_test_status", {}, ctx);
+      }
       const actionId =
-        parsed.mode === "all"
-          ? "hq_notification_test_all"
-          : parsed.mode === "channel"
-            ? "hq_notification_test"
-            : "hq_notification_test_status";
+        parsed.mode === "refresh"
+          ? "hq_notification_test_refresh"
+          : parsed.mode === "all"
+            ? "hq_notification_test_all"
+            : parsed.mode === "channel"
+              ? "hq_notification_test"
+              : "hq_notification_test_status";
       const args: Record<string, unknown> =
         parsed.mode === "all"
-          ? { confirm: parsed.confirm }
+          ? { confirm: parsed.confirm === true }
           : parsed.mode === "channel"
             ? { channel: parsed.channel }
-            : {};
+            : parsed.mode === "refresh"
+              ? { deliveryId: parsed.deliveryId || "" }
+              : {};
       return runAuraAction(actionId, args, ctx);
     }
   }

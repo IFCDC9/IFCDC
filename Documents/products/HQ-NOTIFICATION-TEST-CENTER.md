@@ -2,8 +2,8 @@
 
 **Product:** IFCDC Headquarters  
 **HQ route:** `/hq/notifications` (Founder panel inside the existing Notifications module)  
-**API:** `/api/hq/notifications/test-center`, `/test`, `/test-all`  
-**AURA:** `hq_notification_test_status`, `hq_notification_test`, `hq_notification_test_all`
+**API:** `/api/hq/notifications/test-center`, `/test`, `/test-all`, `/test/:id/refresh-status`  
+**AURA:** `hq_notification_test_status`, `hq_notification_test`, `hq_notification_test_all`, `hq_notification_test_refresh`
 
 ## Purpose
 
@@ -17,13 +17,17 @@ AURA calls these HQ tools **directly**. They are **not** routed through `auraRun
 |---|---|---|---|
 | email | supported | HQ Postmark | Never from accept-only; `provider_accepted` when Postmark returns a MessageID |
 | SMS | supported | HQ Twilio | Only if Twilio status is `delivered` |
-| in-app | supported | HQ notification queue | Queue insert id is the receipt |
+| in-app | supported | HQ notification queue | Distinct: queued, available in Founder inbox, delivered, read — never collapsed |
 | mobile push | **unsupported** | none | Never faked |
 
 ## Guards
 
 - Founder-only mutations (staff 403, unauth 401)
-- Test All requires `confirm: true`
+- Test All requires explicit `confirm: true` (HQ body flag or `confirm: true` token). Negative / hypothetical / informational AURA text never executes
+- Channel reservation (`BEGIN IMMEDIATE` + unique row) is acquired before async provider checks
+- Missing Postmark/Twilio credentials report **Not Configured** or **Unverified**, never **Configured**
+- Founder-targeted tests never appear in unauthorized staff inboxes
+- Read-only delivery-status refresh via stored Postmark/Twilio ids — no resend; unsupported without an id
 - 60s cooldown per channel, in-flight lock, idempotency keys
 - Separate `notification_test_*` tables; **does not** write `hq_ip_deadline_alerts`
 - Does not call TSDR/ODP; deadline display is read-only from the IP engine (calculated Apr. 13, 2027 vs Founder-confirmed NOA; 30/14/7 windows)

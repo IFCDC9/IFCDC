@@ -37,7 +37,7 @@ type TestCenter = {
   serial: string;
   runnerIndependent: boolean;
   destinations: { email: string; sms: string | null; inApp: string; push: null };
-  channels: Array<{ channel: TestChannel; supported: boolean; configured: boolean; provider: string; honestLabel: string }>;
+  channels: Array<{ channel: TestChannel; supported: boolean; configured: boolean; configurationLabel?: string; provider: string; honestLabel: string }>;
   trademarkDeadline: {
     publicMark: string;
     serial: string;
@@ -107,6 +107,16 @@ const FounderNotificationTestCenter: React.FC = () => {
     onError: (error) => setMessage(error instanceof Error ? error.message : "Channel test failed"),
   });
 
+  const refreshStatus = useMutation({
+    mutationFn: (id: string) =>
+      testCenterApi<TestResult>(`/test/${id}/refresh-status`, { method: "POST", body: JSON.stringify({}) }),
+    onSuccess: (data) => {
+      setMessage(data.message);
+      qc.setQueryData(["hq-notification-test-center"], data.center);
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Status refresh failed"),
+  });
+
   const runAll = useMutation({
     mutationFn: () =>
       testCenterApi<TestResult>("/test-all", {
@@ -130,7 +140,7 @@ const FounderNotificationTestCenter: React.FC = () => {
   }
 
   const d = query.data;
-  const busy = runChannel.isPending || runAll.isPending;
+  const busy = runChannel.isPending || runAll.isPending || refreshStatus.isPending;
 
   return (
     <HqPanel
@@ -158,7 +168,7 @@ const FounderNotificationTestCenter: React.FC = () => {
               <div key={ch.channel} className="hq-kpi-card">
                 <div className="hq-kpi-label">{ch.channel}</div>
                 <StatusBadge
-                  label={ch.supported ? (ch.configured ? "supported" : "not configured") : "unsupported"}
+                  label={ch.configurationLabel || (ch.supported ? (ch.configured ? "Configured" : "Not Configured") : "Unsupported")}
                   variant={ch.supported ? (ch.configured ? "success" : "warning") : "muted"}
                 />
                 <p className="hq-muted-text">{ch.honestLabel}</p>
@@ -200,6 +210,15 @@ const FounderNotificationTestCenter: React.FC = () => {
                     {row.error ? ` · ${row.error}` : ""}
                     {" · "}
                     {formatTime(row.requestedAt)}
+                    {" · "}
+                    <button
+                      type="button"
+                      className="hq-btn hq-btn-sm hq-btn-secondary"
+                      disabled={busy}
+                      onClick={() => refreshStatus.mutate(row.id)}
+                    >
+                      Refresh status
+                    </button>
                   </div>
                 </div>
               </li>

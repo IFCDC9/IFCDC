@@ -1989,7 +1989,7 @@ const hqNotificationTestStatus: AuraAction = {
     const data = await getNotificationTestCenter();
     return {
       status: "done",
-      summary: `Notification Test Center (runner-independent). Channels: ${data.channels.map((c) => `${c.channel}=${c.supported ? (c.configured ? "configured" : "not configured") : "unsupported"}`).join(", ")}. Calculated due ${data.trademarkDeadline.calculatedDue}.`,
+      summary: `Notification Test Center (runner-independent). Channels: ${data.channels.map((c) => `${c.channel}=${c.supported ? (c.configurationLabel || (c.configured ? "Configured" : "Not Configured")) : "Unsupported"}`).join(", ")}. Calculated due ${data.trademarkDeadline.calculatedDue}.`,
       data,
       navigation: { path: "/hq/notifications", label: "Notification Test Center" },
     };
@@ -2002,7 +2002,7 @@ const hqNotificationTest: AuraAction = {
   module: "communications",
   kind: "execute",
   description:
-    "Founder-authorized HQ notification test for one channel (email via Postmark, SMS via Twilio, in-app HQ queue, or push). Executes through HQ APIs — not the engineering runner. Returns actual status (configured/queued/provider_accepted/delivered/failed/unsupported/unverified), provider message ids, and timestamps. TEST — IFCDC HQ labeled. Does not mark delivered unless a real receipt says so. Does not write trademark alert markers. Does not call TSDR.",
+    "Founder-authorized HQ notification test for one channel (email via Postmark, SMS via Twilio, in-app HQ queue, or push). Executes through HQ APIs — not the engineering runner. Returns actual provider results (ids, statuses). Missing credentials are Not Configured or Unverified, never Configured. In-app queued is not delivered. Does not write trademark alert markers. Does not call TSDR. Never uses se_run_tests.",
   parameters: {
     channel: { type: "string", enum: ["email", "sms", "in_app", "push"], description: "Channel to test." },
     idempotencyKey: { type: "string", description: "Optional idempotency key to prevent duplicate provider sends." },
@@ -2056,6 +2056,39 @@ const hqNotificationTestAll: AuraAction = {
     });
     return {
       status: result.rejected || !result.ok ? "error" : "done",
+      summary: result.message,
+      data: result,
+      navigation: { path: "/hq/notifications", label: "Notification Test Center" },
+    };
+  },
+};
+
+const hqNotificationTestRefresh: AuraAction = {
+  id: "hq_notification_test_refresh",
+  label: "Refresh HQ notification test delivery status",
+  module: "communications",
+  kind: "read",
+  description:
+    "Founder-only read-only refresh of an existing TEST — IFCDC HQ delivery using stored Postmark/Twilio message ids. GET receipt only — never resends. Unsupported without a provider id. Independent of the engineering runner.",
+  parameters: {
+    deliveryId: { type: "string", description: "notification_test_deliveries id" },
+  },
+  required: ["deliveryId"],
+  async run(args, ctx) {
+    if (!ctx.identity?.founderMode && !ctx.identity?.isFounder) {
+      return { status: "error", summary: "Founder Mode required to refresh notification test delivery status." };
+    }
+    const deliveryId = str(args.deliveryId);
+    if (!deliveryId) {
+      return { status: "error", summary: "deliveryId is required. No resend was attempted." };
+    }
+    const { refreshNotificationTestDelivery } = await import("./notificationTestCenterEngine");
+    const result = await refreshNotificationTestDelivery({
+      actorEmail: ctx.actorEmail,
+      deliveryId,
+    });
+    return {
+      status: result.ok ? "done" : "error",
       summary: result.message,
       data: result,
       navigation: { path: "/hq/notifications", label: "Notification Test Center" },
@@ -2228,6 +2261,7 @@ export const AURA_ACTIONS: AuraAction[] = [
   hqNotificationTestStatus,
   hqNotificationTest,
   hqNotificationTestAll,
+  hqNotificationTestRefresh,
 ];
 
 const ACTION_MAP = new Map(AURA_ACTIONS.map((a) => [a.id, a]));

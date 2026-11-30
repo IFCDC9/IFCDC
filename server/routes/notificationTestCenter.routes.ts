@@ -3,6 +3,7 @@ import { hqAuthRequired } from "../middleware/hqAuth";
 import { engineeringApprovalAllowed } from "../hq/auraEngineeringWorkflow";
 import {
   getNotificationTestCenter,
+  refreshNotificationTestDelivery,
   runNotificationChannelTest,
   runNotificationTestAll,
   type NotificationTestChannel,
@@ -48,6 +49,15 @@ router.post("/notifications/test-all", hqAuthRequired, async (req, res) => {
     idempotencyKey: typeof req.body?.idempotencyKey === "string" ? req.body.idempotencyKey : null,
   });
   res.status(result.rejected ? 400 : 200).json(result);
+});
+
+router.post("/notifications/test/:id/refresh-status", hqAuthRequired, async (req, res) => {
+  if (!founderRequired(req, res)) return;
+  const result = await refreshNotificationTestDelivery({
+    actorEmail: req.hqUser?.email || "unknown",
+    deliveryId: String(req.params.id || "").trim(),
+  });
+  res.status(result.delivery ? 200 : 404).json(result);
 });
 
 export default router;
