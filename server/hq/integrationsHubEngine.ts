@@ -272,9 +272,9 @@ async function buildUsptoTsdrCard(): Promise<IntegrationHubCard> {
     status: hub.status,
     lastChecked: now,
     environmentReadiness: {
-      ready: envSet("USPTO_TSDR_API_KEY") || envSet("USPTO_API_KEY"),
-      missing: envSet("USPTO_TSDR_API_KEY") || envSet("USPTO_API_KEY") ? [] : ["USPTO_TSDR_API_KEY"],
-      configured: envSet("USPTO_TSDR_API_KEY") || envSet("USPTO_API_KEY") ? ["USPTO_TSDR_API_KEY"] : [],
+      ready: envSet("USPTO_TSDR_API_KEY"),
+      missing: envSet("USPTO_TSDR_API_KEY") ? [] : ["USPTO_TSDR_API_KEY"],
+      configured: envSet("USPTO_TSDR_API_KEY") ? ["USPTO_TSDR_API_KEY"] : [],
     },
     requiredCredentials: [credential("USPTO_TSDR_API_KEY", "USPTO TSDR API key")],
     health: {

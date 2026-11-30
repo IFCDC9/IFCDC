@@ -3,33 +3,45 @@
  * Never files, pays, or writes USPTO records.
  */
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { getDb } from "../db";
+import { getDataDir } from "../config/dataPaths";
 import { enqueueNotification } from "./notificationQueue";
 import { sendHqNotification } from "../lib/notifications";
 import { getSuperAdminEmail } from "../config/credentials";
 import {
+  DEADLINE_ALERT_WINDOWS_DAYS,
   IFCDC_TRADEMARK_CLASS,
   IFCDC_TRADEMARK_SERIAL,
   IFCDC_WEBSITE,
   IFCDC_WORD_MARK,
   MIN_TSDR_MANUAL_REFRESH_MS,
   MIN_TSDR_SCHEDULED_INTERVAL_MS,
+  SOU_OR_EXTENSION_DEADLINE_ID,
   USPTO_ASSIGNMENT_PUBLIC_URL,
+  USPTO_ODP_MANAGE_KEY_URL,
+  USPTO_ODP_TMD_PUBLIC_URL,
+  USPTO_TSDR_API_MANAGER_URL,
   USPTO_TSDR_PUBLIC_URL,
   canEnableRegisteredSymbol,
   fingerprintTsdrChange,
   isAllowedEvidenceUrl,
+  normalizeUsptoDate,
   parseTsdrSnapshot,
   publicMarkDisplay,
   publicMarkSymbol,
+  statementOfUseOrExtensionDue,
   type TsdrConnectivity,
 } from "../../shared/ifcdcIntellectualProperty";
 import {
   fetchTsdrCaseStatus,
+  fetchTsdrDocumentBundlePdf,
   fetchTsdrDocumentIndex,
   parseDocumentIndexXml,
   tsdrKeyConfigured,
 } from "./usptoTsdrClient";
+import { fetchOdpTrademarkDecisions, odpKeyConfigured } from "./usptoOdpClient";
 
 const MARK_ID = "ifcdc-word-mark";
 
@@ -102,7 +114,29 @@ export async function ensureIntellectualPropertyTables(): Promise<void> {
       detail TEXT,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS hq_ip_deadline_alerts (
+      deadline_id TEXT NOT NULL,
+      window_days INTEGER NOT NULL,
+      due_at TEXT NOT NULL,
+      sent_at TEXT NOT NULL,
+      PRIMARY KEY (deadline_id, window_days, due_at)
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_ip_odp_snapshots (
+      id TEXT PRIMARY KEY,
+      connectivity TEXT NOT NULL,
+      http_status INTEGER,
+      error TEXT,
+      count INTEGER,
+      fetched_at TEXT NOT NULL
+    );
   `);
+  const cols = await db.all<{ name: string }>("PRAGMA table_info(hq_ip_documents)");
+  const names = new Set(cols.map((c) => c.name));
+  if (!names.has("local_path")) await db.exec("ALTER TABLE hq_ip_documents ADD COLUMN local_path TEXT");
+  if (!names.has("sha256")) await db.exec("ALTER TABLE hq_ip_documents ADD COLUMN sha256 TEXT");
+  if (!names.has("byte_length")) await db.exec("ALTER TABLE hq_ip_documents ADD COLUMN byte_length INTEGER");
 
   const now = new Date().toISOString();
   await db.run(
@@ -242,23 +276,13 @@ export async function refreshTsdr(opts: {
   }
 
   if (result.ok) {
-    const docs = await fetchTsdrDocumentIndex();
-    if (docs.ok && typeof docs.payload === "string") {
-      const parsedDocs = parseDocumentIndexXml(docs.payload);
-      const db = await getDb();
-      await db.run("DELETE FROM hq_ip_documents");
-      for (const doc of parsedDocs) {
-        await db.run(
-          `INSERT INTO hq_ip_documents (id, title, document_code, official_date, source, retrieved_at) VALUES (?, ?, ?, ?, ?, ?)`,
-          crypto.randomUUID(),
-          doc.title.slice(0, 300),
-          doc.code,
-          doc.date,
-          USPTO_TSDR_PUBLIC_URL,
-          new Date().toISOString(),
-        );
-      }
+    await ingestDocumentIndex();
+    await persistSouDeadlineFromTsdr(parsed);
+    if (opts.source === "manual") {
+      await retrieveOfficialDocumentBundle(opts.actorEmail);
+      await probeOdpDecisions();
     }
+    await maybeSendDeadlineAlerts();
   }
 
   return {
@@ -318,7 +342,20 @@ export async function getIntellectualPropertyDashboard() {
   const deadlines = await db.all("SELECT * FROM hq_ip_deadlines ORDER BY due_at IS NULL, due_at ASC LIMIT 40");
   const evidence = await db.all("SELECT * FROM hq_ip_evidence ORDER BY captured_at DESC LIMIT 80");
   const audits = await db.all("SELECT * FROM hq_ip_audit ORDER BY created_at DESC LIMIT 40");
+  const odp = await db.get<{
+    connectivity: string;
+    http_status: number | null;
+    error: string | null;
+    count: number | null;
+    fetched_at: string;
+  }>("SELECT connectivity, http_status, error, count, fetched_at FROM hq_ip_odp_snapshots ORDER BY fetched_at DESC LIMIT 1");
+  const alerts = await db.all("SELECT deadline_id, window_days, due_at, sent_at FROM hq_ip_deadline_alerts ORDER BY sent_at DESC LIMIT 20");
   const connectivity: TsdrConnectivity = live ? "live_read" : "unverified";
+  const noaPdfStored = Boolean(
+    (documents as Array<{ source?: string; local_path?: string | null }>).some(
+      (doc) => doc.source === "tsdr_casedocs_pdf" && Boolean(doc.local_path),
+    ),
+  );
   return {
     mark: {
       wordMark: IFCDC_WORD_MARK,
@@ -341,7 +378,26 @@ export async function getIntellectualPropertyDashboard() {
       parsed,
       publicTsdrUrl: USPTO_TSDR_PUBLIC_URL,
       publicAssignmentUrl: USPTO_ASSIGNMENT_PUBLIC_URL,
+      apiManagerUrl: USPTO_TSDR_API_MANAGER_URL,
       neverTreatSerialAsRegistration: true,
+    },
+    odp: {
+      apiKeyConfigured: odpKeyConfigured(),
+      connectivity: odp?.connectivity === "live_read" ? "live_read" : "unverified",
+      lastLiveReadAt: odp?.connectivity === "live_read" ? odp.fetched_at : null,
+      lastError: odp?.connectivity === "live_read" ? null : odp?.error || "ODP Trademark Decisions and Proceedings have not been live-read. Status is unverified.",
+      count: odp?.count ?? null,
+      publicUrl: USPTO_ODP_TMD_PUBLIC_URL,
+      manageKeyUrl: USPTO_ODP_MANAGE_KEY_URL,
+      note: "ODP keys use X-API-KEY on api.uspto.gov. They are not TSDR USPTO-API-KEY credentials and do not retrieve TSDR casestatus or NOA files.",
+    },
+    souDeadline: {
+      dueAt: (deadlines as Array<{ id: string; due_at: string | null }>).find((d) => d.id === SOU_OR_EXTENSION_DEADLINE_ID)?.due_at ?? null,
+      source: (deadlines as Array<{ id: string; source: string }>).find((d) => d.id === SOU_OR_EXTENSION_DEADLINE_ID)?.source ?? null,
+      noticeOfAllowanceDate: parsed.noticeOfAllowanceDate,
+      alertWindows: [30, 14, 7],
+      alertsSent: alerts,
+      officialDocumentBundleStored: noaPdfStored,
     },
     registeredSymbolGate: registeredGate,
     documents,
@@ -505,9 +561,140 @@ export function startIntellectualPropertyScheduler(): void {
   schedulerStarted = true;
   const tick = () => {
     void refreshTsdr({ actorEmail: "system@ifcdc.org", source: "scheduled" }).catch(() => undefined);
+    void maybeSendDeadlineAlerts().catch(() => undefined);
   };
   setTimeout(tick, MIN_TSDR_SCHEDULED_INTERVAL_MS);
   setInterval(tick, MIN_TSDR_SCHEDULED_INTERVAL_MS);
+}
+
+async function ingestDocumentIndex(): Promise<void> {
+  const docs = await fetchTsdrDocumentIndex();
+  if (!docs.ok || typeof docs.payload !== "string") return;
+  const parsedDocs = parseDocumentIndexXml(docs.payload);
+  const db = await getDb();
+  await db.run("DELETE FROM hq_ip_documents WHERE source = ?", USPTO_TSDR_PUBLIC_URL);
+  for (const doc of parsedDocs) {
+    await db.run(
+      `INSERT INTO hq_ip_documents (id, title, document_code, official_date, source, retrieved_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      crypto.randomUUID(),
+      doc.title.slice(0, 300),
+      doc.code,
+      doc.date,
+      USPTO_TSDR_PUBLIC_URL,
+      new Date().toISOString(),
+    );
+  }
+}
+
+async function persistSouDeadlineFromTsdr(parsed: ReturnType<typeof parseTsdrSnapshot>): Promise<void> {
+  const noa = normalizeUsptoDate(parsed.noticeOfAllowanceDate);
+  const due = statementOfUseOrExtensionDue(noa);
+  if (!noa || !due) return;
+  const db = await getDb();
+  const now = new Date().toISOString();
+  const notes = `Computed as six calendar months after TSDR Notice of Allowance date ${noa}. Source: live TSDR casestatus payload. Not a Founder-entered date.`;
+  await db.run("DELETE FROM hq_ip_deadlines WHERE id = ?", SOU_OR_EXTENSION_DEADLINE_ID);
+  await db.run(
+    `INSERT INTO hq_ip_deadlines (id, label, due_at, source, notes, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    SOU_OR_EXTENSION_DEADLINE_ID,
+    "Statement of Use or Extension of Time",
+    due,
+    "tsdr_noa",
+    notes,
+    now,
+  );
+}
+
+async function retrieveOfficialDocumentBundle(actorEmail: string | null): Promise<void> {
+  const pdf = await fetchTsdrDocumentBundlePdf();
+  if (!pdf.ok || !pdf.bytes) {
+    await audit("tsdr_docs_pdf", actorEmail, pdf.error || "unverified");
+    return;
+  }
+  const dir = path.join(getDataDir(), "ip", IFCDC_TRADEMARK_SERIAL);
+  fs.mkdirSync(dir, { recursive: true });
+  const filePath = path.join(dir, "tsdr-casedocs-bundle.pdf");
+  fs.writeFileSync(filePath, pdf.bytes);
+  const sha256 = crypto.createHash("sha256").update(pdf.bytes).digest("hex");
+  const db = await getDb();
+  await db.run("DELETE FROM hq_ip_documents WHERE source = ?", "tsdr_casedocs_pdf");
+  await db.run(
+    `INSERT INTO hq_ip_documents (id, title, document_code, official_date, source, retrieved_at, local_path, sha256, byte_length)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    crypto.randomUUID(),
+    "TSDR official casedocs bundle (includes Notice of Allowance if present on the case)",
+    "BUNDLE",
+    null,
+    "tsdr_casedocs_pdf",
+    new Date().toISOString(),
+    filePath,
+    sha256,
+    pdf.bytes.length,
+  );
+  await audit("tsdr_docs_pdf", actorEmail, `stored ${pdf.bytes.length} bytes`);
+}
+
+async function probeOdpDecisions(): Promise<void> {
+  const result = await fetchOdpTrademarkDecisions();
+  const db = await getDb();
+  await db.run(
+    `INSERT INTO hq_ip_odp_snapshots (id, connectivity, http_status, error, count, fetched_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    crypto.randomUUID(),
+    result.connectivity,
+    result.httpStatus,
+    result.error,
+    result.count,
+    result.fetchedAt,
+  );
+}
+
+async function maybeSendDeadlineAlerts(): Promise<void> {
+  await ensureIntellectualPropertyTables();
+  const db = await getDb();
+  const row = await db.get<{ id: string; due_at: string; source: string }>(
+    "SELECT id, due_at, source FROM hq_ip_deadlines WHERE id = ?",
+    SOU_OR_EXTENSION_DEADLINE_ID,
+  );
+  if (!row?.due_at || row.source !== "tsdr_noa") return;
+  const dueMs = Date.parse(`${row.due_at}T00:00:00Z`);
+  if (!Number.isFinite(dueMs)) return;
+  const daysUntil = Math.ceil((dueMs - Date.now()) / 86_400_000);
+  if (daysUntil < 0) return;
+  const founder = getSuperAdminEmail();
+  for (const window of DEADLINE_ALERT_WINDOWS_DAYS) {
+    if (daysUntil > window) continue;
+    const already = await db.get(
+      "SELECT sent_at FROM hq_ip_deadline_alerts WHERE deadline_id = ? AND window_days = ? AND due_at = ?",
+      row.id,
+      window,
+      row.due_at,
+    );
+    if (already) continue;
+    const summary = `IFCDC℠ Statement of Use or Extension of Time is due ${row.due_at} (${daysUntil} day(s) remaining; ${window}-day window). Deadline source: live TSDR Notice of Allowance + six calendar months. Serial ${IFCDC_TRADEMARK_SERIAL} is not a registration number. This desk does not file or pay.`;
+    await enqueueNotification({
+      type: "alert",
+      title: `USPTO deadline — ${window} days`,
+      message: summary,
+      priority: "high",
+      channel: "in_app",
+      targetEmail: founder,
+      path: "/hq/intellectual-property",
+    });
+    await sendHqNotification({
+      to: founder,
+      channel: "email",
+      subject: `IFCDC trademark — ${window}-day USPTO deadline notice`,
+      body: `${summary}\n\nIntellectual Property Center: /hq/intellectual-property\nOfficial TSDR: ${USPTO_TSDR_PUBLIC_URL}`,
+    }).catch(() => undefined);
+    await db.run(
+      "INSERT INTO hq_ip_deadline_alerts (deadline_id, window_days, due_at, sent_at) VALUES (?, ?, ?, ?)",
+      row.id,
+      window,
+      row.due_at,
+      new Date().toISOString(),
+    );
+    await audit("deadline_alert", "system@ifcdc.org", `${window} days due ${row.due_at}`);
+  }
 }
 
 export function usptoHubCardStatus(): { status: "not_configured" | "degraded"; healthy: false; message: string } {

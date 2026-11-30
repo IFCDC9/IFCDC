@@ -30,6 +30,22 @@ type Dashboard = {
     };
     publicTsdrUrl: string;
     publicAssignmentUrl: string;
+    apiManagerUrl?: string;
+  };
+  odp?: {
+    apiKeyConfigured: boolean;
+    connectivity: "unverified" | "live_read";
+    lastError: string | null;
+    publicUrl: string;
+    manageKeyUrl: string;
+    note: string;
+  };
+  souDeadline?: {
+    dueAt: string | null;
+    source: string | null;
+    noticeOfAllowanceDate: string | null;
+    alertWindows: number[];
+    officialDocumentBundleStored: boolean;
   };
   registeredSymbolGate: { ok: boolean; reason: string };
   documents: Array<{ id: string; title: string; document_code: string | null; official_date: string | null }>;
@@ -61,7 +77,7 @@ const IntellectualPropertyCenterPage: React.FC = () => {
   const client = useQueryClient();
   const [message, setMessage] = useState("");
   const [overrideNote, setOverrideNote] = useState("");
-  const [evidenceUrl, setEvidenceUrl] = useState("https://ifcdc.org/");
+  const [evidenceUrl, setEvidenceUrl] = useState("https://ifcdc.org/programs");
   const [deadlineLabel, setDeadlineLabel] = useState("");
   const [deadlineDue, setDeadlineDue] = useState("");
 
@@ -213,18 +229,37 @@ const IntellectualPropertyCenterPage: React.FC = () => {
               {d.mark.statusOverrideNote && <p className="hq-muted-text">Current note: {d.mark.statusOverrideNote}</p>}
             </HqPanel>
 
-            <HqPanel title="Official documents" subtitle="Metadata from TSDR casedocs read">
+            <HqPanel title="Official documents" subtitle="TSDR casedocs metadata · NOA PDF only if live TSDR document GET succeeds">
+              <p className="hq-muted-text">
+                Official document bundle stored: {d.souDeadline?.officialDocumentBundleStored ? "yes (HQ data dir)" : "no — unverified until a live TSDR casedocs PDF read"}.
+              </p>
               <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
                 {d.documents.map((doc) => (
                   <li key={doc.id}>
                     {doc.title} {doc.document_code ? `(${doc.document_code})` : ""} {doc.official_date || ""}
                   </li>
                 ))}
-                {!d.documents.length && <li className="hq-muted-text">No document index stored until a live TSDR documents read succeeds.</li>}
+                {!d.documents.length && <li className="hq-muted-text">No document index stored until a live TSDR documents read succeeds. Use the public TSDR Documents tab while unverified.</li>}
               </ul>
             </HqPanel>
 
-            <HqPanel title="Deadlines" subtitle="Founder-tracked · not invented USPTO dates">
+            <HqPanel title="Open Data Portal (separate from TSDR)" subtitle="Trademark Decisions and Proceedings · X-API-KEY">
+              <StatusBadge label={d.odp?.connectivity === "live_read" ? "live read" : "unverified"} variant={d.odp?.connectivity === "live_read" ? "success" : "warning"} />
+              <p className="hq-muted-text">ODP key: {d.odp?.apiKeyConfigured ? "configured" : "missing"}.</p>
+              <p>{d.odp?.lastError}</p>
+              <p className="hq-muted-text">{d.odp?.note}</p>
+              <a className="hq-btn hq-btn-secondary hq-btn-sm" href={d.odp?.publicUrl} target="_blank" rel="noopener noreferrer">
+                ODP Trademark Decisions <ExternalLink size={14} />
+              </a>
+            </HqPanel>
+
+            <HqPanel title="Deadlines" subtitle="SOU/extension from live TSDR NOA date · 30/14/7 AURA alerts">
+              <p>
+                Verified SOU or Extension due: {d.souDeadline?.dueAt || "unverified"}.
+                Source: {d.souDeadline?.source || "none"}.
+                NOA date on last live payload: {d.souDeadline?.noticeOfAllowanceDate || "not in payload"}.
+              </p>
+              <p className="hq-muted-text">Alert windows: {(d.souDeadline?.alertWindows || [30, 14, 7]).join(", ")} days before a TSDR-verified due date. Founder-entered rows below are tracking notes only.</p>
               <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
                 {d.deadlines.map((item) => (
                   <li key={item.id}>
@@ -242,7 +277,10 @@ const IntellectualPropertyCenterPage: React.FC = () => {
               </div>
             </HqPanel>
 
-            <HqPanel title="Use evidence archive" subtitle="Genuine ifcdc.org captures · URL + date + hash">
+            <HqPanel title="Use evidence archive" subtitle="Genuine ifcdc.org pages only · no fabricated first-use dates">
+              <p className="hq-muted-text">
+                Class 041 on the application is academic mentoring for charitable purposes. Capture only pages already published on ifcdc.org (home, programs/youth & mentorship). Do not invent academic-mentoring claims.
+              </p>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
                 <input value={evidenceUrl} onChange={(e) => setEvidenceUrl(e.target.value)} style={{ minWidth: "16rem" }} />
                 <button type="button" className="hq-btn hq-btn-primary hq-btn-sm" disabled={evidence.isPending} onClick={() => evidence.mutate()}>

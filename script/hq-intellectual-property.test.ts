@@ -11,6 +11,7 @@ import {
   isRegistrationNumber,
   parseTsdrSnapshot,
   publicMarkSymbol,
+  statementOfUseOrExtensionDue,
 } from "../shared/ifcdcIntellectualProperty";
 
 const dir = mkdtempSync(path.join(tmpdir(), "ifcdc-ip-"));
@@ -53,6 +54,22 @@ test("evidence allowlist is ifcdc.org only", () => {
   assert.equal(isAllowedEvidenceUrl("https://www.ifcdc.org/about"), true);
   assert.equal(isAllowedEvidenceUrl("https://tsdr.uspto.gov/"), false);
   assert.equal(isAllowedEvidenceUrl("https://evil.test/ifcdc.org"), false);
+});
+
+test("TSDR key is not the ODP key", async () => {
+  const prior = process.env.USPTO_TSDR_API_KEY;
+  process.env.USPTO_TSDR_API_KEY = "";
+  process.env.USPTO_ODP_API_KEY = "odp-not-for-tsdr";
+  const { tsdrKeyConfigured } = await import("../server/hq/usptoTsdrClient");
+  const { odpKeyConfigured } = await import("../server/hq/usptoOdpClient");
+  assert.equal(tsdrKeyConfigured(), false);
+  assert.equal(odpKeyConfigured(), true);
+  process.env.USPTO_TSDR_API_KEY = prior;
+});
+
+test("SOU/extension due is six calendar months after NOA date", () => {
+  assert.equal(statementOfUseOrExtensionDue("2026-10-13"), "2027-04-13");
+  assert.equal(statementOfUseOrExtensionDue("20261013"), "2027-04-13");
 });
 
 test("TSDR snapshot parser does not invent Registered", () => {
@@ -137,10 +154,11 @@ test("® requires live registration number, date, and Founder approval", async (
             registrationNumber: "7123456",
             registrationDate: "2028-03-01",
             status: "Registered",
+            noticeOfAllowanceDate: "2026-10-13",
           }),
       };
     }
-    return { ok: false, status: 404, text: async () => "" };
+    return { ok: false, status: 404, text: async () => "", arrayBuffer: async () => new ArrayBuffer(0) };
   }) as typeof fetch;
   try {
     const live = await refreshTsdr({ actorEmail: "service@ifcdc.org", source: "manual", force: true });
@@ -151,6 +169,9 @@ test("® requires live registration number, date, and Founder approval", async (
     assert.equal(approved.ok, true);
     const dash = await getIntellectualPropertyDashboard();
     assert.equal(dash.mark.symbol, "®");
+    assert.equal(dash.souDeadline.dueAt, "2027-04-13");
+    assert.equal(dash.souDeadline.source, "tsdr_noa");
+    assert.equal(dash.odp.connectivity, "unverified");
   } finally {
     globalThis.fetch = original;
   }

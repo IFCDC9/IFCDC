@@ -16,11 +16,29 @@ export const USPTO_TSDR_PUBLIC_URL =
 export const USPTO_ASSIGNMENT_PUBLIC_URL =
   "https://assignment.uspto.gov/trademark/index.html#/trademark/search/resultFilter?searchInput=99748115&searchType=SERIAL_NUMBER";
 
-/** Authorized read-only TSDR API (casestatus). */
+/** Authorized read-only TSDR API (casestatus / casedocs). Separate from ODP. */
 export const USPTO_TSDR_API_ORIGIN = "https://tsdrapi.uspto.gov";
 
 export const USPTO_TSDR_STATUS_JSON_PATH = `/ts/cd/casestatus/sn${IFCDC_TRADEMARK_SERIAL}/info.json`;
 export const USPTO_TSDR_DOCS_XML_PATH = `/ts/cd/casedocs/bundle.xml?sn=${IFCDC_TRADEMARK_SERIAL}`;
+/** Official all-documents PDF (TSDR user guide). Rate-limited; Founder/manual + daily schedule only. */
+export const USPTO_TSDR_DOCS_PDF_PATH = `/ts/cd/casedocs/bundle.pdf?sn=${IFCDC_TRADEMARK_SERIAL}`;
+
+/** Open Data Portal — Trademark Decisions and Proceedings only. Not TSDR casestatus. */
+export const USPTO_ODP_API_ORIGIN = "https://api.uspto.gov";
+export const USPTO_ODP_TMD_SEARCH_PATH = `/api/v1/trademark/decision-proceeding/search?q=serialNumber:${IFCDC_TRADEMARK_SERIAL}`;
+export const USPTO_ODP_TMD_PUBLIC_URL = "https://data.uspto.gov/apis/trademark-decisions/search";
+export const USPTO_ODP_MANAGE_KEY_URL = "https://data.uspto.gov/apis";
+export const USPTO_TSDR_API_MANAGER_URL = "https://account.uspto.gov/api-manager/";
+export const USPTO_TSDR_FAQ_URL = "https://tsdr.uspto.gov/faqview";
+
+export const SOU_OR_EXTENSION_DEADLINE_ID = "sou-or-extension-after-noa";
+export const DEADLINE_ALERT_WINDOWS_DAYS = [30, 14, 7] as const;
+
+export const GENUINE_EVIDENCE_URLS = [
+  "https://ifcdc.org/",
+  "https://ifcdc.org/programs",
+] as const;
 
 export const MIN_TSDR_MANUAL_REFRESH_MS = 60_000;
 export const MIN_TSDR_SCHEDULED_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -141,6 +159,9 @@ export function parseTsdrSnapshot(payload: unknown): {
   registrationDate: string | null;
   filingDate: string | null;
   classNumber: string | null;
+  goodsServices: string | null;
+  noticeOfAllowanceDate: string | null;
+  publicationDate: string | null;
 } {
   const keys = (names: string[]) => walkFind(payload, names.map((n) => n.toLowerCase()));
   return {
@@ -152,7 +173,43 @@ export function parseTsdrSnapshot(payload: unknown): {
     registrationDate: keys(["registrationdate"]),
     filingDate: keys(["filingdate", "applicationdate"]),
     classNumber: keys(["internationalclass", "internationalclassnumber", "classnumber"]),
+    goodsServices: keys(["goodsservicesdescriptiontext", "goodsandservices", "descriptionofgoodsandservices"]),
+    noticeOfAllowanceDate: keys(["noticeofallowancedate", "noadate", "noticeofallowanceissuedate"]),
+    publicationDate: keys(["publicationdate", "officialgazettedate"]),
   };
+}
+
+/** Normalize USPTO date strings (YYYYMMDD, YYYY-MM-DD, Mon. DD, YYYY) to YYYY-MM-DD. */
+export function normalizeUsptoDate(value: string | null | undefined): string | null {
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  const compact = raw.replace(/\D/g, "");
+  if (compact.length >= 8) {
+    const y = Number(compact.slice(0, 4));
+    const m = Number(compact.slice(4, 6));
+    const d = Number(compact.slice(6, 8));
+    if (y >= 1900 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    }
+  }
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) return null;
+  const dt = new Date(parsed);
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+}
+
+/** Calendar-month add in UTC (NOA Oct 13, 2026 + 6 months → Apr 13, 2027). */
+export function addCalendarMonthsUtc(isoDate: string, months: number): string | null {
+  const normalized = normalizeUsptoDate(isoDate);
+  if (!normalized) return null;
+  const [y, m, d] = normalized.split("-").map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  date.setUTCMonth(date.getUTCMonth() + months);
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
+}
+
+export function statementOfUseOrExtensionDue(noticeOfAllowanceDate: string | null | undefined): string | null {
+  return addCalendarMonthsUtc(String(noticeOfAllowanceDate ?? ""), 6);
 }
 
 export function fingerprintTsdrChange(parsed: ReturnType<typeof parseTsdrSnapshot>): string {
@@ -161,6 +218,7 @@ export function fingerprintTsdrChange(parsed: ReturnType<typeof parseTsdrSnapsho
     parsed.statusCode,
     parsed.registrationNumber,
     parsed.registrationDate,
+    parsed.noticeOfAllowanceDate,
     parsed.serialNumber,
   ]
     .map((v) => String(v ?? "").trim())
