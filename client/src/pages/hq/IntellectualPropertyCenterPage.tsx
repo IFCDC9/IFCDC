@@ -398,8 +398,9 @@ const IntellectualPropertyCenterPage: React.FC = () => {
                 variant={d.odp?.connectivity === "live_read" ? "success" : d.odp?.classification === "authentication_failed" ? "danger" : "warning"}
               />
               <p className="hq-muted-text">
-                ODP key: {d.odp?.apiKeyConfigured ? "configured" : "missing"}. Independent of TSDR. HTTP 404 is classified from JSON
-                (requestIdentifier / errorDetails) vs HTML — never collapsed to a single failed-or-empty state.
+                ODP key: {d.odp?.apiKeyConfigured ? "configured" : "missing"}. Independent of TSDR. JSON HTTP 404 is connected-empty
+                only with documented empty-search evidence. HTTP 200 is connected only after search-envelope validation. Auth and
+                serial results stay separate.
               </p>
               <p>
                 <strong>Auth probe</strong> ({d.odp?.authProbe?.path || "GET /api/v1/trademark/decision-proceeding/search?limit=1"}):{" "}
@@ -408,7 +409,7 @@ const IntellectualPropertyCenterPage: React.FC = () => {
               </p>
               {d.odp?.authProbe?.error && <p>{d.odp.authProbe.error}</p>}
               <p>
-                <strong>Serial 99748115</strong> ({d.odp?.serialProbe?.path || "GET …/search?q=serialNumber:99748115&limit=1"}):{" "}
+                <strong>Serial 99748115</strong> ({d.odp?.serialProbe?.path || "GET …/search?q=serialNumber:99748115&offset=0&limit=25"}):{" "}
                 {d.odp?.serialProbe?.label || "not probed (auth must succeed first)"}. HTTP {d.odp?.serialProbe?.httpStatus ?? "none"}. body{" "}
                 {d.odp?.serialProbe?.bodyKind || "unknown"}. requestIdentifier {d.odp?.serialProbe?.requestIdentifier || "none"}. Count{" "}
                 {d.odp?.serialProbe?.count ?? "n/a"}.

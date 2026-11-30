@@ -1979,9 +1979,12 @@ const ipOdpTest: AuraAction = {
   module: "executive",
   kind: "execute",
   description:
-    "Founder Test ODP: documented 1-record auth search on api.uspto.gov, then serial 99748115 if auth succeeds. Uses USPTO_ODP_API_KEY + X-API-KEY only. Does not use TSDR. Does not write trademark records.",
+    "Founder Test ODP: documented 1-record auth search on api.uspto.gov (limit=1), then serial 99748115 monitoring with official offset/limit pagination if auth succeeds. Uses USPTO_ODP_API_KEY + X-API-KEY only. Does not use TSDR. Does not write trademark records.",
   parameters: {},
   async run(_args, ctx) {
+    if (!ctx.identity?.founderMode && !ctx.identity?.isFounder) {
+      return { status: "error", summary: "Founder Mode required to test USPTO ODP." };
+    }
     const { probeOdpConnection, getIntellectualPropertyDashboard } = await import("./intellectualPropertyEngine");
     const result = await probeOdpConnection({
       actorEmail: ctx.actorEmail ?? null,

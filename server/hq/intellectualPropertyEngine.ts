@@ -59,7 +59,7 @@ import {
   parseDocumentIndexXml,
   tsdrKeyConfigured,
 } from "./usptoTsdrClient";
-import { fetchOdpTrademarkDecisions, odpKeyConfigured, type OdpReadResult } from "./usptoOdpClient";
+import { fetchOdpTrademarkDecisions, odpKeyConfigured, resetOdpProbeGenerations, type OdpReadResult } from "./usptoOdpClient";
 
 const MARK_ID = "ifcdc-word-mark";
 
@@ -210,6 +210,8 @@ export async function ensureIntellectualPropertyTables(): Promise<void> {
   if (!odpNames.has("content_type")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN content_type TEXT");
   if (!odpNames.has("body_kind")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN body_kind TEXT");
   if (!odpNames.has("path")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN path TEXT");
+  if (!odpNames.has("started_at")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN started_at TEXT");
+  if (!odpNames.has("finished_at")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN finished_at TEXT");
 
   const now = new Date().toISOString();
   await db.run(
@@ -274,6 +276,8 @@ type OdpSnapshotRow = {
   error: string | null;
   count: number | null;
   fetched_at: string;
+  started_at: string | null;
+  finished_at: string | null;
   fingerprint: string | null;
   probe_kind: string | null;
   classification: string | null;
@@ -284,14 +288,15 @@ type OdpSnapshotRow = {
   path: string | null;
 };
 
-const ODP_SNAPSHOT_SELECT = `connectivity, http_status, error, count, fetched_at, fingerprint, probe_kind, classification, request_identifier, error_details_json, content_type, body_kind, path`;
+const ODP_SNAPSHOT_SELECT = `connectivity, http_status, error, count, fetched_at, started_at, finished_at, fingerprint, probe_kind, classification, request_identifier, error_details_json, content_type, body_kind, path`;
+const ODP_ORDER_BY_FINISH = `ORDER BY COALESCE(finished_at, fetched_at) DESC, fetched_at DESC LIMIT 1`;
 
 async function lastSuccessfulOdp(kind: OdpProbeKind = "serial") {
   const db = await getDb();
   return db.get<OdpSnapshotRow>(
     `SELECT ${ODP_SNAPSHOT_SELECT} FROM hq_ip_odp_snapshots
      WHERE connectivity = 'live_read' AND (probe_kind = ? OR (probe_kind IS NULL AND ? = 'serial'))
-     ORDER BY fetched_at DESC LIMIT 1`,
+     ${ODP_ORDER_BY_FINISH}`,
     kind,
     kind,
   );
@@ -303,13 +308,13 @@ async function lastOdpAttempt(kind?: OdpProbeKind) {
     return db.get<OdpSnapshotRow>(
       `SELECT ${ODP_SNAPSHOT_SELECT} FROM hq_ip_odp_snapshots
        WHERE probe_kind = ? OR (probe_kind IS NULL AND ? = 'serial')
-       ORDER BY fetched_at DESC LIMIT 1`,
+       ${ODP_ORDER_BY_FINISH}`,
       kind,
       kind,
     );
   }
   return db.get<OdpSnapshotRow>(
-    `SELECT ${ODP_SNAPSHOT_SELECT} FROM hq_ip_odp_snapshots ORDER BY fetched_at DESC LIMIT 1`,
+    `SELECT ${ODP_SNAPSHOT_SELECT} FROM hq_ip_odp_snapshots ${ODP_ORDER_BY_FINISH}`,
   );
 }
 
@@ -322,10 +327,13 @@ function parseOdpErrorDetails(raw: string | null): unknown {
   }
 }
 
+function odpFinishTime(row: Pick<OdpSnapshotRow, "finished_at" | "fetched_at"> | undefined): string {
+  return row?.finished_at || row?.fetched_at || "";
+}
+
 function odpProbeView(row: OdpSnapshotRow | undefined, kind: OdpProbeKind) {
-  const classification = (row?.classification as OdpProbeClassification | null) ||
-    (row?.connectivity === "live_read" ? "connected_records_found" : "unverified");
-  const live = odpClassificationIsLive(classification) || row?.connectivity === "live_read";
+  const classification = (row?.classification as OdpProbeClassification | null) || "unverified";
+  const live = odpClassificationIsLive(classification);
   return {
     kind,
     path: row?.path || (kind === "auth" ? USPTO_ODP_AUTH_PROBE_PATH : USPTO_ODP_SERIAL_PROBE_PATH),
@@ -339,6 +347,8 @@ function odpProbeView(row: OdpSnapshotRow | undefined, kind: OdpProbeKind) {
     bodyKind: row?.body_kind ?? null,
     count: row?.count ?? null,
     fetchedAt: row?.fetched_at ?? null,
+    startedAt: row?.started_at ?? null,
+    finishedAt: row?.finished_at ?? row?.fetched_at ?? null,
     error: live ? null : row?.error ?? null,
   };
 }
@@ -551,7 +561,14 @@ export async function getIntellectualPropertyDashboard() {
   const odpSerialView = odpProbeView(odpSerial ?? undefined, "serial");
   const odpAuthLive = odpClassificationIsLive(odpAuthView.classification);
   const odpSerialLive = odpClassificationIsLive(odpSerialView.classification);
-  const odpConnected = odpAuthLive || odpSerialLive;
+  const authFinish = odpFinishTime(odpAuth ?? undefined);
+  const serialFinish = odpFinishTime(odpSerial ?? undefined);
+  const newestIsAuth = Boolean(odpAuth) && (!odpSerial || authFinish >= serialFinish);
+  const headlineRow = newestIsAuth ? odpAuth : odpSerial;
+  const headlineView = newestIsAuth ? odpAuthView : odpSerialView;
+  const odpConnected = odpClassificationIsLive(
+    (headlineRow?.classification as OdpProbeClassification | null) || "unverified",
+  );
   const alerts = await db.all("SELECT deadline_id, window_days, due_at, sent_at, channel FROM hq_ip_deadline_alerts ORDER BY sent_at DESC LIMIT 40");
   const lastProbeConnectivity: TsdrConnectivity = attempt?.connectivity === "live_read" ? "live_read" : "unverified";
   const lastSuccessfulConnectivity: TsdrConnectivity = live ? "live_read" : "unverified";
@@ -628,26 +645,12 @@ export async function getIntellectualPropertyDashboard() {
     odp: {
       apiKeyConfigured: odpKeyConfigured(),
       connectivity: odpConnected ? "live_read" : "unverified",
-      classification: odpAuthLive
-        ? odpAuthView.classification
-        : odpSerialLive
-          ? odpSerialView.classification
-          : odpAuthView.classification !== "unverified"
-            ? odpAuthView.classification
-            : odpSerialView.classification,
-      classificationLabel: odpAuthLive
-        ? odpAuthView.label
-        : odpSerialLive
-          ? odpSerialView.label
-          : odpAuth?.classification
-            ? odpAuthView.label
-            : odpSerial?.classification
-              ? odpSerialView.label
-              : odpClassificationLabel("unverified"),
-      lastSuccessfulConnectivity: odpLive || odpAuthLive ? "live_read" : "unverified",
+      classification: headlineView.classification,
+      classificationLabel: headlineView.label,
+      lastSuccessfulConnectivity: odpLive || odpAuthLive || odpSerialLive ? "live_read" : "unverified",
       cachedReadUnverified: Boolean(odpLive) && !odpConnected,
-      lastLiveReadAt: odpLive?.fetched_at ?? (odpAuthLive ? odpAuthView.fetchedAt : null),
-      lastAttemptAt: odpAttempt?.fetched_at ?? null,
+      lastLiveReadAt: odpLive?.finished_at ?? odpLive?.fetched_at ?? (odpAuthLive ? odpAuthView.finishedAt : null),
+      lastAttemptAt: odpAttempt?.finished_at ?? odpAttempt?.fetched_at ?? null,
       lastError: odpConnected
         ? null
         : odpAuthView.error ||
@@ -658,7 +661,7 @@ export async function getIntellectualPropertyDashboard() {
       serialProbe: odpSerialView,
       publicUrl: USPTO_ODP_TMD_PUBLIC_URL,
       manageKeyUrl: USPTO_ODP_MANAGE_KEY_URL,
-      note: `ODP uses USPTO_ODP_API_KEY + X-API-KEY on api.uspto.gov GET ${USPTO_ODP_TMD_SEARCH_PATH} (official catalog ${USPTO_ODP_TMD_PUBLIC_URL}). Auth probe is GET ${USPTO_ODP_AUTH_PROBE_PATH} (documented empty search, limit 1). Serial probe is GET ${USPTO_ODP_SERIAL_PROBE_PATH} after auth. HTTP 404 is classified from JSON requestIdentifier/errorDetails vs HTML. TSDR uses USPTO_TSDR_API_KEY + USPTO-API-KEY on tsdrapi.uspto.gov. Tests are independent; a missing TSDR key must not fail an ODP test.`,
+      note: `ODP uses USPTO_ODP_API_KEY + X-API-KEY on api.uspto.gov GET ${USPTO_ODP_TMD_SEARCH_PATH} (official catalog ${USPTO_ODP_TMD_PUBLIC_URL}). Auth probe is GET ${USPTO_ODP_AUTH_PROBE_PATH} (limit=1 only). Serial monitoring is GET ${USPTO_ODP_SERIAL_PROBE_PATH} with documented offset/limit pagination (not limit=1). JSON 404 is connected-empty only with documented empty-search evidence. HTTP 200 is connected only after search-envelope validation. Auth and serial results are stored separately; last-write-wins by probe finish time. TSDR uses USPTO_TSDR_API_KEY + USPTO-API-KEY on tsdrapi.uspto.gov.`,
     },
     souDeadline: {
       dueAt: souRow?.due_at ?? null,
@@ -999,6 +1002,7 @@ export function resetIntellectualPropertyConnectionGuards(): void {
   inFlightConnectionTests.odp = false;
   lastConnectionTestAt.tsdr = 0;
   lastConnectionTestAt.odp = 0;
+  resetOdpProbeGenerations();
 }
 
 export function intellectualPropertyConnectionGuardState(): {
@@ -1037,13 +1041,18 @@ function releaseConnectionTest(connector: "tsdr" | "odp", probed = true): void {
   if (probed) lastConnectionTestAt[connector] = Date.now();
 }
 
-async function persistOdpSnapshot(result: OdpReadResult): Promise<void> {
+async function persistOdpSnapshot(result: OdpReadResult): Promise<boolean> {
+  if (result.stale) return false;
+  const prior = await lastOdpAttempt(result.kind);
+  const priorFinish = odpFinishTime(prior ?? undefined);
+  if (priorFinish && result.finishedAt && priorFinish > result.finishedAt) return false;
   const db = await getDb();
   await db.run(
     `INSERT INTO hq_ip_odp_snapshots (
       id, connectivity, http_status, error, count, fetched_at, payload_json, fingerprint,
-      probe_kind, classification, request_identifier, error_details_json, content_type, body_kind, path
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      probe_kind, classification, request_identifier, error_details_json, content_type, body_kind, path,
+      started_at, finished_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     crypto.randomUUID(),
     result.connectivity,
     result.httpStatus,
@@ -1059,7 +1068,10 @@ async function persistOdpSnapshot(result: OdpReadResult): Promise<void> {
     result.contentType,
     result.bodyKind,
     result.path,
+    result.startedAt,
+    result.finishedAt,
   );
+  return true;
 }
 
 export async function probeOdpConnection(opts: {
@@ -1088,25 +1100,30 @@ export async function probeOdpConnection(opts: {
   let authResult: OdpReadResult | null = null;
   if (scope !== "serial") {
     authResult = await fetchOdpTrademarkDecisions("auth");
-    await persistOdpSnapshot(authResult);
-    await audit(
-      "odp_auth_probe",
-      opts.actorEmail,
-      `${authResult.classification} HTTP ${authResult.httpStatus ?? "none"}`,
-    );
+    if (!authResult.stale) {
+      await persistOdpSnapshot(authResult);
+      await audit(
+        "odp_auth_probe",
+        opts.actorEmail,
+        `${authResult.classification} HTTP ${authResult.httpStatus ?? "none"}`,
+      );
+    }
   }
 
   let serialResult: OdpReadResult | null = null;
-  const authLive = authResult ? odpClassificationIsLive(authResult.classification) : false;
+  const authLive = authResult && !authResult.stale ? odpClassificationIsLive(authResult.classification) : false;
   if (scope === "serial" || (scope === "auth_and_serial" && authLive)) {
     serialResult = await fetchOdpTrademarkDecisions("serial");
-    await persistOdpSnapshot(serialResult);
-    await audit(
-      "odp_serial_probe",
-      opts.actorEmail,
-      `${serialResult.classification} HTTP ${serialResult.httpStatus ?? "none"}`,
-    );
+    if (!serialResult.stale) {
+      await persistOdpSnapshot(serialResult);
+      await audit(
+        "odp_serial_probe",
+        opts.actorEmail,
+        `${serialResult.classification} HTTP ${serialResult.httpStatus ?? "none"}`,
+      );
+    }
     if (
+      !serialResult.stale &&
       serialResult.ok &&
       priorSerial?.fingerprint &&
       serialResult.fingerprint &&
@@ -1123,46 +1140,56 @@ export async function probeOdpConnection(opts: {
     .then((m) => m.invalidateIntegrationsHubCache())
     .catch(() => undefined);
 
-  const authView = authResult
+  const authForView = authResult && !authResult.stale ? authResult : null;
+  const serialForView = serialResult && !serialResult.stale ? serialResult : null;
+  const authView = authForView
     ? odpProbeView(
         {
-          connectivity: authResult.connectivity,
-          http_status: authResult.httpStatus,
-          error: authResult.error,
-          count: authResult.count,
-          fetched_at: authResult.fetchedAt,
-          fingerprint: authResult.fingerprint,
-          probe_kind: authResult.kind,
-          classification: authResult.classification,
-          request_identifier: authResult.requestIdentifier,
-          error_details_json: authResult.errorDetails != null ? JSON.stringify(authResult.errorDetails) : null,
-          content_type: authResult.contentType,
-          body_kind: authResult.bodyKind,
-          path: authResult.path,
+          connectivity: authForView.connectivity,
+          http_status: authForView.httpStatus,
+          error: authForView.error,
+          count: authForView.count,
+          fetched_at: authForView.fetchedAt,
+          started_at: authForView.startedAt,
+          finished_at: authForView.finishedAt,
+          fingerprint: authForView.fingerprint,
+          probe_kind: authForView.kind,
+          classification: authForView.classification,
+          request_identifier: authForView.requestIdentifier,
+          error_details_json: authForView.errorDetails != null ? JSON.stringify(authForView.errorDetails) : null,
+          content_type: authForView.contentType,
+          body_kind: authForView.bodyKind,
+          path: authForView.path,
         },
         "auth",
       )
-    : undefined;
-  const serialView = serialResult
+    : authResult?.stale
+      ? odpProbeView((await lastOdpAttempt("auth")) ?? undefined, "auth")
+      : undefined;
+  const serialView = serialForView
     ? odpProbeView(
         {
-          connectivity: serialResult.connectivity,
-          http_status: serialResult.httpStatus,
-          error: serialResult.error,
-          count: serialResult.count,
-          fetched_at: serialResult.fetchedAt,
-          fingerprint: serialResult.fingerprint,
-          probe_kind: serialResult.kind,
-          classification: serialResult.classification,
-          request_identifier: serialResult.requestIdentifier,
-          error_details_json: serialResult.errorDetails != null ? JSON.stringify(serialResult.errorDetails) : null,
-          content_type: serialResult.contentType,
-          body_kind: serialResult.bodyKind,
-          path: serialResult.path,
+          connectivity: serialForView.connectivity,
+          http_status: serialForView.httpStatus,
+          error: serialForView.error,
+          count: serialForView.count,
+          fetched_at: serialForView.fetchedAt,
+          started_at: serialForView.startedAt,
+          finished_at: serialForView.finishedAt,
+          fingerprint: serialForView.fingerprint,
+          probe_kind: serialForView.kind,
+          classification: serialForView.classification,
+          request_identifier: serialForView.requestIdentifier,
+          error_details_json: serialForView.errorDetails != null ? JSON.stringify(serialForView.errorDetails) : null,
+          content_type: serialForView.contentType,
+          body_kind: serialForView.bodyKind,
+          path: serialForView.path,
         },
         "serial",
       )
-    : null;
+    : serialResult?.stale
+      ? odpProbeView((await lastOdpAttempt("serial")) ?? undefined, "serial")
+      : null;
 
   const live = Boolean(
     (authView && odpClassificationIsLive(authView.classification)) ||

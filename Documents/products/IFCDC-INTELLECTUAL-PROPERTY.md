@@ -55,9 +55,16 @@ Connection **health** is the last probe result. A cached successful payload is s
 
 **TSDR:** **unverified** unless the last probe was a live GET. 401 / 429 / timeout / missing key → unverified. Hub GET does not probe. Founder **Test TSDR** and **Test ODP** are independent; missing the other key must not fail the one being tested. Manual TSDR refresh (casestatus + casedocs) and 24h scheduled reads. No aggressive polling. PDF GET is rate-limited (4/min per TSDR guide).
 
-**ODP (do not collapse HTTP 404):** Official catalog (fetched 2026-11-30) documents GET/POST `https://api.uspto.gov/api/v1/trademark/decision-proceeding/search`, optional parameters, empty requests return top 25, and **404** as a search status. USPTO ODP JSON 404 with `requestIdentifier` / `errorDetails` / “No matching records found” is **Connected — no matching records** (authenticated empty search). HTML/SPA/CloudFront 404 is **Endpoint unavailable**. 401/403/missing key is **Authentication failed**. 429 is **Rate limited**. 200 with hits is **Connected — records found**.
+**ODP (do not collapse HTTP 404):** Official catalog (fetched 2026-11-30) documents GET/POST `https://api.uspto.gov/api/v1/trademark/decision-proceeding/search`, optional parameters, empty requests return top 25, pagination via `offset`/`limit` (default 25), and **404** as a search status.
 
-Founder **Test ODP** (IP Center + AURA `ip_odp_test`): (1) **auth probe** `GET …/search?limit=1` (documented empty search, not IFCDC-specific, no TSDR key); (2) if auth is connected, **serial probe** `q=serialNumber:99748115&limit=1`. Integrations Center **Test ODP auth** runs step 1 only. AURA `ip_odp_status` reads stored classifications. Hub GET does not auto-probe `api.uspto.gov`.
+- **JSON HTTP 404** is **Connected — no matching records** only with **documented empty-search evidence** in the body (`errorDetails` / `detailedMessage` text such as “No matching records found”, plus `requestIdentifier` when present). JSON 404 **without** those fields is **unclassified** (not connected-empty).
+- **HTML/SPA/CloudFront 404** is **Endpoint unavailable**.
+- **HTTP 200** is **Connected** only after schema validation of the Trademark Decisions search envelope (proceedings array, or documented `count` / `trademarkDecisionsDataBag` / `results`). 200 HTML, empty body, or unknown JSON is **not connected**.
+- 401/403/missing key is **Authentication failed**. 429 is **Rate limited**.
+
+Auth vs serial results are stored and shown separately. Last-write-wins by probe **finish** time; a newer finished auth failure is not overridden by an older serial success.
+
+Founder **Test ODP** (IP Center + AURA `ip_odp_test`): (1) **auth probe** `GET …/search?limit=1` only (documented empty search, not IFCDC-specific, no TSDR key); (2) if auth is connected, **serial monitoring** `q=serialNumber:99748115&offset=0&limit=25` and further pages until complete or a 500-record cap. **`limit=1` is never used for monitoring.** Integrations Center **Test ODP auth** runs step 1 only and is Founder-only (staff 403, unauth 401). AURA `ip_odp_status` reads stored classifications. Hub GET does not auto-probe `api.uspto.gov`.
 
 Public TSDR: [serial 99748115](https://tsdr.uspto.gov/#caseNumber=99748115&caseSearchType=US_APPLICATION&caseType=DEFAULT&searchType=statusSearch)
 
