@@ -1973,6 +1973,96 @@ const ipOdpStatus: AuraAction = {
   },
 };
 
+const hqNotificationTestStatus: AuraAction = {
+  id: "hq_notification_test_status",
+  label: "HQ Notification Test Center status",
+  module: "communications",
+  kind: "read",
+  description:
+    "Founder-only read of HQ Notification Test Center: channel matrix (email/SMS/in-app/push), Postmark/Twilio configuration, recent TEST — IFCDC HQ results with provider ids, and read-only trademark deadline (April 13, 2027 calculated vs confirmed NOA, 30/14/7 windows). Does not call TSDR/ODP or the engineering runner.",
+  parameters: {},
+  async run(_args, ctx) {
+    if (!ctx.identity?.founderMode && !ctx.identity?.isFounder) {
+      return { status: "error", summary: "Founder Mode required to read the Notification Test Center." };
+    }
+    const { getNotificationTestCenter } = await import("./notificationTestCenterEngine");
+    const data = await getNotificationTestCenter();
+    return {
+      status: "done",
+      summary: `Notification Test Center (runner-independent). Channels: ${data.channels.map((c) => `${c.channel}=${c.supported ? (c.configured ? "configured" : "not configured") : "unsupported"}`).join(", ")}. Calculated due ${data.trademarkDeadline.calculatedDue}.`,
+      data,
+      navigation: { path: "/hq/notifications", label: "Notification Test Center" },
+    };
+  },
+};
+
+const hqNotificationTest: AuraAction = {
+  id: "hq_notification_test",
+  label: "Test HQ notification channel",
+  module: "communications",
+  kind: "execute",
+  description:
+    "Founder-authorized HQ notification test for one channel (email via Postmark, SMS via Twilio, in-app HQ queue, or push). Executes through HQ APIs — not the engineering runner. Returns actual status (configured/queued/provider_accepted/delivered/failed/unsupported/unverified), provider message ids, and timestamps. TEST — IFCDC HQ labeled. Does not mark delivered unless a real receipt says so. Does not write trademark alert markers. Does not call TSDR.",
+  parameters: {
+    channel: { type: "string", enum: ["email", "sms", "in_app", "push"], description: "Channel to test." },
+    idempotencyKey: { type: "string", description: "Optional idempotency key to prevent duplicate provider sends." },
+  },
+  required: ["channel"],
+  async run(args, ctx) {
+    if (!ctx.identity?.founderMode && !ctx.identity?.isFounder) {
+      return { status: "error", summary: "Founder Mode required to run HQ notification tests." };
+    }
+    const channel = str(args.channel);
+    if (!channel || !["email", "sms", "in_app", "push"].includes(channel)) {
+      return { status: "error", summary: "channel must be email, sms, in_app, or push." };
+    }
+    const { runNotificationChannelTest } = await import("./notificationTestCenterEngine");
+    const result = await runNotificationChannelTest({
+      actorEmail: ctx.actorEmail,
+      channel: channel as "email" | "sms" | "in_app" | "push",
+      idempotencyKey: str(args.idempotencyKey) || null,
+    });
+    const delivery = result.deliveries[0];
+    return {
+      status: delivery?.status === "failed" ? "error" : "done",
+      summary: result.message,
+      data: result,
+      navigation: { path: "/hq/notifications", label: "Notification Test Center" },
+    };
+  },
+};
+
+const hqNotificationTestAll: AuraAction = {
+  id: "hq_notification_test_all",
+  label: "Test all HQ notifications",
+  module: "communications",
+  kind: "execute",
+  description:
+    "Founder-authorized Test All Notifications (email, SMS, in-app, push). Requires confirm=true. Executes through HQ Postmark/Twilio/in-app — independently of the engineering runner. Returns real execution results, not capability descriptions. Cooldown and idempotency apply. Does not blast USPTO. Does not mutate hq_ip_deadline_alerts.",
+  parameters: {
+    confirm: { type: "boolean", description: "Must be true after explicit Founder confirmation." },
+    idempotencyKey: { type: "string" },
+  },
+  required: ["confirm"],
+  async run(args, ctx) {
+    if (!ctx.identity?.founderMode && !ctx.identity?.isFounder) {
+      return { status: "error", summary: "Founder Mode required to run Test All Notifications." };
+    }
+    const { runNotificationTestAll } = await import("./notificationTestCenterEngine");
+    const result = await runNotificationTestAll({
+      actorEmail: ctx.actorEmail,
+      confirm: args.confirm === true,
+      idempotencyKey: str(args.idempotencyKey) || null,
+    });
+    return {
+      status: result.rejected || !result.ok ? "error" : "done",
+      summary: result.message,
+      data: result,
+      navigation: { path: "/hq/notifications", label: "Notification Test Center" },
+    };
+  },
+};
+
 const ipOdpTest: AuraAction = {
   id: "ip_odp_test",
   label: "Test USPTO ODP connection",
@@ -2135,6 +2225,9 @@ export const AURA_ACTIONS: AuraAction[] = [
   ipTsdrStatus,
   ipOdpStatus,
   ipOdpTest,
+  hqNotificationTestStatus,
+  hqNotificationTest,
+  hqNotificationTestAll,
 ];
 
 const ACTION_MAP = new Map(AURA_ACTIONS.map((a) => [a.id, a]));

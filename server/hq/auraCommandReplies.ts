@@ -34,6 +34,9 @@ export function explainSoftwarePortfolio(data: SoftwarePortfolioEvidence): strin
 }
 
 export function isMacEngineeringCapabilityQuestion(command: string): boolean {
+  if (/\bnotifications?\b/i.test(command) && /\b(test|trademark|postmark|twilio)\b/i.test(command)) {
+    return false;
+  }
   return /\b(mac|runner|bridge|engineering|code[- ]editing|test[- ]execution|repository|cursor)\b/i.test(command)
     && /\b(capabilit(?:y|ies)|what can you (?:do|execute|run|access|edit|inspect|send|build|test)|what you can (?:do|execute|run|access|edit)|what (?:is|remains) missing|can you currently|available (?:tool|job)|assess (?:your )?actual)\b/i.test(command);
 }
