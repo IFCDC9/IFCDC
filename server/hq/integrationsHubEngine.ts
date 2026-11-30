@@ -280,7 +280,7 @@ async function buildUsptoTsdrCard(): Promise<IntegrationHubCard> {
     health: {
       healthy: false,
       message: connectivity === "live_read"
-        ? `Last live TSDR read ${lastLive}. Hub does not auto-probe. IP Center reports live_read — not Connected.`
+        ? `Last TSDR probe was a live read at ${lastLive}. Hub does not auto-probe. Cached payloads are not Connected.`
         : hub.message,
     },
     details: [

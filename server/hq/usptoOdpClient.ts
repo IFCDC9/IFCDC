@@ -11,6 +11,8 @@ export type OdpReadResult = {
   error: string | null;
   count: number | null;
   fetchedAt: string;
+  payload: unknown | null;
+  fingerprint: string | null;
 };
 
 function odpKey(): string {
@@ -32,6 +34,8 @@ export async function fetchOdpTrademarkDecisions(): Promise<OdpReadResult> {
       error: "USPTO_ODP_API_KEY is not configured — Trademark Decisions and Proceedings unverified. ODP keys are not TSDR keys.",
       count: null,
       fetchedAt,
+      payload: null,
+      fingerprint: null,
     };
   }
 
@@ -55,11 +59,33 @@ export async function fetchOdpTrademarkDecisions(): Promise<OdpReadResult> {
           : code === 429
             ? "ODP rate limited — decisions unverified."
             : `ODP HTTP ${code} — decisions unverified.`;
-      return { ok: false, connectivity: "unverified", httpStatus: code, error: hint, count: null, fetchedAt };
+      return {
+        ok: false,
+        connectivity: "unverified",
+        httpStatus: code,
+        error: hint,
+        count: null,
+        fetchedAt,
+        payload: null,
+        fingerprint: null,
+      };
     }
-    const json = (await response.json()) as { count?: number };
+    const json = (await response.json()) as { count?: number; patentFileWrapperDataBag?: unknown; trademarkDecisionBag?: unknown };
     const count = typeof json.count === "number" ? json.count : null;
-    return { ok: true, connectivity: "live_read", httpStatus: response.status, error: null, count, fetchedAt };
+    const fingerprint = JSON.stringify({
+      count,
+      keys: json && typeof json === "object" ? Object.keys(json).sort() : [],
+    }).slice(0, 2000);
+    return {
+      ok: true,
+      connectivity: "live_read",
+      httpStatus: response.status,
+      error: null,
+      count,
+      fetchedAt,
+      payload: json,
+      fingerprint,
+    };
   } catch (error) {
     const timeout = error instanceof Error && error.name === "AbortError";
     return {
@@ -69,6 +95,8 @@ export async function fetchOdpTrademarkDecisions(): Promise<OdpReadResult> {
       error: timeout ? "ODP request timed out — decisions unverified." : "ODP read failed — decisions unverified.",
       count: null,
       fetchedAt,
+      payload: null,
+      fingerprint: null,
     };
   } finally {
     clearTimeout(timer);

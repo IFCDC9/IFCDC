@@ -29,8 +29,14 @@ export const USPTO_ODP_API_ORIGIN = "https://api.uspto.gov";
 export const USPTO_ODP_TMD_SEARCH_PATH = `/api/v1/trademark/decision-proceeding/search?q=serialNumber:${IFCDC_TRADEMARK_SERIAL}`;
 export const USPTO_ODP_TMD_PUBLIC_URL = "https://data.uspto.gov/apis/trademark-decisions/search";
 export const USPTO_ODP_MANAGE_KEY_URL = "https://data.uspto.gov/apis";
+/** Official TSDR key manager (still cited by live tsdrapi 401 body). MyUSPTO SPA; sign in first. */
 export const USPTO_TSDR_API_MANAGER_URL = "https://account.uspto.gov/api-manager/";
 export const USPTO_TSDR_FAQ_URL = "https://tsdr.uspto.gov/faqview";
+export const USPTO_TSDR_BULK_DATA_URL =
+  "https://www.uspto.gov/trademarks/apply/check-status-view-documents/trademark-bulk-data";
+export const USPTO_TSDR_KEY_GUIDE_PDF_URL =
+  "https://www.uspto.gov/sites/default/files/documents/tm-enterprise-api-user-guide-v2.pdf";
+export const USPTO_TSDR_HELP_EMAIL = "APIhelp@uspto.gov";
 
 export const SOU_OR_EXTENSION_DEADLINE_ID = "sou-or-extension-after-noa";
 export const DEADLINE_ALERT_WINDOWS_DAYS = [30, 14, 7] as const;
@@ -162,6 +168,9 @@ export function parseTsdrSnapshot(payload: unknown): {
   goodsServices: string | null;
   noticeOfAllowanceDate: string | null;
   publicationDate: string | null;
+  statementOfUseDate: string | null;
+  extensionGrantedDate: string | null;
+  abandonmentDate: string | null;
 } {
   const keys = (names: string[]) => walkFind(payload, names.map((n) => n.toLowerCase()));
   return {
@@ -176,6 +185,19 @@ export function parseTsdrSnapshot(payload: unknown): {
     goodsServices: keys(["goodsservicesdescriptiontext", "goodsandservices", "descriptionofgoodsandservices"]),
     noticeOfAllowanceDate: keys(["noticeofallowancedate", "noadate", "noticeofallowanceissuedate"]),
     publicationDate: keys(["publicationdate", "officialgazettedate"]),
+    statementOfUseDate: keys([
+      "statementofusedate",
+      "soufileddate",
+      "dateofstatementofuse",
+      "statementofusefilingdate",
+    ]),
+    extensionGrantedDate: keys([
+      "extensionoftimegranteddate",
+      "extensiongranteddate",
+      "extenddate",
+      "extensionoftimefileddate",
+    ]),
+    abandonmentDate: keys(["abandonmentdate", "abandonmentdateof", "dateabandoned"]),
   };
 }
 
@@ -212,15 +234,103 @@ export function statementOfUseOrExtensionDue(noticeOfAllowanceDate: string | nul
   return addCalendarMonthsUtc(String(noticeOfAllowanceDate ?? ""), 6);
 }
 
-export function fingerprintTsdrChange(parsed: ReturnType<typeof parseTsdrSnapshot>): string {
+export function fingerprintTsdrChange(
+  parsed: ReturnType<typeof parseTsdrSnapshot>,
+  extras?: { documentFingerprint?: string | null; odpFingerprint?: string | null },
+): string {
   return [
     parsed.statusText,
     parsed.statusCode,
     parsed.registrationNumber,
     parsed.registrationDate,
     parsed.noticeOfAllowanceDate,
+    parsed.statementOfUseDate,
+    parsed.extensionGrantedDate,
+    parsed.abandonmentDate,
     parsed.serialNumber,
+    extras?.documentFingerprint ?? "",
+    extras?.odpFingerprint ?? "",
   ]
     .map((v) => String(v ?? "").trim())
     .join("|");
+}
+
+export function fingerprintDocumentList(
+  docs: Array<{ title: string; date: string | null; code: string | null }>,
+): string {
+  return docs
+    .map((d) => `${d.code || ""}|${d.date || ""}|${d.title}`)
+    .sort()
+    .join("\n");
+}
+
+function statusLooksAbandoned(parsed: ReturnType<typeof parseTsdrSnapshot>): boolean {
+  const blob = `${parsed.statusText || ""} ${parsed.statusCode || ""}`.toLowerCase();
+  return Boolean(parsed.abandonmentDate) || /\babandon/.test(blob);
+}
+
+function statusLooksRegistered(parsed: ReturnType<typeof parseTsdrSnapshot>, serial = IFCDC_TRADEMARK_SERIAL): boolean {
+  return Boolean(isRegistrationNumber(parsed.registrationNumber, serial) && parsed.registrationDate);
+}
+
+/** Recompute SOU/extension due date from last successful official payload. */
+export function reconcileSouOrExtensionDeadline(
+  parsed: ReturnType<typeof parseTsdrSnapshot>,
+  serial = IFCDC_TRADEMARK_SERIAL,
+): {
+  active: boolean;
+  dueAt: string | null;
+  source: string;
+  reason: string;
+} {
+  if (statusLooksRegistered(parsed, serial)) {
+    return {
+      active: false,
+      dueAt: null,
+      source: "tsdr_registered",
+      reason: "Official TSDR payload includes a registration number and date. SOU/extension alerts are cancelled.",
+    };
+  }
+  if (statusLooksAbandoned(parsed)) {
+    return {
+      active: false,
+      dueAt: null,
+      source: "tsdr_abandoned",
+      reason: "Official TSDR payload indicates abandonment. SOU/extension alerts are cancelled.",
+    };
+  }
+  if (normalizeUsptoDate(parsed.statementOfUseDate)) {
+    return {
+      active: false,
+      dueAt: null,
+      source: "tsdr_sou_filed",
+      reason: "Official TSDR payload includes a Statement of Use date. SOU/extension clock alerts are cancelled.",
+    };
+  }
+  const extension = normalizeUsptoDate(parsed.extensionGrantedDate);
+  if (extension) {
+    const due = addCalendarMonthsUtc(extension, 6);
+    return {
+      active: Boolean(due),
+      dueAt: due,
+      source: "tsdr_extension",
+      reason: `Due date recomputed as six calendar months after TSDR extension date ${extension}.`,
+    };
+  }
+  const noa = normalizeUsptoDate(parsed.noticeOfAllowanceDate);
+  const due = statementOfUseOrExtensionDue(noa);
+  if (noa && due) {
+    return {
+      active: true,
+      dueAt: due,
+      source: "tsdr_noa",
+      reason: `Computed as six calendar months after TSDR Notice of Allowance date ${noa}.`,
+    };
+  }
+  return {
+    active: false,
+    dueAt: null,
+    source: "unverified",
+    reason: "No official NOA, extension, SOU, registration, or abandonment date on the last successful TSDR payload.",
+  };
 }

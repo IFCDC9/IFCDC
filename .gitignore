@@ -16,5 +16,6 @@ data/*.db
 data/backups/
 data/uploads/
 data/hq-uploads/
+data/ip/
 .local/
 .config/

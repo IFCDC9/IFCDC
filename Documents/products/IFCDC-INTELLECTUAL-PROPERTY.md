@@ -31,20 +31,35 @@ Continue **IFCDC℠** until federal registration is issued **and** Founder appro
 
 Official docs do **not** treat ODP and TSDR keys as interchangeable.
 
-TSDR API Manager (USPTO.gov login required): https://account.uspto.gov/api-manager/  
-If that SPA shows HTTP 400 / Page Not Found, sign in at https://account.uspto.gov/ first, then open the API Manager and select **TSDR**. Historical catalog URLs under `developer.uspto.gov/api-catalog/tsdr-data-api` currently redirect to Open Data Portal home (`data.uspto.gov/home`) — they are not the TSDR key manager.
+### TSDR key process (verified 2026-11-30, no credential used)
 
-ODP key management: https://data.uspto.gov/apis (Manage API Key). TSDR casestatus is listed on ODP as a **separate** application (TSDR), not an ODP product.
+| URL | What was verified |
+|---|---|
+| https://account.uspto.gov/api-manager/ | **HTTP 200**, `text/html`, title **MyUSPTO** (SPA shell; unauthenticated fetch is the login app, last-modified 2026-10-23). Anonymous HTTP clients that do not execute the SPA may report 404; `curl` received 200. |
+| https://account.uspto.gov/ | HTTP 200, same MyUSPTO shell. Sign in here first if the manager route looks empty. |
+| https://tsdrapi.uspto.gov/ (no key) | **HTTP 401** body still says: “Register for an API key at https://account.uspto.gov/api-manager/.” This is the live TSDR gateway’s own onboarding URL. |
+| https://tsdr.uspto.gov/faqview | HTTP 200. FAQ: “As of October 2, 2020, you must register… See https://account.uspto.gov/api-manager/.” |
+| https://www.uspto.gov/trademarks/apply/check-status-view-documents/trademark-bulk-data | HTTP 200. “You must register for an API key in order to use the TSDR APIs.” Help: APIhelp@uspto.gov. |
+| https://www.uspto.gov/sites/default/files/documents/tm-enterprise-api-user-guide-v2.pdf | HTTP 200, real PDF (`%PDF`). Quote: “Sign in to the API Key Manager at https://account.uspto.gov/api-manager/” then “Select TSDR… Request API key.” Header name must be exactly `USPTO-API-KEY`. |
+| https://developer.uspto.gov/api-catalog/tsdr-data-api | HTTP 301 → **https://data.uspto.gov/home** (ODP). Not a TSDR key manager. |
+| https://developer.uspto.gov/files/tsdr-api-key-manager-user-guide | Same redirect to ODP home. |
+| https://data.uspto.gov/documents/documents/TSDR-API-Key-Manager-user-guide.pdf | HTTP 200 but **HTML SPA** (~12 KB), not the PDF (ODP login wall). |
+
+**Working Founder path:** USPTO.gov account → sign in at https://account.uspto.gov/ → open https://account.uspto.gov/api-manager/ → select **TSDR (Trademark Search and Data Retrieval) API** → Request API key → store only as `USPTO_TSDR_API_KEY`. Do not paste that value into ODP (`X-API-KEY` / `USPTO_ODP_API_KEY`).
+
+ODP key management remains https://data.uspto.gov/apis (already active for Founder). TSDR casestatus is **not** an ODP product.
 
 ## Connectivity
 
-**unverified** unless a live read is stored. 401 / 429 / timeout / missing key → unverified, never “connected”. Hub GET does not probe TSDR. Manual Founder refresh + 24h scheduled casestatus only. Document PDF and ODP search run on **manual** Founder refresh only (PDF rate limit 4/min).
+Connection **health** is the last probe result. A cached successful payload is stored separately and is **not** shown as Connected / live probe when the last probe is stale or failed.
+
+**unverified** unless the last probe was a live GET. 401 / 429 / timeout / missing key → unverified. Hub GET does not probe. Founder **Test TSDR** and **Test ODP** are independent; missing the other key must not fail the one being tested. Manual TSDR refresh (casestatus + casedocs) and 24h scheduled reads. No aggressive polling. PDF GET is rate-limited (4/min per TSDR guide).
 
 Public TSDR: [serial 99748115](https://tsdr.uspto.gov/#caseNumber=99748115&caseSearchType=US_APPLICATION&caseType=DEFAULT&searchType=statusSearch)
 
 ## Alerts
 
-AURA / `@ifcdc/notifications` Founder alerts at **30, 14, and 7 days** before a due date stored from a **live TSDR NOA date**. No new microservice.
+AURA / `@ifcdc/notifications` Founder alerts at **30, 14, and 7 days** before a due date stored from a **live TSDR payload** (NOA + six calendar months, or extension date + six months). Unique HQ row per deadline + window + due date. If email send fails, the marker is **not** kept (retry-safe). SOU filed, registration, or abandonment on official TSDR cancels the clock and obsolete markers. No new microservice.
 
 ## Architecture freeze
 

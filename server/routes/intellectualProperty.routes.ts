@@ -5,6 +5,8 @@ import {
   approveRegisteredSymbol,
   captureWebsiteEvidence,
   getIntellectualPropertyDashboard,
+  probeOdpConnection,
+  probeTsdrConnection,
   publishEvidence,
   recordStatusOverride,
   refreshTsdr,
@@ -34,6 +36,18 @@ router.get("/dashboard", async (req, res) => {
 router.post("/tsdr/refresh", async (req, res) => {
   if (!founderRequired(req, res)) return;
   const result = await refreshTsdr({ actorEmail: req.hqUser?.email || null, source: "manual" });
+  res.json({ ...result, dashboard: await getIntellectualPropertyDashboard() });
+});
+
+router.post("/tsdr/test", async (req, res) => {
+  if (!founderRequired(req, res)) return;
+  const result = await probeTsdrConnection({ actorEmail: req.hqUser?.email || null });
+  res.json({ ...result, dashboard: await getIntellectualPropertyDashboard() });
+});
+
+router.post("/odp/test", async (req, res) => {
+  if (!founderRequired(req, res)) return;
+  const result = await probeOdpConnection({ actorEmail: req.hqUser?.email || null, source: "connection_test" });
   res.json({ ...result, dashboard: await getIntellectualPropertyDashboard() });
 });
 

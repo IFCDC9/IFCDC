@@ -19,6 +19,8 @@ type Dashboard = {
   };
   tsdr: {
     connectivity: "unverified" | "live_read";
+    lastSuccessfulConnectivity?: "unverified" | "live_read";
+    cachedReadUnverified?: boolean;
     apiKeyConfigured: boolean;
     lastLiveReadAt: string | null;
     lastAttemptAt: string | null;
@@ -31,10 +33,17 @@ type Dashboard = {
     publicTsdrUrl: string;
     publicAssignmentUrl: string;
     apiManagerUrl?: string;
+    faqUrl?: string;
+    bulkDataUrl?: string;
+    keyGuidePdfUrl?: string;
   };
   odp?: {
     apiKeyConfigured: boolean;
     connectivity: "unverified" | "live_read";
+    lastSuccessfulConnectivity?: "unverified" | "live_read";
+    cachedReadUnverified?: boolean;
+    lastLiveReadAt?: string | null;
+    lastAttemptAt?: string | null;
     lastError: string | null;
     publicUrl: string;
     manageKeyUrl: string;
@@ -46,6 +55,9 @@ type Dashboard = {
     noticeOfAllowanceDate: string | null;
     alertWindows: number[];
     officialDocumentBundleStored: boolean;
+    officialDocumentBundleVerification?: string;
+    officialDocumentSha256?: string | null;
+    officialDocumentBytes?: number | null;
   };
   registeredSymbolGate: { ok: boolean; reason: string };
   documents: Array<{ id: string; title: string; document_code: string | null; official_date: string | null }>;
@@ -97,6 +109,16 @@ const IntellectualPropertyCenterPage: React.FC = () => {
     mutationFn: () => api<{ message: string; dashboard: Dashboard }>("/tsdr/refresh", { method: "POST", body: "{}" }),
     onSuccess: applyDashboard,
     onError: (error) => setMessage(error instanceof Error ? error.message : "Refresh failed"),
+  });
+  const testTsdr = useMutation({
+    mutationFn: () => api<{ message: string; dashboard: Dashboard }>("/tsdr/test", { method: "POST", body: "{}" }),
+    onSuccess: applyDashboard,
+    onError: (error) => setMessage(error instanceof Error ? error.message : "TSDR test failed"),
+  });
+  const testOdp = useMutation({
+    mutationFn: () => api<{ message: string; dashboard: Dashboard }>("/odp/test", { method: "POST", body: "{}" }),
+    onSuccess: applyDashboard,
+    onError: (error) => setMessage(error instanceof Error ? error.message : "ODP test failed"),
   });
   const approve = useMutation({
     mutationFn: () =>
@@ -152,7 +174,8 @@ const IntellectualPropertyCenterPage: React.FC = () => {
   });
 
   const d = query.data;
-  const live = d?.tsdr.connectivity === "live_read";
+  const liveProbe = d?.tsdr.connectivity === "live_read";
+  const cachedTsdr = Boolean(d?.tsdr.cachedReadUnverified);
 
   return (
     <HQLayout
@@ -175,8 +198,9 @@ const IntellectualPropertyCenterPage: React.FC = () => {
               <strong style={{ fontSize: "1.4rem" }}>{d.mark.publicDisplay}</strong>
             </div>
             <div className="hq-panel" style={{ padding: "1rem" }}>
-              <div className="hq-muted-text">TSDR connectivity</div>
-              <StatusBadge label={live ? "live read" : "unverified"} variant={live ? "success" : "warning"} />
+              <div className="hq-muted-text">TSDR connection health</div>
+              <StatusBadge label={liveProbe ? "live probe" : "unverified"} variant={liveProbe ? "success" : "warning"} />
+              {cachedTsdr && <div className="hq-muted-text">Cached payload is not a live connection</div>}
             </div>
             <div className="hq-panel" style={{ padding: "1rem" }}>
               <div className="hq-muted-text">Serial (not a registration)</div>
@@ -188,16 +212,20 @@ const IntellectualPropertyCenterPage: React.FC = () => {
           <div className="hq-grid-2 hq-fade-in">
             <HqPanel title="USPTO TSDR (read-only)" subtitle="Authorized casestatus GET only · no TEAS · no payments">
               <p className="hq-muted-text">
-                API key: {d.tsdr.apiKeyConfigured ? "configured" : "missing"}. Last live read: {d.tsdr.lastLiveReadAt || "never"}.
-                Last attempt: {d.tsdr.lastAttemptAt || "never"}.
+                TSDR key: {d.tsdr.apiKeyConfigured ? "configured" : "missing"}. Connection health is the last probe
+                ({d.tsdr.connectivity}), not a cached success. Last successful payload: {d.tsdr.lastLiveReadAt || "never"}.
+                Last probe: {d.tsdr.lastAttemptAt || "never"}.
               </p>
-              {!live && <p>{d.tsdr.lastError}</p>}
-              <p>TSDR-reported status: {d.tsdr.parsed.statusText || "not stated (unverified or absent from last payload)"}</p>
+              {!liveProbe && <p>{d.tsdr.lastError}</p>}
+              <p>TSDR-reported status (last successful payload): {d.tsdr.parsed.statusText || "not stated (unverified or absent from last payload)"}</p>
               <p>Registration number: {d.tsdr.parsed.registrationNumber || "none on last live payload"}</p>
               <p>Registration date: {d.tsdr.parsed.registrationDate || "none on last live payload"}</p>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.75rem" }}>
-                <button type="button" className="hq-btn hq-btn-primary hq-btn-sm" disabled={refresh.isPending} onClick={() => refresh.mutate()}>
-                  <RefreshCw size={14} /> Manual TSDR refresh
+                <button type="button" className="hq-btn hq-btn-primary hq-btn-sm" disabled={testTsdr.isPending} onClick={() => testTsdr.mutate()}>
+                  <RefreshCw size={14} /> Test TSDR connection
+                </button>
+                <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={refresh.isPending} onClick={() => refresh.mutate()}>
+                  Manual TSDR refresh
                 </button>
                 <a className="hq-btn hq-btn-secondary hq-btn-sm" href={d.tsdr.publicTsdrUrl} target="_blank" rel="noopener noreferrer">
                   Official TSDR <ExternalLink size={14} />
@@ -231,7 +259,11 @@ const IntellectualPropertyCenterPage: React.FC = () => {
 
             <HqPanel title="Official documents" subtitle="TSDR casedocs metadata · NOA PDF only if live TSDR document GET succeeds">
               <p className="hq-muted-text">
-                Official document bundle stored: {d.souDeadline?.officialDocumentBundleStored ? "yes (HQ data dir)" : "no — unverified until a live TSDR casedocs PDF read"}.
+                Official document bundle: {d.souDeadline?.officialDocumentBundleStored ? "stored under HQ data/ip/99748115" : "unverified"}.
+                Verification: {d.souDeadline?.officialDocumentBundleVerification || "unverified"}.
+                {d.souDeadline?.officialDocumentSha256
+                  ? ` SHA-256 ${d.souDeadline.officialDocumentSha256.slice(0, 12)}… (${d.souDeadline.officialDocumentBytes ?? 0} bytes).`
+                  : " XML/metadata may exist while the PDF GET remains unverified."}
               </p>
               <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
                 {d.documents.map((doc) => (
@@ -244,13 +276,24 @@ const IntellectualPropertyCenterPage: React.FC = () => {
             </HqPanel>
 
             <HqPanel title="Open Data Portal (separate from TSDR)" subtitle="Trademark Decisions and Proceedings · X-API-KEY">
-              <StatusBadge label={d.odp?.connectivity === "live_read" ? "live read" : "unverified"} variant={d.odp?.connectivity === "live_read" ? "success" : "warning"} />
-              <p className="hq-muted-text">ODP key: {d.odp?.apiKeyConfigured ? "configured" : "missing"}.</p>
-              <p>{d.odp?.lastError}</p>
+              <StatusBadge label={d.odp?.connectivity === "live_read" ? "live probe" : "unverified"} variant={d.odp?.connectivity === "live_read" ? "success" : "warning"} />
+              <p className="hq-muted-text">
+                ODP key: {d.odp?.apiKeyConfigured ? "configured" : "missing"}. Health is the last ODP probe, independent of TSDR.
+                Last successful ODP read: {d.odp?.lastLiveReadAt || "never"}. Last probe: {d.odp?.lastAttemptAt || "never"}.
+              </p>
+              {d.odp?.connectivity !== "live_read" && <p>{d.odp?.lastError}</p>}
               <p className="hq-muted-text">{d.odp?.note}</p>
-              <a className="hq-btn hq-btn-secondary hq-btn-sm" href={d.odp?.publicUrl} target="_blank" rel="noopener noreferrer">
-                ODP Trademark Decisions <ExternalLink size={14} />
-              </a>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.75rem" }}>
+                <button type="button" className="hq-btn hq-btn-primary hq-btn-sm" disabled={testOdp.isPending} onClick={() => testOdp.mutate()}>
+                  Test ODP connection
+                </button>
+                <a className="hq-btn hq-btn-secondary hq-btn-sm" href={d.odp?.publicUrl} target="_blank" rel="noopener noreferrer">
+                  ODP Trademark Decisions <ExternalLink size={14} />
+                </a>
+                <a className="hq-btn hq-btn-secondary hq-btn-sm" href={d.odp?.manageKeyUrl} target="_blank" rel="noopener noreferrer">
+                  Manage ODP key <ExternalLink size={14} />
+                </a>
+              </div>
             </HqPanel>
 
             <HqPanel title="Deadlines" subtitle="SOU/extension from live TSDR NOA date · 30/14/7 AURA alerts">
