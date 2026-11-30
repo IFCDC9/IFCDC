@@ -7,8 +7,13 @@ import {
   IFCDC_INITIAL_SOU_OR_EXTENSION_DUE_CALCULATED,
   IFCDC_NOA_DATE_CONFIRMED,
   IFCDC_TRADEMARK_SERIAL,
+  USPTO_ODP_API_ORIGIN,
+  USPTO_ODP_TMD_PUBLIC_URL,
+  USPTO_ODP_TMD_SEARCH_PATH,
   canEnableRegisteredSymbol,
   classifyTsdrHttpFailure,
+  countGrantedSouExtensions,
+  extractNoticeOfAllowanceDateFromOfficialXml,
   fingerprintOdpDecisions,
   isAllowedEvidenceUrl,
   isRegistrationNumber,
@@ -155,6 +160,7 @@ const {
   persistSouDeadlineFromTsdr,
   maybeSendDeadlineAlerts,
   importFounderOfficialDocument,
+  confirmFounderVerifiedNoa,
   resetIntellectualPropertyConnectionGuards,
   intellectualPropertyConnectionGuardState,
   setIntellectualPropertyAlertMailer,
@@ -459,6 +465,34 @@ test("connection tests reject overlap and enforce cooldown per connector", async
   }
 });
 
+test("filed SOU extensions do not advance the TMEP clock; granted extensions do", () => {
+  const filed = parseTsdrSnapshot({
+    noticeOfAllowanceDate: "2026-10-13",
+    events: [
+      {
+        documentDescription: "Request for Extension of Time to File a Statement of Use filed",
+        date: "2027-03-01",
+      },
+    ],
+    extensionRequestNumber: 1,
+    extensionOfTimeFiledDate: "2027-03-01",
+  });
+  assert.equal(filed.grantedExtensionCount, 0);
+  assert.equal(countGrantedSouExtensions({ extensionRequestNumber: 1, status: "Extension of Time pending" }), 0);
+  const filedReconciled = reconcileSouOrExtensionDeadline(filed);
+  assert.equal(filedReconciled.dueAt, IFCDC_INITIAL_SOU_OR_EXTENSION_DUE_CALCULATED);
+  assert.equal(filedReconciled.grantedExtensionCount, 0);
+  const granted = reconcileSouOrExtensionDeadline(
+    parseTsdrSnapshot({
+      noticeOfAllowanceDate: "2026-10-13",
+      events: [{ documentDescription: "Extension of Time Granted", date: "2027-03-01" }],
+    }),
+  );
+  assert.equal(granted.grantedExtensionCount, 1);
+  assert.equal(granted.dueAt, "2027-10-13");
+  assert.equal(granted.dueAtAuthority, "calculated_deadline");
+});
+
 test("Founder-only official document import validates PDF/XML and records provenance", async () => {
   const pdf = Buffer.from("%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n", "latin1");
   const ok = validateFounderUsptoImport(pdf, "NOA-99748115.pdf");
@@ -482,6 +516,168 @@ test("Founder-only official document import validates PDF/XML and records proven
   assert.ok(row);
   assert.equal(row?.original_filename, "Notice-of-Allowance.pdf");
   assert.ok(row?.sha256);
+});
+
+test("concurrent email workers cannot send duplicate deadline alerts", async () => {
+  await persistSouDeadlineFromTsdr(parseTsdrSnapshot({ noticeOfAllowanceDate: "2026-06-05" }));
+  let sends = 0;
+  setIntellectualPropertyAlertMailer(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    sends += 1;
+    return { success: true, messageId: `concurrent-${sends}` };
+  });
+  try {
+    const [a, b] = await Promise.all([maybeSendDeadlineAlerts(), maybeSendDeadlineAlerts()]);
+    assert.equal(a.sent + b.sent, 3);
+    assert.equal(sends, 3);
+    const dash = await getIntellectualPropertyDashboard();
+    const rows = dash.souDeadline.alertsSent as Array<{ channel?: string }>;
+    assert.equal(rows.filter((r) => r.channel === "email").length, 3);
+    assert.equal(rows.filter((r) => r.channel === "in_app").length, 3);
+  } finally {
+    setIntellectualPropertyAlertMailer(null);
+  }
+});
+
+test("Founder-confirmed official NOA supports calculated deadlines without live TSDR API", async () => {
+  const priorTsdr = process.env.USPTO_TSDR_API_KEY;
+  process.env.USPTO_TSDR_API_KEY = "";
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const href = String(input);
+    if (href.includes("127.0.0.1") || href.includes("localhost")) return original(input, init);
+    return { ok: false, status: 401, text: async () => "" };
+  }) as typeof fetch;
+  const xml = `<?xml version="1.0"?><case><noticeOfAllowanceDate>2026-10-13</noticeOfAllowanceDate></case>`;
+  assert.equal(extractNoticeOfAllowanceDateFromOfficialXml(xml), IFCDC_NOA_DATE_CONFIRMED);
+  try {
+    await probeTsdrConnection({ actorEmail: "service@ifcdc.org" });
+    await persistSouDeadlineFromTsdr(parseTsdrSnapshot({ status: "Pending" }));
+    const imported = await importFounderOfficialDocument({
+      actorEmail: "service@ifcdc.org",
+      fileName: "NOA-99748115.xml",
+      base64: Buffer.from(xml, "utf8").toString("base64"),
+    });
+    assert.equal(imported.ok, true);
+    const before = await getIntellectualPropertyDashboard();
+    assert.equal(before.tsdr.connectivity, "unverified");
+    const denied = await confirmFounderVerifiedNoa({
+      actorEmail: "service@ifcdc.org",
+      documentId: imported.id!,
+      confirm: false,
+    });
+    assert.equal(denied.ok, false);
+    const confirmed = await confirmFounderVerifiedNoa({
+      actorEmail: "service@ifcdc.org",
+      documentId: imported.id!,
+      confirm: true,
+    });
+    assert.equal(confirmed.ok, true);
+    const dash = await getIntellectualPropertyDashboard();
+    assert.equal(dash.tsdr.connectivity, "unverified");
+    assert.equal(dash.souDeadline.noticeOfAllowanceDate, IFCDC_NOA_DATE_CONFIRMED);
+    assert.equal(dash.souDeadline.dueAt, IFCDC_INITIAL_SOU_OR_EXTENSION_DUE_CALCULATED);
+    assert.equal(dash.souDeadline.dueAtAuthority, "calculated_deadline");
+    assert.equal(dash.souDeadline.noaVerificationMethod, "manual_founder_verification");
+    assert.match(String(dash.souDeadline.noaVerificationLabel), /Manual Founder verification/i);
+    assert.match(String(dash.souDeadline.noaVerificationLabel), /not a live TSDR API/i);
+    assert.match(String(dash.souDeadline.dueAtLabel), /Calculated/i);
+    assert.equal(dash.souDeadline.source, "founder_verified_noa");
+    const mismatch = await importFounderOfficialDocument({
+      actorEmail: "service@ifcdc.org",
+      fileName: "wrong-noa.xml",
+      base64: Buffer.from(`<?xml version="1.0"?><noticeOfAllowanceDate>2025-01-01</noticeOfAllowanceDate>`, "utf8").toString("base64"),
+    });
+    const rejected = await confirmFounderVerifiedNoa({
+      actorEmail: "service@ifcdc.org",
+      documentId: mismatch.id!,
+      confirm: true,
+    });
+    assert.equal(rejected.ok, false);
+    const kept = await persistSouDeadlineFromTsdr(parseTsdrSnapshot({ status: "Pending" }));
+    assert.equal(kept.source, "founder_verified_noa");
+    const alerts = await maybeSendDeadlineAlerts();
+    assert.ok(alerts.sent + alerts.skipped + alerts.failed >= 0);
+  } finally {
+    globalThis.fetch = original;
+    process.env.USPTO_TSDR_API_KEY = priorTsdr;
+  }
+});
+
+test("manual and scheduled TSDR refresh share in-flight and cooldown with Test TSDR", async () => {
+  resetIntellectualPropertyConnectionGuards();
+  const original = globalThis.fetch;
+  let releaseHold: (() => void) | undefined;
+  const hold = new Promise<void>((resolve) => {
+    releaseHold = resolve;
+  });
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const href = String(input);
+    if (href.includes("127.0.0.1") || href.includes("localhost")) return original(input, init);
+    if (href.includes("tsdrapi")) {
+      await hold;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ serialNumber: "99748115", noticeOfAllowanceDate: "2026-10-13" }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ count: 0 }) };
+  }) as typeof fetch;
+  try {
+    const first = refreshTsdr({ actorEmail: "service@ifcdc.org", source: "manual", force: true });
+    for (let i = 0; i < 80 && !intellectualPropertyConnectionGuardState().tsdrInFlight; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(intellectualPropertyConnectionGuardState().tsdrInFlight, true);
+    const scheduled = await refreshTsdr({ actorEmail: "system@ifcdc.org", source: "scheduled" });
+    assert.equal(scheduled.skipped, true);
+    assert.match(scheduled.message, /skipped|in flight/i);
+    const overlapTest = await probeTsdrConnection({ actorEmail: "service@ifcdc.org", enforceGuards: true });
+    assert.match(overlapTest.message, /in flight/i);
+    const overlapHttp = await call("/tsdr/refresh", "POST", {});
+    assert.equal(overlapHttp.status, 429);
+    releaseHold?.();
+    const done = await first;
+    assert.equal(done.connectivity, "live_read");
+    const cooled = await refreshTsdr({ actorEmail: "service@ifcdc.org", source: "manual" });
+    assert.match(cooled.message, /cooldown/i);
+    const cooledHttp = await call("/tsdr/refresh", "POST", {});
+    assert.equal(cooledHttp.status, 429);
+  } finally {
+    globalThis.fetch = original;
+    resetIntellectualPropertyConnectionGuards();
+  }
+});
+
+test("ODP path is independent of TSDR and uses official api.uspto.gov search", async () => {
+  assert.equal(USPTO_ODP_TMD_PUBLIC_URL, "https://data.uspto.gov/apis/trademark-decisions/search");
+  assert.equal(USPTO_ODP_API_ORIGIN, "https://api.uspto.gov");
+  assert.equal(USPTO_ODP_TMD_SEARCH_PATH, `/api/v1/trademark/decision-proceeding/search?q=serialNumber:${IFCDC_TRADEMARK_SERIAL}`);
+  const priorTsdr = process.env.USPTO_TSDR_API_KEY;
+  const priorOdp = process.env.USPTO_ODP_API_KEY;
+  process.env.USPTO_TSDR_API_KEY = "";
+  process.env.USPTO_ODP_API_KEY = "odp-only-key";
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const href = String(input);
+    assert.equal(href.includes("tsdrapi.uspto.gov"), false, href);
+    assert.equal(href, `${USPTO_ODP_API_ORIGIN}${USPTO_ODP_TMD_SEARCH_PATH}`);
+    assert.equal((init?.headers as Record<string, string>)?.["X-API-KEY"], "odp-only-key");
+    return { ok: true, status: 200, json: async () => ({ count: 0, trademarkDecisionsDataBag: [] }) };
+  }) as typeof fetch;
+  try {
+    const result = await probeOdpConnection({ actorEmail: "service@ifcdc.org", source: "connection_test" });
+    assert.equal(result.connectivity, "live_read");
+    const dash = await getIntellectualPropertyDashboard();
+    assert.equal(dash.odp.connectivity, "live_read");
+    assert.equal(dash.tsdr.apiKeyConfigured, false);
+    assert.equal(dash.mark.publicDisplay, "IFCDC℠");
+  } finally {
+    globalThis.fetch = original;
+    process.env.USPTO_TSDR_API_KEY = priorTsdr;
+    process.env.USPTO_ODP_API_KEY = priorOdp;
+  }
 });
 
 test("public HTML and JS include ℠ and TSDR link", () => {

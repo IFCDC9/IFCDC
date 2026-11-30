@@ -54,6 +54,9 @@ type Dashboard = {
     source: string | null;
     noticeOfAllowanceDate: string | null;
     noticeOfAllowanceAuthority?: string;
+    noaVerificationMethod?: "live_tsdr_api" | "manual_founder_verification" | "unverified";
+    noaVerificationLabel?: string;
+    dueAtLabel?: string;
     dueAtAuthority?: string;
     grantedExtensionCount?: number;
     formula?: string;
@@ -76,6 +79,7 @@ type Dashboard = {
     official_date: string | null;
     source?: string;
     original_filename?: string | null;
+    verification_status?: string | null;
   }>;
   deadlines: Array<{ id: string; label: string; due_at: string | null; notes: string | null }>;
   evidence: Array<{
@@ -97,7 +101,13 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { "Content-Type": "application/json", ...init?.headers },
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error((data as { error?: string }).error || "IP Center request failed");
+  if (!response.ok) {
+    throw new Error(
+      (data as { message?: string; error?: string }).message ||
+        (data as { error?: string }).error ||
+        "IP Center request failed",
+    );
+  }
   return data as T;
 }
 
@@ -185,6 +195,15 @@ const IntellectualPropertyCenterPage: React.FC = () => {
       }),
     onSuccess: applyDashboard,
     onError: (error) => setMessage(error instanceof Error ? error.message : "Import failed"),
+  });
+  const confirmNoa = useMutation({
+    mutationFn: (id: string) =>
+      api<{ message: string; dashboard: Dashboard }>(`/documents/${id}/confirm-noa`, {
+        method: "POST",
+        body: JSON.stringify({ confirm: true }),
+      }),
+    onSuccess: applyDashboard,
+    onError: (error) => setMessage(error instanceof Error ? error.message : "NOA confirmation failed"),
   });
   const deadline = useMutation({
     mutationFn: () =>
@@ -292,7 +311,7 @@ const IntellectualPropertyCenterPage: React.FC = () => {
                   : " XML/metadata may exist while the PDF GET remains unverified."}
               </p>
               <p className="hq-muted-text">
-                Founder import records source=manual_founder_import with capture date, original filename, SHA-256, and size. PDF/XML magic-byte checks only — no virus-scan service is wired in HQ. Does not fabricate first use.
+                Founder import records source=manual_founder_import with capture date, original filename, SHA-256, and size. PDF/XML magic-byte checks only — no virus-scan service is wired in HQ. Imported files are never treated as a live TSDR API read. Does not fabricate first use.
               </p>
               <label className="hq-muted-text" style={{ display: "block", marginTop: "0.75rem" }}>
                 Import official USPTO PDF or XML
@@ -321,7 +340,26 @@ const IntellectualPropertyCenterPage: React.FC = () => {
                   <li key={doc.id}>
                     {doc.title} {doc.document_code ? `(${doc.document_code})` : ""} {doc.official_date || ""}{" "}
                     {doc.source === "manual_founder_import" ? "· Founder import" : ""}{" "}
+                    {doc.source === "tsdr_casedocs_pdf" || String(doc.source || "").includes("tsdr.uspto.gov")
+                      ? "· Live TSDR API / casedocs metadata"
+                      : ""}{" "}
+                    {doc.verification_status === "founder_confirmed"
+                      ? "· Manual Founder verification"
+                      : doc.verification_status === "live_read"
+                        ? "· Live TSDR API verification"
+                        : ""}{" "}
                     {doc.original_filename ? `· ${doc.original_filename}` : ""}
+                    {doc.source === "manual_founder_import" && doc.verification_status !== "founder_confirmed" && (
+                      <button
+                        type="button"
+                        className="hq-btn hq-btn-secondary hq-btn-sm"
+                        style={{ marginLeft: "0.5rem" }}
+                        disabled={confirmNoa.isPending}
+                        onClick={() => confirmNoa.mutate(doc.id)}
+                      >
+                        Founder confirm official NOA
+                      </button>
+                    )}
                   </li>
                 ))}
                 {!d.documents.length && <li className="hq-muted-text">No document index stored until a live TSDR documents read succeeds. Use the public TSDR Documents tab while unverified, or Founder-import an official PDF/XML.</li>}
@@ -351,14 +389,17 @@ const IntellectualPropertyCenterPage: React.FC = () => {
 
             <HqPanel title="Deadlines" subtitle="Confirmed USPTO facts vs calculated TMEP windows vs recommendations">
               <p>
+                <strong>NOA verification:</strong> {d.souDeadline?.noaVerificationLabel || "unverified"} ({d.souDeadline?.noaVerificationMethod || "unverified"}).
+              </p>
+              <p>
                 <strong>Confirmed USPTO:</strong> Notice of Allowance date {d.souDeadline?.noticeOfAllowanceDate || "not on last live TSDR payload"} ({d.souDeadline?.noticeOfAllowanceAuthority || "unverified"}).
               </p>
               <p>
-                <strong>Calculated deadline:</strong> SOU or extension window {d.souDeadline?.dueAt || "unverified"} ({d.souDeadline?.dueAtAuthority || "unverified"}).
-                Granted extensions counted: {d.souDeadline?.grantedExtensionCount ?? 0}. Source: {d.souDeadline?.source || "none"}.
+                <strong>Calculated deadline:</strong> {d.souDeadline?.dueAtLabel || d.souDeadline?.dueAt || "unverified"} ({d.souDeadline?.dueAtAuthority || "unverified"}).
+                Granted extensions counted: {d.souDeadline?.grantedExtensionCount ?? 0} (granted only — pending/filed extensions do not add six months). Source: {d.souDeadline?.source || "none"}.
               </p>
               <p className="hq-muted-text">
-                Recorded official NOA {d.souDeadline?.confirmedNoaDefault} → initial calculated due {d.souDeadline?.initialCalculatedDue} with zero extensions (TMEP 1108.01). Calculated dates are not USPTO-stated filing-requirement text unless the TSDR payload includes that due date.
+                Recorded official NOA {d.souDeadline?.confirmedNoaDefault} → initial calculated due {d.souDeadline?.initialCalculatedDue} with zero granted extensions (TMEP 1108.01). Calculated dates stay labeled calculated. They are not USPTO-stated filing-requirement text unless the TSDR payload includes that due date.
               </p>
               <p className="hq-muted-text">{d.souDeadline?.formula}</p>
               <p>
@@ -369,7 +410,7 @@ const IntellectualPropertyCenterPage: React.FC = () => {
                   <a href={d.souDeadline.ituFormsUrl} target="_blank" rel="noopener noreferrer">USPTO Intent-to-Use forms</a>
                 </p>
               )}
-              <p className="hq-muted-text">Alert windows: {(d.souDeadline?.alertWindows || [30, 14, 7]).join(", ")} days before a calculated due date from a live TSDR NOA. Founder-entered rows below are tracking notes only.</p>
+              <p className="hq-muted-text">Alert windows: {(d.souDeadline?.alertWindows || [30, 14, 7]).join(", ")} days before a calculated due date from a live TSDR NOA or a Founder-confirmed official NOA while TSDR is down. Founder-entered rows below are tracking notes only.</p>
               <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
                 {d.deadlines.map((item) => (
                   <li key={item.id}>

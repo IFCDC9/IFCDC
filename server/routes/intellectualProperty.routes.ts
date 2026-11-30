@@ -4,6 +4,7 @@ import { engineeringApprovalAllowed } from "../hq/auraEngineeringWorkflow";
 import {
   approveRegisteredSymbol,
   captureWebsiteEvidence,
+  confirmFounderVerifiedNoa,
   getIntellectualPropertyDashboard,
   importFounderOfficialDocument,
   probeOdpConnection,
@@ -37,7 +38,10 @@ router.get("/dashboard", async (req, res) => {
 router.post("/tsdr/refresh", async (req, res) => {
   if (!founderRequired(req, res)) return;
   const result = await refreshTsdr({ actorEmail: req.hqUser?.email || null, source: "manual" });
-  res.json({ ...result, dashboard: await getIntellectualPropertyDashboard() });
+  res.status(connectionTestBlocked(result.message) ? 429 : 200).json({
+    ...result,
+    dashboard: await getIntellectualPropertyDashboard(),
+  });
 });
 
 function connectionTestBlocked(message: string): boolean {
@@ -74,6 +78,16 @@ router.post("/documents/import", async (req, res) => {
     base64: String(req.body?.base64 ?? ""),
   });
   res.status(result.ok ? 201 : 400).json({ ...result, dashboard: await getIntellectualPropertyDashboard() });
+});
+
+router.post("/documents/:id/confirm-noa", async (req, res) => {
+  if (!founderRequired(req, res)) return;
+  const result = await confirmFounderVerifiedNoa({
+    actorEmail: req.hqUser!.email,
+    documentId: String(req.params.id || ""),
+    confirm: req.body?.confirm === true,
+  });
+  res.status(result.ok ? 200 : 400).json({ ...result, dashboard: await getIntellectualPropertyDashboard() });
 });
 
 router.post("/symbol/approve-registered", async (req, res) => {

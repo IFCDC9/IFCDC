@@ -77,6 +77,8 @@ export type TsdrConnectivity = "unverified" | "live_read";
 export type PublicMarkSymbol = "℠" | "®";
 /** HQ/AURA labeling — never present calculated math as a USPTO-confirmed requirement. */
 export type IpFactAuthority = "confirmed_uspto" | "calculated_deadline" | "recommendation" | "unverified";
+/** How the NOA date was verified — imported PDFs/XML are never live TSDR API. */
+export type IpNoaVerificationMethod = "live_tsdr_api" | "manual_founder_verification" | "unverified";
 
 export type TrademarkSymbolGate = {
   serialNumber: string;
@@ -220,7 +222,6 @@ export function parseTsdrSnapshot(payload: unknown): {
       "extensionoftimegranteddate",
       "extensiongranteddate",
       "extenddate",
-      "extensionoftimefileddate",
     ]),
     abandonmentDate: keys(["abandonmentdate", "abandonmentdateof", "dateabandoned"]),
     grantedExtensionCount: countGrantedSouExtensions(payload),
@@ -259,13 +260,21 @@ function walkNumeric(node: unknown, keys: string[]): number | null {
  * Count granted SOU extensions from official TSDR events/fields.
  * Dates of filing or grant are identifiers only — they do not rebase the six-month clock.
  */
+function eventLooksLikeGrantedSouExtension(blob: string): boolean {
+  const text = blob.toLowerCase();
+  if (!/extension of time/.test(text) && !/\bsou extension\b/.test(text)) return false;
+  if (/\b(denied|abandoned|withdrawn|not granted)\b/.test(text)) return false;
+  const granted = /\b(granted|grant)\b/.test(text);
+  const filedOnly = /\b(filed|pending|submitted|requested|request for extension)\b/.test(text);
+  if (filedOnly && !granted) return false;
+  return granted;
+}
+
 export function countGrantedSouExtensions(payload: unknown): number {
   const explicit = walkNumeric(payload, [
     "grantedextensioncount",
     "numberofextensionsgranted",
     "extensionsgranted",
-    "souextensioncount",
-    "extensionrequestnumber",
   ]);
   const grantIds = new Set<string>();
   const visit = (node: unknown): void => {
@@ -280,9 +289,7 @@ export function countGrantedSouExtensions(payload: unknown): number {
       .map((v) => (typeof v === "string" || typeof v === "number" ? String(v) : ""))
       .join(" ")
       .toLowerCase();
-    const looksGrant =
-      /extension of time/.test(blob) && /\b(granted|grant|approved)\b/.test(blob) && !/\bdenied\b/.test(blob);
-    if (looksGrant) {
+    if (eventLooksLikeGrantedSouExtension(blob)) {
       const id =
         extractPlain(rec.documentidentifier) ||
         extractPlain(rec.id) ||
@@ -304,6 +311,16 @@ export function countGrantedSouExtensions(payload: unknown): number {
     : 0;
   const n = Math.max(explicit ?? 0, fromEvents, fromDate);
   return Math.max(0, Math.min(SOU_MAX_EXTENSIONS, Math.floor(n)));
+}
+
+/** Parse an official USPTO XML Notice of Allowance date. Never treats PDF bytes as live TSDR. */
+export function extractNoticeOfAllowanceDateFromOfficialXml(xml: string): string | null {
+  const text = String(xml ?? "");
+  const tagged = text.match(/<[^>]*noticeofallowancedate[^>]*>([^<]+)</i);
+  if (tagged?.[1]) return normalizeUsptoDate(tagged[1]);
+  const labeled = text.match(/notice of allowance[^0-9]{0,48}((?:19|20)\d{2}[-/]?\d{1,2}[-/]?\d{1,2})/i);
+  if (labeled?.[1]) return normalizeUsptoDate(labeled[1]);
+  return null;
 }
 
 /** Normalize USPTO date strings (YYYYMMDD, YYYY-MM-DD, Mon. DD, YYYY) to YYYY-MM-DD. */
@@ -452,6 +469,7 @@ function statusLooksRegistered(parsed: ReturnType<typeof parseTsdrSnapshot>, ser
 export function reconcileSouOrExtensionDeadline(
   parsed: ReturnType<typeof parseTsdrSnapshot>,
   serial = IFCDC_TRADEMARK_SERIAL,
+  opts?: { verification?: IpNoaVerificationMethod },
 ): {
   active: boolean;
   dueAt: string | null;
@@ -460,6 +478,7 @@ export function reconcileSouOrExtensionDeadline(
   grantedExtensionCount: number;
   noticeOfAllowanceDate: string | null;
   noticeOfAllowanceAuthority: IpFactAuthority;
+  noaVerificationMethod: IpNoaVerificationMethod;
   dueAtAuthority: IpFactAuthority;
   recommendation: string;
   recommendationAuthority: IpFactAuthority;
@@ -470,12 +489,16 @@ export function reconcileSouOrExtensionDeadline(
   const recommendation =
     "Recommendation: file a Statement of Use or a request for extension of time before the calculated window expires. This HQ desk does not file or pay USPTO fees.";
   const noa = normalizeUsptoDate(parsed.noticeOfAllowanceDate);
+  const verification: IpNoaVerificationMethod = opts?.verification ?? "live_tsdr_api";
   const noaAuthority: IpFactAuthority = noa ? "confirmed_uspto" : "unverified";
   const count = Math.max(0, Math.min(SOU_MAX_EXTENSIONS, Math.floor(parsed.grantedExtensionCount || 0)));
+  const founderSource = count > 0 ? "founder_verified_extension" : "founder_verified_noa";
+  const tsdrSource = count > 0 ? "tsdr_extension" : "tsdr_noa";
   const base = {
     grantedExtensionCount: count,
     noticeOfAllowanceDate: noa,
     noticeOfAllowanceAuthority: noaAuthority,
+    noaVerificationMethod: noa ? verification : ("unverified" as const),
     recommendation,
     recommendationAuthority: "recommendation" as const,
     formula,
@@ -515,7 +538,7 @@ export function reconcileSouOrExtensionDeadline(
     return {
       active: true,
       dueAt: due,
-      source: count > 0 ? "tsdr_extension" : "tsdr_noa",
+      source: verification === "manual_founder_verification" ? founderSource : tsdrSource,
       reason: `Calculated deadline ${due} from confirmed NOA ${noa} with ${count} granted extension(s). Not USPTO-stated requirement text unless the TSDR payload includes that due date.`,
       dueAtAuthority: "calculated_deadline",
       ...base,
