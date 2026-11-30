@@ -853,6 +853,13 @@ export function resetIntellectualPropertyConnectionGuards(): void {
   lastConnectionTestAt.odp = 0;
 }
 
+export function intellectualPropertyConnectionGuardState(): {
+  tsdrInFlight: boolean;
+  odpInFlight: boolean;
+} {
+  return { tsdrInFlight: inFlightConnectionTests.tsdr, odpInFlight: inFlightConnectionTests.odp };
+}
+
 function acquireConnectionTest(connector: "tsdr" | "odp"): { ok: true } | { ok: false; connectivity: TsdrConnectivity; message: string } {
   if (inFlightConnectionTests[connector]) {
     return {

@@ -156,6 +156,7 @@ const {
   maybeSendDeadlineAlerts,
   importFounderOfficialDocument,
   resetIntellectualPropertyConnectionGuards,
+  intellectualPropertyConnectionGuardState,
   setIntellectualPropertyAlertMailer,
 } = await import("../server/hq/intellectualPropertyEngine");
 
@@ -424,7 +425,10 @@ test("connection tests reject overlap and enforce cooldown per connector", async
   }) as typeof fetch;
   try {
     const first = probeTsdrConnection({ actorEmail: "service@ifcdc.org", enforceGuards: true });
-    await new Promise((resolve) => setImmediate(resolve));
+    for (let i = 0; i < 80 && !intellectualPropertyConnectionGuardState().tsdrInFlight; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(intellectualPropertyConnectionGuardState().tsdrInFlight, true);
     const overlap = await probeTsdrConnection({ actorEmail: "service@ifcdc.org", enforceGuards: true });
     assert.match(overlap.message, /in flight/i);
     const overlapHttp = await call("/tsdr/test", "POST", {});
@@ -439,6 +443,9 @@ test("connection tests reject overlap and enforce cooldown per connector", async
       source: "connection_test",
       enforceGuards: true,
     });
+    for (let i = 0; i < 80 && !intellectualPropertyConnectionGuardState().odpInFlight; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
     const odpOverlapB = await probeOdpConnection({
       actorEmail: "service@ifcdc.org",
       source: "connection_test",
