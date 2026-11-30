@@ -40,11 +40,37 @@ type Dashboard = {
   odp?: {
     apiKeyConfigured: boolean;
     connectivity: "unverified" | "live_read";
+    classification?: string;
+    classificationLabel?: string;
     lastSuccessfulConnectivity?: "unverified" | "live_read";
     cachedReadUnverified?: boolean;
     lastLiveReadAt?: string | null;
     lastAttemptAt?: string | null;
     lastError: string | null;
+    authProbe?: {
+      label: string;
+      classification: string;
+      httpStatus: number | null;
+      requestIdentifier: string | null;
+      errorDetails: unknown;
+      count: number | null;
+      fetchedAt: string | null;
+      path: string;
+      error: string | null;
+      bodyKind: string | null;
+    };
+    serialProbe?: {
+      label: string;
+      classification: string;
+      httpStatus: number | null;
+      requestIdentifier: string | null;
+      errorDetails: unknown;
+      count: number | null;
+      fetchedAt: string | null;
+      path: string;
+      error: string | null;
+      bodyKind: string | null;
+    };
     publicUrl: string;
     manageKeyUrl: string;
     note: string;
@@ -367,12 +393,28 @@ const IntellectualPropertyCenterPage: React.FC = () => {
             </HqPanel>
 
             <HqPanel title="Open Data Portal (separate from TSDR)" subtitle="Trademark Decisions and Proceedings · X-API-KEY">
-              <StatusBadge label={d.odp?.connectivity === "live_read" ? "live probe" : "unverified"} variant={d.odp?.connectivity === "live_read" ? "success" : "warning"} />
+              <StatusBadge
+                label={d.odp?.classificationLabel || (d.odp?.connectivity === "live_read" ? "live probe" : "unverified")}
+                variant={d.odp?.connectivity === "live_read" ? "success" : d.odp?.classification === "authentication_failed" ? "danger" : "warning"}
+              />
               <p className="hq-muted-text">
-                ODP key: {d.odp?.apiKeyConfigured ? "configured" : "missing"}. Health is the last ODP probe, independent of TSDR.
-                Last successful ODP read: {d.odp?.lastLiveReadAt || "never"}. Last probe: {d.odp?.lastAttemptAt || "never"}.
+                ODP key: {d.odp?.apiKeyConfigured ? "configured" : "missing"}. Independent of TSDR. HTTP 404 is classified from JSON
+                (requestIdentifier / errorDetails) vs HTML — never collapsed to a single failed-or-empty state.
               </p>
-              {d.odp?.connectivity !== "live_read" && <p>{d.odp?.lastError}</p>}
+              <p>
+                <strong>Auth probe</strong> ({d.odp?.authProbe?.path || "GET /api/v1/trademark/decision-proceeding/search?limit=1"}):{" "}
+                {d.odp?.authProbe?.label || "unverified"}. HTTP {d.odp?.authProbe?.httpStatus ?? "none"}. body {d.odp?.authProbe?.bodyKind || "unknown"}.
+                requestIdentifier {d.odp?.authProbe?.requestIdentifier || "none"}.
+              </p>
+              {d.odp?.authProbe?.error && <p>{d.odp.authProbe.error}</p>}
+              <p>
+                <strong>Serial 99748115</strong> ({d.odp?.serialProbe?.path || "GET …/search?q=serialNumber:99748115&limit=1"}):{" "}
+                {d.odp?.serialProbe?.label || "not probed (auth must succeed first)"}. HTTP {d.odp?.serialProbe?.httpStatus ?? "none"}. body{" "}
+                {d.odp?.serialProbe?.bodyKind || "unknown"}. requestIdentifier {d.odp?.serialProbe?.requestIdentifier || "none"}. Count{" "}
+                {d.odp?.serialProbe?.count ?? "n/a"}.
+              </p>
+              {d.odp?.serialProbe?.error && <p>{d.odp.serialProbe.error}</p>}
+              {d.odp?.connectivity !== "live_read" && d.odp?.lastError && <p>{d.odp.lastError}</p>}
               <p className="hq-muted-text">{d.odp?.note}</p>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.75rem" }}>
                 <button type="button" className="hq-btn hq-btn-primary hq-btn-sm" disabled={testOdp.isPending} onClick={() => testOdp.mutate()}>

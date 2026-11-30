@@ -25,8 +25,11 @@ import {
   SOU_OR_EXTENSION_DEADLINE_ID,
   USPTO_ASSIGNMENT_PUBLIC_URL,
   USPTO_ITU_FORMS_URL,
+  USPTO_ODP_AUTH_PROBE_PATH,
   USPTO_ODP_MANAGE_KEY_URL,
+  USPTO_ODP_SERIAL_PROBE_PATH,
   USPTO_ODP_TMD_PUBLIC_URL,
+  USPTO_ODP_TMD_SEARCH_PATH,
   USPTO_TSDR_API_MANAGER_URL,
   USPTO_TSDR_BULK_DATA_URL,
   USPTO_TSDR_FAQ_URL,
@@ -37,12 +40,16 @@ import {
   fingerprintDocumentList,
   fingerprintTsdrChange,
   isAllowedEvidenceUrl,
+  odpClassificationIsLive,
+  odpClassificationLabel,
   parseTsdrSnapshot,
   publicMarkDisplay,
   publicMarkSymbol,
   reconcileSouOrExtensionDeadline,
   validateFounderUsptoImport,
   type IpNoaVerificationMethod,
+  type OdpProbeClassification,
+  type OdpProbeKind,
   type TsdrConnectivity,
 } from "../../shared/ifcdcIntellectualProperty";
 import {
@@ -52,7 +59,7 @@ import {
   parseDocumentIndexXml,
   tsdrKeyConfigured,
 } from "./usptoTsdrClient";
-import { fetchOdpTrademarkDecisions, odpKeyConfigured } from "./usptoOdpClient";
+import { fetchOdpTrademarkDecisions, odpKeyConfigured, type OdpReadResult } from "./usptoOdpClient";
 
 const MARK_ID = "ifcdc-word-mark";
 
@@ -196,6 +203,13 @@ export async function ensureIntellectualPropertyTables(): Promise<void> {
   const odpNames = new Set((odpCols ?? []).map((c) => c.name));
   if (!odpNames.has("payload_json")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN payload_json TEXT");
   if (!odpNames.has("fingerprint")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN fingerprint TEXT");
+  if (!odpNames.has("probe_kind")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN probe_kind TEXT");
+  if (!odpNames.has("classification")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN classification TEXT");
+  if (!odpNames.has("request_identifier")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN request_identifier TEXT");
+  if (!odpNames.has("error_details_json")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN error_details_json TEXT");
+  if (!odpNames.has("content_type")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN content_type TEXT");
+  if (!odpNames.has("body_kind")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN body_kind TEXT");
+  if (!odpNames.has("path")) await db.exec("ALTER TABLE hq_ip_odp_snapshots ADD COLUMN path TEXT");
 
   const now = new Date().toISOString();
   await db.run(
@@ -254,31 +268,79 @@ async function lastAttempt() {
   );
 }
 
-async function lastSuccessfulOdp() {
+type OdpSnapshotRow = {
+  connectivity: string;
+  http_status: number | null;
+  error: string | null;
+  count: number | null;
+  fetched_at: string;
+  fingerprint: string | null;
+  probe_kind: string | null;
+  classification: string | null;
+  request_identifier: string | null;
+  error_details_json: string | null;
+  content_type: string | null;
+  body_kind: string | null;
+  path: string | null;
+};
+
+const ODP_SNAPSHOT_SELECT = `connectivity, http_status, error, count, fetched_at, fingerprint, probe_kind, classification, request_identifier, error_details_json, content_type, body_kind, path`;
+
+async function lastSuccessfulOdp(kind: OdpProbeKind = "serial") {
   const db = await getDb();
-  return db.get<{
-    connectivity: string;
-    http_status: number | null;
-    error: string | null;
-    count: number | null;
-    fetched_at: string;
-    fingerprint: string | null;
-  }>(
-    `SELECT connectivity, http_status, error, count, fetched_at, fingerprint FROM hq_ip_odp_snapshots
-     WHERE connectivity = 'live_read' ORDER BY fetched_at DESC LIMIT 1`,
+  return db.get<OdpSnapshotRow>(
+    `SELECT ${ODP_SNAPSHOT_SELECT} FROM hq_ip_odp_snapshots
+     WHERE connectivity = 'live_read' AND (probe_kind = ? OR (probe_kind IS NULL AND ? = 'serial'))
+     ORDER BY fetched_at DESC LIMIT 1`,
+    kind,
+    kind,
   );
 }
 
-async function lastOdpAttempt() {
+async function lastOdpAttempt(kind?: OdpProbeKind) {
   const db = await getDb();
-  return db.get<{
-    connectivity: string;
-    http_status: number | null;
-    error: string | null;
-    count: number | null;
-    fetched_at: string;
-    fingerprint: string | null;
-  }>(`SELECT connectivity, http_status, error, count, fetched_at, fingerprint FROM hq_ip_odp_snapshots ORDER BY fetched_at DESC LIMIT 1`);
+  if (kind) {
+    return db.get<OdpSnapshotRow>(
+      `SELECT ${ODP_SNAPSHOT_SELECT} FROM hq_ip_odp_snapshots
+       WHERE probe_kind = ? OR (probe_kind IS NULL AND ? = 'serial')
+       ORDER BY fetched_at DESC LIMIT 1`,
+      kind,
+      kind,
+    );
+  }
+  return db.get<OdpSnapshotRow>(
+    `SELECT ${ODP_SNAPSHOT_SELECT} FROM hq_ip_odp_snapshots ORDER BY fetched_at DESC LIMIT 1`,
+  );
+}
+
+function parseOdpErrorDetails(raw: string | null): unknown {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return raw;
+  }
+}
+
+function odpProbeView(row: OdpSnapshotRow | undefined, kind: OdpProbeKind) {
+  const classification = (row?.classification as OdpProbeClassification | null) ||
+    (row?.connectivity === "live_read" ? "connected_records_found" : "unverified");
+  const live = odpClassificationIsLive(classification) || row?.connectivity === "live_read";
+  return {
+    kind,
+    path: row?.path || (kind === "auth" ? USPTO_ODP_AUTH_PROBE_PATH : USPTO_ODP_SERIAL_PROBE_PATH),
+    classification,
+    label: odpClassificationLabel(classification),
+    connectivity: live ? ("live_read" as const) : ("unverified" as const),
+    httpStatus: row?.http_status ?? null,
+    requestIdentifier: row?.request_identifier ?? null,
+    errorDetails: parseOdpErrorDetails(row?.error_details_json ?? null),
+    contentType: row?.content_type ?? null,
+    bodyKind: row?.body_kind ?? null,
+    count: row?.count ?? null,
+    fetchedAt: row?.fetched_at ?? null,
+    error: live ? null : row?.error ?? null,
+  };
 }
 
 type AlertMailer = (payload: NotificationPayload) => Promise<NotificationResult>;
@@ -481,8 +543,15 @@ export async function getIntellectualPropertyDashboard() {
   const deadlines = await db.all("SELECT * FROM hq_ip_deadlines ORDER BY due_at IS NULL, due_at ASC LIMIT 40");
   const evidence = await db.all("SELECT * FROM hq_ip_evidence ORDER BY captured_at DESC LIMIT 80");
   const audits = await db.all("SELECT * FROM hq_ip_audit ORDER BY created_at DESC LIMIT 40");
-  const odpLive = await lastSuccessfulOdp();
+  const odpLive = await lastSuccessfulOdp("serial");
+  const odpAuth = await lastOdpAttempt("auth");
+  const odpSerial = await lastOdpAttempt("serial");
   const odpAttempt = await lastOdpAttempt();
+  const odpAuthView = odpProbeView(odpAuth ?? undefined, "auth");
+  const odpSerialView = odpProbeView(odpSerial ?? undefined, "serial");
+  const odpAuthLive = odpClassificationIsLive(odpAuthView.classification);
+  const odpSerialLive = odpClassificationIsLive(odpSerialView.classification);
+  const odpConnected = odpAuthLive || odpSerialLive;
   const alerts = await db.all("SELECT deadline_id, window_days, due_at, sent_at, channel FROM hq_ip_deadline_alerts ORDER BY sent_at DESC LIMIT 40");
   const lastProbeConnectivity: TsdrConnectivity = attempt?.connectivity === "live_read" ? "live_read" : "unverified";
   const lastSuccessfulConnectivity: TsdrConnectivity = live ? "live_read" : "unverified";
@@ -558,19 +627,38 @@ export async function getIntellectualPropertyDashboard() {
     },
     odp: {
       apiKeyConfigured: odpKeyConfigured(),
-      connectivity: odpAttempt?.connectivity === "live_read" ? "live_read" : "unverified",
-      lastSuccessfulConnectivity: odpLive ? "live_read" : "unverified",
-      cachedReadUnverified: Boolean(odpLive) && odpAttempt?.connectivity !== "live_read",
-      lastLiveReadAt: odpLive?.fetched_at ?? null,
+      connectivity: odpConnected ? "live_read" : "unverified",
+      classification: odpAuthLive
+        ? odpAuthView.classification
+        : odpSerialLive
+          ? odpSerialView.classification
+          : odpAuthView.classification !== "unverified"
+            ? odpAuthView.classification
+            : odpSerialView.classification,
+      classificationLabel: odpAuthLive
+        ? odpAuthView.label
+        : odpSerialLive
+          ? odpSerialView.label
+          : odpAuth?.classification
+            ? odpAuthView.label
+            : odpSerial?.classification
+              ? odpSerialView.label
+              : odpClassificationLabel("unverified"),
+      lastSuccessfulConnectivity: odpLive || odpAuthLive ? "live_read" : "unverified",
+      cachedReadUnverified: Boolean(odpLive) && !odpConnected,
+      lastLiveReadAt: odpLive?.fetched_at ?? (odpAuthLive ? odpAuthView.fetchedAt : null),
       lastAttemptAt: odpAttempt?.fetched_at ?? null,
-      lastError:
-        odpAttempt?.connectivity === "live_read"
-          ? null
-          : odpAttempt?.error || "ODP Trademark Decisions and Proceedings have not been live-read. Status is unverified.",
-      count: odpLive?.count ?? odpAttempt?.count ?? null,
+      lastError: odpConnected
+        ? null
+        : odpAuthView.error ||
+          odpSerialView.error ||
+          "ODP Trademark Decisions and Proceedings have not been live-read. Status is unverified.",
+      count: odpSerialView.count ?? odpAuthView.count,
+      authProbe: odpAuthView,
+      serialProbe: odpSerialView,
       publicUrl: USPTO_ODP_TMD_PUBLIC_URL,
       manageKeyUrl: USPTO_ODP_MANAGE_KEY_URL,
-      note: "ODP uses USPTO_ODP_API_KEY + X-API-KEY on api.uspto.gov GET /api/v1/trademark/decision-proceeding/search (official catalog https://data.uspto.gov/apis/trademark-decisions/search, fetched 2026-11-30). TSDR uses USPTO_TSDR_API_KEY + USPTO-API-KEY on tsdrapi.uspto.gov. Tests are independent; a missing TSDR key must not fail an ODP test.",
+      note: `ODP uses USPTO_ODP_API_KEY + X-API-KEY on api.uspto.gov GET ${USPTO_ODP_TMD_SEARCH_PATH} (official catalog ${USPTO_ODP_TMD_PUBLIC_URL}). Auth probe is GET ${USPTO_ODP_AUTH_PROBE_PATH} (documented empty search, limit 1). Serial probe is GET ${USPTO_ODP_SERIAL_PROBE_PATH} after auth. HTTP 404 is classified from JSON requestIdentifier/errorDetails vs HTML. TSDR uses USPTO_TSDR_API_KEY + USPTO-API-KEY on tsdrapi.uspto.gov. Tests are independent; a missing TSDR key must not fail an ODP test.`,
     },
     souDeadline: {
       dueAt: souRow?.due_at ?? null,
@@ -765,6 +853,7 @@ export function startIntellectualPropertyScheduler(): void {
       actorEmail: "system@ifcdc.org",
       source: "scheduled",
       enforceGuards: true,
+      scope: "serial",
     }).catch(() => undefined);
     void maybeSendDeadlineAlerts().catch(() => undefined);
   };
@@ -948,45 +1037,151 @@ function releaseConnectionTest(connector: "tsdr" | "odp", probed = true): void {
   if (probed) lastConnectionTestAt[connector] = Date.now();
 }
 
+async function persistOdpSnapshot(result: OdpReadResult): Promise<void> {
+  const db = await getDb();
+  await db.run(
+    `INSERT INTO hq_ip_odp_snapshots (
+      id, connectivity, http_status, error, count, fetched_at, payload_json, fingerprint,
+      probe_kind, classification, request_identifier, error_details_json, content_type, body_kind, path
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    crypto.randomUUID(),
+    result.connectivity,
+    result.httpStatus,
+    result.ok ? null : result.error,
+    result.count,
+    result.fetchedAt,
+    result.payload && result.bodyKind === "json" ? JSON.stringify(result.payload).slice(0, 200_000) : null,
+    result.fingerprint,
+    result.kind,
+    result.classification,
+    result.requestIdentifier,
+    result.errorDetails != null ? JSON.stringify(result.errorDetails).slice(0, 4000) : null,
+    result.contentType,
+    result.bodyKind,
+    result.path,
+  );
+}
+
 export async function probeOdpConnection(opts: {
   actorEmail: string | null;
   source?: "manual" | "scheduled" | "connection_test";
   enforceGuards?: boolean;
-}): Promise<{ connectivity: TsdrConnectivity; message: string }> {
+  scope?: "auth" | "serial" | "auth_and_serial";
+}): Promise<{
+  connectivity: TsdrConnectivity;
+  classification: OdpProbeClassification;
+  message: string;
+  auth?: ReturnType<typeof odpProbeView>;
+  serial?: ReturnType<typeof odpProbeView> | null;
+}> {
   await ensureIntellectualPropertyTables();
   const guards = opts.enforceGuards === true || opts.source === "connection_test";
   if (guards) {
     const gate = acquireConnectionTest("odp");
-    if (!gate.ok) return gate;
+    if (!gate.ok) {
+      return { ...gate, classification: "unverified" };
+    }
   }
   try {
-  const prior = await lastSuccessfulOdp();
-  const result = await fetchOdpTrademarkDecisions();
-  const db = await getDb();
-  await db.run(
-    `INSERT INTO hq_ip_odp_snapshots (id, connectivity, http_status, error, count, fetched_at, payload_json, fingerprint)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    crypto.randomUUID(),
-    result.connectivity,
-    result.httpStatus,
-    result.error,
-    result.count,
-    result.fetchedAt,
-    result.payload ? JSON.stringify(result.payload).slice(0, 200_000) : null,
-    result.fingerprint,
-  );
-  await audit("odp_probe", opts.actorEmail, result.ok ? "live_read" : result.error || "unverified");
-  if (result.ok && prior?.fingerprint && result.fingerprint && prior.fingerprint !== result.fingerprint) {
-    await notifyMeaningfulChange(
-      `ODP Trademark Decisions and Proceedings payload changed for serial ${IFCDC_TRADEMARK_SERIAL}. Opposition or extension proceedings may be present. Review ODP and TSDR. This desk does not file.`,
-      `odp:${result.fingerprint}`,
+  const priorSerial = await lastSuccessfulOdp("serial");
+  const scope = opts.scope ?? "auth_and_serial";
+  let authResult: OdpReadResult | null = null;
+  if (scope !== "serial") {
+    authResult = await fetchOdpTrademarkDecisions("auth");
+    await persistOdpSnapshot(authResult);
+    await audit(
+      "odp_auth_probe",
+      opts.actorEmail,
+      `${authResult.classification} HTTP ${authResult.httpStatus ?? "none"}`,
     );
   }
+
+  let serialResult: OdpReadResult | null = null;
+  const authLive = authResult ? odpClassificationIsLive(authResult.classification) : false;
+  if (scope === "serial" || (scope === "auth_and_serial" && authLive)) {
+    serialResult = await fetchOdpTrademarkDecisions("serial");
+    await persistOdpSnapshot(serialResult);
+    await audit(
+      "odp_serial_probe",
+      opts.actorEmail,
+      `${serialResult.classification} HTTP ${serialResult.httpStatus ?? "none"}`,
+    );
+    if (
+      serialResult.ok &&
+      priorSerial?.fingerprint &&
+      serialResult.fingerprint &&
+      priorSerial.fingerprint !== serialResult.fingerprint
+    ) {
+      await notifyMeaningfulChange(
+        `ODP Trademark Decisions and Proceedings payload changed for serial ${IFCDC_TRADEMARK_SERIAL}. Opposition or extension proceedings may be present. Review ODP and TSDR. This desk does not file.`,
+        `odp:${serialResult.fingerprint}`,
+      );
+    }
+  }
+
+  void import("./integrationsHubEngine")
+    .then((m) => m.invalidateIntegrationsHubCache())
+    .catch(() => undefined);
+
+  const authView = authResult
+    ? odpProbeView(
+        {
+          connectivity: authResult.connectivity,
+          http_status: authResult.httpStatus,
+          error: authResult.error,
+          count: authResult.count,
+          fetched_at: authResult.fetchedAt,
+          fingerprint: authResult.fingerprint,
+          probe_kind: authResult.kind,
+          classification: authResult.classification,
+          request_identifier: authResult.requestIdentifier,
+          error_details_json: authResult.errorDetails != null ? JSON.stringify(authResult.errorDetails) : null,
+          content_type: authResult.contentType,
+          body_kind: authResult.bodyKind,
+          path: authResult.path,
+        },
+        "auth",
+      )
+    : undefined;
+  const serialView = serialResult
+    ? odpProbeView(
+        {
+          connectivity: serialResult.connectivity,
+          http_status: serialResult.httpStatus,
+          error: serialResult.error,
+          count: serialResult.count,
+          fetched_at: serialResult.fetchedAt,
+          fingerprint: serialResult.fingerprint,
+          probe_kind: serialResult.kind,
+          classification: serialResult.classification,
+          request_identifier: serialResult.requestIdentifier,
+          error_details_json: serialResult.errorDetails != null ? JSON.stringify(serialResult.errorDetails) : null,
+          content_type: serialResult.contentType,
+          body_kind: serialResult.bodyKind,
+          path: serialResult.path,
+        },
+        "serial",
+      )
+    : null;
+
+  const live = Boolean(
+    (authView && odpClassificationIsLive(authView.classification)) ||
+      (serialView && odpClassificationIsLive(serialView.classification)),
+  );
+  const headline = serialView && authView
+    ? `Auth: ${authView.label}. Serial ${IFCDC_TRADEMARK_SERIAL}: ${serialView.label}. Independent of TSDR.`
+    : serialView
+      ? `Serial ${IFCDC_TRADEMARK_SERIAL}: ${serialView.label}. Independent of TSDR.`
+      : authView && odpClassificationIsLive(authView.classification)
+        ? `Auth: ${authView.label}. Serial probe skipped (auth-only). Independent of TSDR.`
+        : authResult?.error || `Auth: ${authView?.label ?? "unverified"}. Serial ${IFCDC_TRADEMARK_SERIAL} not probed.`;
+
   return {
-    connectivity: result.connectivity,
-    message: result.ok
-      ? "Live ODP Trademark Decisions and Proceedings read stored. Independent of TSDR."
-      : result.error || "ODP unverified",
+    connectivity: live ? "live_read" : "unverified",
+    classification: serialView?.classification ?? authView?.classification ?? "unverified",
+    message: headline,
+    auth: authView,
+    serial: serialView,
   };
   } finally {
     if (guards) releaseConnectionTest("odp");
@@ -1275,5 +1470,49 @@ export function usptoHubCardStatus(): { status: "not_configured" | "degraded"; h
     status: "degraded",
     healthy: false,
     message: "USPTO TSDR is read-only. Hub GET does not probe. Connection health is the last probe, not a cached live payload.",
+  };
+}
+
+export function usptoOdpHubCardStatus(classification: OdpProbeClassification | null): {
+  status: "not_configured" | "connected" | "degraded";
+  healthy: boolean;
+  message: string;
+} {
+  if (!odpKeyConfigured()) {
+    return {
+      status: "not_configured",
+      healthy: false,
+      message: "USPTO_ODP_API_KEY is not configured. ODP is separate from TSDR.",
+    };
+  }
+  if (classification && odpClassificationIsLive(classification)) {
+    return {
+      status: "connected",
+      healthy: true,
+      message: odpClassificationLabel(classification),
+    };
+  }
+  if (classification === "authentication_failed") {
+    return {
+      status: "degraded",
+      healthy: false,
+      message: "Authentication failed (401/403 or missing key). ODP key is not the TSDR key.",
+    };
+  }
+  if (classification === "rate_limited") {
+    return { status: "degraded", healthy: false, message: "Rate limited (HTTP 429)." };
+  }
+  if (classification === "endpoint_unavailable") {
+    return {
+      status: "degraded",
+      healthy: false,
+      message: "Endpoint unavailable (5xx, HTML/SPA 404, or unclassified 404).",
+    };
+  }
+  return {
+    status: "degraded",
+    healthy: false,
+    message:
+      "ODP key is configured but Trademark Decisions are unverified until Founder Test ODP. Hub GET does not auto-probe api.uspto.gov.",
   };
 }

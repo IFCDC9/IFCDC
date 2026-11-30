@@ -4,12 +4,22 @@
  */
 import {
   USPTO_ODP_API_ORIGIN,
-  USPTO_ODP_TMD_SEARCH_PATH,
+  USPTO_ODP_AUTH_PROBE_PATH,
+  USPTO_ODP_SERIAL_PROBE_PATH,
+  classifyOdpHttpResponse,
   fingerprintOdpDecisions,
+  odpClassificationIsLive,
+  odpDecisionBag,
+  type OdpClassificationResult,
+  type OdpProbeClassification,
+  type OdpProbeKind,
 } from "../../shared/ifcdcIntellectualProperty";
 
 export type OdpReadResult = {
   ok: boolean;
+  kind: OdpProbeKind;
+  path: string;
+  classification: OdpProbeClassification;
   connectivity: "unverified" | "live_read";
   httpStatus: number | null;
   error: string | null;
@@ -17,6 +27,10 @@ export type OdpReadResult = {
   fetchedAt: string;
   payload: unknown | null;
   fingerprint: string | null;
+  requestIdentifier: string | null;
+  errorDetails: unknown;
+  contentType: string | null;
+  bodyKind: OdpClassificationResult["bodyKind"];
 };
 
 function odpKey(): string {
@@ -27,26 +41,64 @@ export function odpKeyConfigured(): boolean {
   return Boolean(odpKey());
 }
 
-export async function fetchOdpTrademarkDecisions(): Promise<OdpReadResult> {
+function probePath(kind: OdpProbeKind): string {
+  return kind === "auth" ? USPTO_ODP_AUTH_PROBE_PATH : USPTO_ODP_SERIAL_PROBE_PATH;
+}
+
+function classifiedResult(
+  kind: OdpProbeKind,
+  fetchedAt: string,
+  classified: OdpClassificationResult,
+  httpStatus: number | null,
+  contentType: string | null,
+): OdpReadResult {
+  const rec =
+    classified.parsedJson && typeof classified.parsedJson === "object"
+      ? (classified.parsedJson as Record<string, unknown>)
+      : null;
+  const bagCount = rec ? odpDecisionBag(rec).length : 0;
+  const count = rec && typeof rec.count === "number" ? rec.count : bagCount || null;
+  const live = odpClassificationIsLive(classified.classification);
+  const fingerprint = rec && live ? fingerprintOdpDecisions(rec).slice(0, 8000) : null;
+  return {
+    ok: live,
+    kind,
+    path: probePath(kind),
+    classification: classified.classification,
+    connectivity: classified.connectivity,
+    httpStatus,
+    error: live ? null : classified.message,
+    count: live ? count ?? bagCount : count,
+    fetchedAt,
+    payload: live ? classified.parsedJson : classified.parsedJson,
+    fingerprint,
+    requestIdentifier: classified.requestIdentifier,
+    errorDetails: classified.errorDetails,
+    contentType,
+    bodyKind: classified.bodyKind,
+  };
+}
+
+export async function fetchOdpTrademarkDecisions(
+  kind: OdpProbeKind = "serial",
+): Promise<OdpReadResult> {
   const fetchedAt = new Date().toISOString();
   const key = odpKey();
   if (!key) {
-    return {
-      ok: false,
-      connectivity: "unverified",
-      httpStatus: null,
-      error: "USPTO_ODP_API_KEY is not configured — Trademark Decisions and Proceedings unverified. ODP keys are not TSDR keys.",
-      count: null,
+    return classifiedResult(
+      kind,
       fetchedAt,
-      payload: null,
-      fingerprint: null,
-    };
+      classifyOdpHttpResponse({ httpStatus: null, contentType: null, bodyText: "", missingKey: true }),
+      null,
+      null,
+    );
   }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12_000);
+  const path = probePath(kind);
   try {
-    const response = await fetch(`${USPTO_ODP_API_ORIGIN}${USPTO_ODP_TMD_SEARCH_PATH}`, {
+    const response = await fetch(`${USPTO_ODP_API_ORIGIN}${path}`, {
       method: "GET",
       redirect: "error",
       signal: controller.signal,
@@ -55,50 +107,28 @@ export async function fetchOdpTrademarkDecisions(): Promise<OdpReadResult> {
         "X-API-KEY": key,
       },
     });
-    if (!response.ok) {
-      const code = response.status;
-      const hint =
-        code === 401 || code === 403
-          ? "ODP authorization failed — decisions unverified. Do not send this key to tsdrapi.uspto.gov."
-          : code === 429
-            ? "ODP rate limited — decisions unverified."
-            : `ODP HTTP ${code} — decisions unverified.`;
-      return {
-        ok: false,
-        connectivity: "unverified",
-        httpStatus: code,
-        error: hint,
-        count: null,
-        fetchedAt,
-        payload: null,
-        fingerprint: null,
-      };
-    }
-    const json = (await response.json()) as { count?: number; patentFileWrapperDataBag?: unknown; trademarkDecisionBag?: unknown };
-    const count = typeof json.count === "number" ? json.count : null;
-    const fingerprint = fingerprintOdpDecisions(json).slice(0, 8000);
-    return {
-      ok: true,
-      connectivity: "live_read",
+    const contentType = response.headers?.get?.("content-type") ?? null;
+    const bodyText = typeof response.text === "function" ? await response.text() : "";
+    const classified = classifyOdpHttpResponse({
       httpStatus: response.status,
-      error: null,
-      count,
-      fetchedAt,
-      payload: json,
-      fingerprint,
-    };
+      contentType,
+      bodyText,
+    });
+    return classifiedResult(kind, fetchedAt, classified, response.status, contentType);
   } catch (error) {
     const timeout = error instanceof Error && error.name === "AbortError";
-    return {
-      ok: false,
-      connectivity: "unverified",
-      httpStatus: null,
-      error: timeout ? "ODP request timed out — decisions unverified." : "ODP read failed — decisions unverified.",
-      count: null,
+    return classifiedResult(
+      kind,
       fetchedAt,
-      payload: null,
-      fingerprint: null,
-    };
+      classifyOdpHttpResponse({
+        httpStatus: null,
+        contentType: null,
+        bodyText: "",
+        timeout,
+      }),
+      null,
+      null,
+    );
   } finally {
     clearTimeout(timer);
   }

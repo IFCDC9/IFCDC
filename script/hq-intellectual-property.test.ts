@@ -8,10 +8,14 @@ import {
   IFCDC_NOA_DATE_CONFIRMED,
   IFCDC_TRADEMARK_SERIAL,
   USPTO_ODP_API_ORIGIN,
+  USPTO_ODP_AUTH_PROBE_PATH,
+  USPTO_ODP_SERIAL_PROBE_PATH,
   USPTO_ODP_TMD_PUBLIC_URL,
   USPTO_ODP_TMD_SEARCH_PATH,
   canEnableRegisteredSymbol,
+  classifyOdpHttpResponse,
   classifyTsdrHttpFailure,
+  odpClassificationLabel,
   countGrantedSouExtensions,
   extractNoticeOfAllowanceDateFromOfficialXml,
   fingerprintOdpDecisions,
@@ -95,6 +99,61 @@ test("TMEP 1108.01 SOU windows are measured from original NOA, not extension fil
   assert.equal(mayFiling.grantedExtensionCount, 1);
 });
 
+test("ODP HTTP 404 is classified from JSON vs HTML, never collapsed", () => {
+  const empty = classifyOdpHttpResponse({
+    httpStatus: 404,
+    contentType: "application/json",
+    bodyText: JSON.stringify({
+      code: "404",
+      message: "Not Found",
+      detailedMessage: "No matching records found",
+      requestIdentifier: "07c5c24d-bf8e-458c-9427-a038500d6e98",
+      errorDetails: "No matching records found",
+    }),
+  });
+  assert.equal(empty.classification, "connected_no_matching_records");
+  assert.equal(empty.connectivity, "live_read");
+  assert.equal(empty.requestIdentifier, "07c5c24d-bf8e-458c-9427-a038500d6e98");
+  assert.equal(odpClassificationLabel(empty.classification), "Connected — no matching records");
+
+  const html = classifyOdpHttpResponse({
+    httpStatus: 404,
+    contentType: "text/html",
+    bodyText: "<html><title>404 - Not Found</title></html>",
+  });
+  assert.equal(html.classification, "endpoint_unavailable");
+  assert.equal(html.connectivity, "unverified");
+  assert.equal(odpClassificationLabel(html.classification), "Endpoint unavailable");
+
+  const opaque = classifyOdpHttpResponse({
+    httpStatus: 404,
+    contentType: "application/json",
+    bodyText: JSON.stringify({ message: "missing" }),
+  });
+  assert.equal(opaque.classification, "endpoint_unavailable");
+
+  const auth = classifyOdpHttpResponse({
+    httpStatus: 403,
+    contentType: "application/json",
+    bodyText: JSON.stringify({ message: "Forbidden" }),
+  });
+  assert.equal(auth.classification, "authentication_failed");
+
+  const limited = classifyOdpHttpResponse({
+    httpStatus: 429,
+    contentType: "application/json",
+    bodyText: "{}",
+  });
+  assert.equal(limited.classification, "rate_limited");
+
+  const hits = classifyOdpHttpResponse({
+    httpStatus: 200,
+    contentType: "application/json",
+    bodyText: JSON.stringify({ count: 1, trademarkDecisionsDataBag: [{ serialNumber: "1" }] }),
+  });
+  assert.equal(hits.classification, "connected_records_found");
+});
+
 test("ODP fingerprints use identifiers/dates/types/content, not counts alone", () => {
   const a = fingerprintOdpDecisions({
     count: 2,
@@ -164,7 +223,19 @@ const {
   resetIntellectualPropertyConnectionGuards,
   intellectualPropertyConnectionGuardState,
   setIntellectualPropertyAlertMailer,
+  usptoOdpHubCardStatus,
 } = await import("../server/hq/intellectualPropertyEngine");
+
+function jsonFetchResponse(status: number, body: unknown, contentType = "application/json") {
+  const text = JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name: string) => (name.toLowerCase() === "content-type" ? contentType : null) },
+    text: async () => text,
+    json: async () => body,
+  };
+}
 
 const app = express();
 app.use(express.json());
@@ -263,13 +334,16 @@ test("ODP connection test succeeds without a TSDR key", async () => {
     const href = String(input);
     assert.equal(href.includes("tsdrapi.uspto.gov"), false, href);
     assert.match(href, /:\/\/api\.uspto\.gov/);
-    return { ok: true, status: 200, json: async () => ({ count: 0 }) };
+    return jsonFetchResponse(200, { count: 1, trademarkDecisionsDataBag: [{ serialNumber: "00000000" }] });
   }) as typeof fetch;
   try {
     const result = await probeOdpConnection({ actorEmail: "service@ifcdc.org", source: "connection_test" });
     assert.equal(result.connectivity, "live_read");
+    assert.equal(result.auth?.classification, "connected_records_found");
+    assert.equal(result.serial?.classification, "connected_records_found");
     const dash = await getIntellectualPropertyDashboard();
     assert.equal(dash.odp.connectivity, "live_read");
+    assert.equal(dash.odp.classification, "connected_records_found");
     assert.equal(dash.tsdr.apiKeyConfigured, false);
   } finally {
     globalThis.fetch = original;
@@ -427,7 +501,7 @@ test("connection tests reject overlap and enforce cooldown per connector", async
         text: async () => JSON.stringify({ serialNumber: "99748115", noticeOfAllowanceDate: "2026-10-13" }),
       };
     }
-    return { ok: true, status: 200, json: async () => ({ count: 0, trademarkDecisionsDataBag: [] }) };
+    return jsonFetchResponse(200, { count: 0, trademarkDecisionsDataBag: [] });
   }) as typeof fetch;
   try {
     const first = probeTsdrConnection({ actorEmail: "service@ifcdc.org", enforceGuards: true });
@@ -653,31 +727,95 @@ test("manual and scheduled TSDR refresh share in-flight and cooldown with Test T
 test("ODP path is independent of TSDR and uses official api.uspto.gov search", async () => {
   assert.equal(USPTO_ODP_TMD_PUBLIC_URL, "https://data.uspto.gov/apis/trademark-decisions/search");
   assert.equal(USPTO_ODP_API_ORIGIN, "https://api.uspto.gov");
-  assert.equal(USPTO_ODP_TMD_SEARCH_PATH, `/api/v1/trademark/decision-proceeding/search?q=serialNumber:${IFCDC_TRADEMARK_SERIAL}`);
+  assert.equal(USPTO_ODP_TMD_SEARCH_PATH, "/api/v1/trademark/decision-proceeding/search");
+  assert.equal(USPTO_ODP_AUTH_PROBE_PATH, "/api/v1/trademark/decision-proceeding/search?limit=1");
+  assert.equal(
+    USPTO_ODP_SERIAL_PROBE_PATH,
+    `/api/v1/trademark/decision-proceeding/search?q=serialNumber:${IFCDC_TRADEMARK_SERIAL}&limit=1`,
+  );
   const priorTsdr = process.env.USPTO_TSDR_API_KEY;
   const priorOdp = process.env.USPTO_ODP_API_KEY;
   process.env.USPTO_TSDR_API_KEY = "";
   process.env.USPTO_ODP_API_KEY = "odp-only-key";
   const original = globalThis.fetch;
+  const hrefs: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const href = String(input);
+    hrefs.push(href);
     assert.equal(href.includes("tsdrapi.uspto.gov"), false, href);
-    assert.equal(href, `${USPTO_ODP_API_ORIGIN}${USPTO_ODP_TMD_SEARCH_PATH}`);
     assert.equal((init?.headers as Record<string, string>)?.["X-API-KEY"], "odp-only-key");
-    return { ok: true, status: 200, json: async () => ({ count: 0, trademarkDecisionsDataBag: [] }) };
+    if (href.endsWith(USPTO_ODP_AUTH_PROBE_PATH)) {
+      return jsonFetchResponse(200, { count: 1, trademarkDecisionsDataBag: [{ serialNumber: "88535467" }] });
+    }
+    if (href.endsWith(USPTO_ODP_SERIAL_PROBE_PATH)) {
+      return jsonFetchResponse(404, {
+        code: "404",
+        message: "Not Found",
+        detailedMessage: "No matching records found",
+        requestIdentifier: "be7db161-1111-2222-3333-444444444444",
+        errorDetails: "No matching records found",
+      });
+    }
+    throw new Error(`unexpected ODP URL ${href}`);
   }) as typeof fetch;
   try {
     const result = await probeOdpConnection({ actorEmail: "service@ifcdc.org", source: "connection_test" });
+    assert.deepEqual(hrefs, [
+      `${USPTO_ODP_API_ORIGIN}${USPTO_ODP_AUTH_PROBE_PATH}`,
+      `${USPTO_ODP_API_ORIGIN}${USPTO_ODP_SERIAL_PROBE_PATH}`,
+    ]);
     assert.equal(result.connectivity, "live_read");
+    assert.equal(result.auth?.classification, "connected_records_found");
+    assert.equal(result.serial?.classification, "connected_no_matching_records");
     const dash = await getIntellectualPropertyDashboard();
     assert.equal(dash.odp.connectivity, "live_read");
+    assert.equal(dash.odp.authProbe.classification, "connected_records_found");
+    assert.equal(dash.odp.serialProbe.classification, "connected_no_matching_records");
+    assert.equal(dash.odp.serialProbe.requestIdentifier, "be7db161-1111-2222-3333-444444444444");
     assert.equal(dash.tsdr.apiKeyConfigured, false);
     assert.equal(dash.mark.publicDisplay, "IFCDC℠");
+    assert.equal(usptoOdpHubCardStatus(dash.odp.classification).status, "connected");
   } finally {
     globalThis.fetch = original;
     process.env.USPTO_TSDR_API_KEY = priorTsdr;
     process.env.USPTO_ODP_API_KEY = priorOdp;
   }
+});
+
+test("failed ODP auth probe does not query serial 99748115", async () => {
+  resetIntellectualPropertyConnectionGuards();
+  const priorOdp = process.env.USPTO_ODP_API_KEY;
+  process.env.USPTO_ODP_API_KEY = "odp-only-key";
+  const original = globalThis.fetch;
+  const hrefs: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    hrefs.push(String(input));
+    return jsonFetchResponse(401, { message: "Unauthorized" });
+  }) as typeof fetch;
+  try {
+    const result = await probeOdpConnection({ actorEmail: "service@ifcdc.org", enforceGuards: false });
+    assert.equal(result.classification, "authentication_failed");
+    assert.equal(result.serial, null);
+    assert.equal(hrefs.length, 1);
+    assert.match(hrefs[0], /limit=1/);
+    assert.doesNotMatch(hrefs[0], /99748115/);
+  } finally {
+    globalThis.fetch = original;
+    process.env.USPTO_ODP_API_KEY = priorOdp;
+  }
+});
+
+test("AURA and Integrations Center expose classified ODP separately from TSDR", () => {
+  const aura = readFileSync(path.join(process.cwd(), "server/hq/auraActionRegistry.ts"), "utf8");
+  const hub = readFileSync(path.join(process.cwd(), "server/hq/integrationsHubEngine.ts"), "utf8");
+  assert.match(aura, /id: "ip_odp_status"/);
+  assert.match(aura, /id: "ip_odp_test"/);
+  assert.match(aura, /ip_odp_status/);
+  assert.doesNotMatch(aura.slice(aura.lastIndexOf("STAGE_ONE_READ_IDS")), /ip_odp_test/);
+  assert.match(hub, /id: "uspto_odp"/);
+  assert.match(hub, /provider === "uspto_odp"/);
+  assert.match(hub, /scope: "auth"/);
+  assert.match(hub, /id: "uspto_tsdr"/);
 });
 
 test("public HTML and JS include ℠ and TSDR link", () => {

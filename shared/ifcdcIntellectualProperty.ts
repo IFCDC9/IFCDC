@@ -28,11 +28,269 @@ export const USPTO_TSDR_DOCS_PDF_PATH = `/ts/cd/casedocs/bundle.pdf?sn=${IFCDC_T
  * Official ODP Trademark Decisions and Proceedings search (fetched 2026-11-30):
  * https://data.uspto.gov/apis/trademark-decisions/search
  * Endpoint: GET/POST https://api.uspto.gov/api/v1/trademark/decision-proceeding/search
+ * Catalog: all parameters optional; empty requests return top 25 by Decision Action Date desc.
+ * Pagination query `limit` is documented in ODP simplified syntax (default 25).
+ * Auth probe: documented empty search limited to 1 record — not IFCDC-specific, does not use TSDR.
+ * Serial probe: serialNumber:99748115 separately, after auth succeeds.
+ * HTTP 404 is a documented search status. USPTO ODP JSON 404 with requestIdentifier is typically
+ * empty search; HTML/SPA 404 is a gateway/wrong-host miss. Never collapse those.
  */
 export const USPTO_ODP_API_ORIGIN = "https://api.uspto.gov";
-export const USPTO_ODP_TMD_SEARCH_PATH = `/api/v1/trademark/decision-proceeding/search?q=serialNumber:${IFCDC_TRADEMARK_SERIAL}`;
+export const USPTO_ODP_TMD_SEARCH_PATH = "/api/v1/trademark/decision-proceeding/search";
+/** Official catalog empty request + documented `limit` (not an IFCDC serial query). */
+export const USPTO_ODP_AUTH_PROBE_PATH = `${USPTO_ODP_TMD_SEARCH_PATH}?limit=1`;
+export const USPTO_ODP_SERIAL_PROBE_PATH = `${USPTO_ODP_TMD_SEARCH_PATH}?q=serialNumber:${IFCDC_TRADEMARK_SERIAL}&limit=1`;
 export const USPTO_ODP_TMD_PUBLIC_URL = "https://data.uspto.gov/apis/trademark-decisions/search";
 export const USPTO_ODP_MANAGE_KEY_URL = "https://data.uspto.gov/apis";
+
+export type OdpProbeKind = "auth" | "serial";
+export type OdpProbeClassification =
+  | "connected_records_found"
+  | "connected_no_matching_records"
+  | "authentication_failed"
+  | "endpoint_unavailable"
+  | "rate_limited"
+  | "unverified";
+
+export type OdpClassificationResult = {
+  classification: OdpProbeClassification;
+  connectivity: "unverified" | "live_read";
+  requestIdentifier: string | null;
+  errorDetails: unknown;
+  parsedJson: unknown | null;
+  bodyKind: "json" | "html" | "empty" | "other";
+  message: string;
+};
+
+export function odpClassificationLabel(classification: OdpProbeClassification): string {
+  switch (classification) {
+    case "connected_records_found":
+      return "Connected — records found";
+    case "connected_no_matching_records":
+      return "Connected — no matching records";
+    case "authentication_failed":
+      return "Authentication failed";
+    case "endpoint_unavailable":
+      return "Endpoint unavailable";
+    case "rate_limited":
+      return "Rate limited";
+    default:
+      return "Unverified";
+  }
+}
+
+export function odpClassificationIsLive(classification: OdpProbeClassification): boolean {
+  return classification === "connected_records_found" || classification === "connected_no_matching_records";
+}
+
+function looksLikeHtmlBody(contentType: string | null, bodyText: string): boolean {
+  if (/text\/html|application\/xhtml/i.test(contentType || "")) return true;
+  const head = bodyText.trimStart().slice(0, 280).toLowerCase();
+  return head.startsWith("<!doctype") || head.startsWith("<html") || /<title[\s>]/.test(head);
+}
+
+function looksLikeUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.trim());
+}
+
+export function sanitizeOdpPublicSnippet(value: unknown, depth = 0): unknown {
+  if (depth > 4) return null;
+  if (value == null) return null;
+  if (typeof value === "string") return value.slice(0, 500);
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return value.slice(0, 8).map((item) => sanitizeOdpPublicSnippet(item, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      if (/key|secret|token|authorization|password/i.test(key)) continue;
+      out[key] = sanitizeOdpPublicSnippet(nested, depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+function odpJsonErrorBlob(rec: Record<string, unknown>): string {
+  const parts = [rec.message, rec.detailedMessage, rec.error, rec.errorDetails, rec.code]
+    .map((part) => (typeof part === "string" ? part : part != null ? JSON.stringify(part) : ""))
+    .join(" ");
+  return parts.toLowerCase();
+}
+
+function extractOdpRequestIdentifier(rec: Record<string, unknown>): string | null {
+  const raw = rec.requestIdentifier ?? rec.request_identifier ?? rec.requestId;
+  const text = typeof raw === "string" ? raw.trim() : "";
+  return text || null;
+}
+
+function extractOdpErrorDetails(rec: Record<string, unknown>): unknown {
+  if (rec.errorDetails != null) return sanitizeOdpPublicSnippet(rec.errorDetails);
+  if (rec.detailedMessage != null) return sanitizeOdpPublicSnippet(rec.detailedMessage);
+  return null;
+}
+
+function json404IsEmptySearch(rec: Record<string, unknown>, blob: string): boolean {
+  const requestIdentifier = extractOdpRequestIdentifier(rec);
+  const hasId = Boolean(requestIdentifier && looksLikeUuid(requestIdentifier));
+  if (/invalid (endpoint|url|path|host)|not implemented|unknown route|cannot (get|post)/i.test(blob)) {
+    return false;
+  }
+  if (/no matching records|no records?( were)? found|no results found/.test(blob)) return true;
+  if (hasId && /no matching|not found/.test(blob) && rec.errorDetails != null) return true;
+  // USPTO ODP application 404 envelope (JSON + requestIdentifier), not CloudFront HTML.
+  if (hasId && (String(rec.code) === "404" || rec.message === "Not Found") && !/html|cloudfront|spa/.test(blob)) {
+    return true;
+  }
+  return false;
+}
+
+export function classifyOdpHttpResponse(input: {
+  httpStatus: number | null;
+  contentType: string | null;
+  bodyText: string;
+  timeout?: boolean;
+  missingKey?: boolean;
+}): OdpClassificationResult {
+  if (input.missingKey) {
+    return {
+      classification: "authentication_failed",
+      connectivity: "unverified",
+      requestIdentifier: null,
+      errorDetails: null,
+      parsedJson: null,
+      bodyKind: "empty",
+      message:
+        "USPTO_ODP_API_KEY is not configured — Trademark Decisions and Proceedings unverified. ODP keys are not TSDR keys.",
+    };
+  }
+  if (input.timeout) {
+    return {
+      classification: "endpoint_unavailable",
+      connectivity: "unverified",
+      requestIdentifier: null,
+      errorDetails: null,
+      parsedJson: null,
+      bodyKind: "empty",
+      message: "ODP request timed out — endpoint unavailable. Decisions unverified.",
+    };
+  }
+
+  const bodyText = input.bodyText || "";
+  const trimmed = bodyText.trim();
+  let parsedJson: unknown | null = null;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      parsedJson = JSON.parse(trimmed) as unknown;
+    } catch {
+      parsedJson = null;
+    }
+  }
+  const html = looksLikeHtmlBody(input.contentType, bodyText);
+  const bodyKind: OdpClassificationResult["bodyKind"] = html
+    ? "html"
+    : parsedJson != null
+      ? "json"
+      : trimmed
+        ? "other"
+        : "empty";
+  const rec = parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)
+    ? (parsedJson as Record<string, unknown>)
+    : null;
+  const requestIdentifier = rec ? extractOdpRequestIdentifier(rec) : null;
+  const errorDetails = rec ? extractOdpErrorDetails(rec) : null;
+  const blob = rec ? odpJsonErrorBlob(rec) : "";
+  const status = input.httpStatus;
+
+  const base = {
+    requestIdentifier,
+    errorDetails,
+    parsedJson,
+    bodyKind,
+  };
+
+  if (status === 401 || status === 403) {
+    return {
+      ...base,
+      classification: "authentication_failed",
+      connectivity: "unverified",
+      message: `ODP authorization failed (HTTP ${status}) — decisions unverified. Do not send this key to tsdrapi.uspto.gov.`,
+    };
+  }
+  if (status === 429) {
+    return {
+      ...base,
+      classification: "rate_limited",
+      connectivity: "unverified",
+      message: "ODP rate limited (HTTP 429) — decisions unverified.",
+    };
+  }
+  if (status != null && status >= 500) {
+    return {
+      ...base,
+      classification: "endpoint_unavailable",
+      connectivity: "unverified",
+      message: `ODP server error (HTTP ${status}) — endpoint unavailable.`,
+    };
+  }
+  if (html) {
+    return {
+      ...base,
+      bodyKind: "html",
+      classification: "endpoint_unavailable",
+      connectivity: "unverified",
+      message: `ODP HTTP ${status ?? "unknown"} returned HTML (gateway/SPA), not an ODP JSON search body — endpoint unavailable. HTTP 404 is not classified as empty search.`,
+    };
+  }
+
+  if (status === 200 && rec) {
+    const count = typeof rec.count === "number" ? rec.count : odpDecisionBag(rec).length;
+    const found = count > 0 || odpDecisionBag(rec).length > 0;
+    return {
+      ...base,
+      classification: found ? "connected_records_found" : "connected_no_matching_records",
+      connectivity: "live_read",
+      message: found
+        ? `Connected — records found (HTTP 200, count ${count}).`
+        : "Connected — no matching records (HTTP 200 empty search after authentication).",
+    };
+  }
+
+  if (status === 404) {
+    if (bodyKind === "json" && rec && json404IsEmptySearch(rec, blob)) {
+      return {
+        ...base,
+        classification: "connected_no_matching_records",
+        connectivity: "live_read",
+        message: `Connected — no matching records (ODP JSON HTTP 404${requestIdentifier ? `, requestIdentifier ${requestIdentifier}` : ""}). Not an authentication failure.`,
+      };
+    }
+    return {
+      ...base,
+      classification: "endpoint_unavailable",
+      connectivity: "unverified",
+      message:
+        bodyKind === "json"
+          ? "ODP HTTP 404 JSON could not be classified as empty search (missing requestIdentifier / no-matching-records markers). Endpoint unavailable — not treated as connected."
+          : "ODP HTTP 404 body is not ODP JSON — endpoint unavailable. Not classified as empty search.",
+    };
+  }
+
+  if (status === 200 && bodyKind !== "json") {
+    return {
+      ...base,
+      classification: "endpoint_unavailable",
+      connectivity: "unverified",
+      message: "ODP HTTP 200 was not JSON — endpoint unavailable.",
+    };
+  }
+
+  return {
+    ...base,
+    classification: "unverified",
+    connectivity: "unverified",
+    message: status != null ? `ODP HTTP ${status} — decisions unverified.` : "ODP read failed — decisions unverified.",
+  };
+}
 /** USPTO Intent-to-Use forms (TMEP 1108.01 note: six-month periods from original NOA issue date). */
 export const USPTO_ITU_FORMS_URL = "https://www.uspto.gov/trademarks/apply/intent-use-itu-forms";
 
