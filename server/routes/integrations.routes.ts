@@ -193,6 +193,15 @@ router.post("/:provider/configure", async (req: Request, res: Response) => {
 
 router.post("/:provider/test", async (req, res) => {
   const provider = req.params.provider;
+  if (provider === "uspto_odp" || provider === "uspto_tsdr") {
+    const { isFounderRole } = await import("../hq/auraFounderTrustEngine");
+    if (!req.hqUser) {
+      return res.status(401).json({ error: "Authentication required" });
+    }
+    if (!isFounderRole(req.hqUser.role)) {
+      return res.status(403).json({ error: "Founder required to test USPTO connectivity." });
+    }
+  }
   if (provider === "twilio" && req.query.sync === "webhooks") {
     const { syncTwilioWebhooksToProduction, probeTwilioApi } = await import("../hq/twilioIntegrationEngine");
     const sync = await syncTwilioWebhooksToProduction();

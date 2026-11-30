@@ -28,11 +28,334 @@ export const USPTO_TSDR_DOCS_PDF_PATH = `/ts/cd/casedocs/bundle.pdf?sn=${IFCDC_T
  * Official ODP Trademark Decisions and Proceedings search (fetched 2026-11-30):
  * https://data.uspto.gov/apis/trademark-decisions/search
  * Endpoint: GET/POST https://api.uspto.gov/api/v1/trademark/decision-proceeding/search
+ * Catalog: all parameters optional; empty requests return top 25 by Decision Action Date desc.
+ * Pagination query `offset` / `limit` is documented in ODP simplified syntax (default limit 25).
+ * Auth probe: documented empty search limited to 1 record — not IFCDC-specific, does not use TSDR.
+ * Serial monitoring: serialNumber:99748115 with documented page size (not limit=1), paginate until complete or cap.
+ * HTTP 404 is a documented search status. JSON 404 is authenticated empty search ONLY with explicit
+ * empty-search evidence (errorDetails / “No matching records found” and/or documented empty-search fields,
+ * plus requestIdentifier when present). JSON 404 without that evidence is unclassified. HTML/SPA 404 is
+ * a gateway miss. HTTP 200 is Connected only after ODP search-envelope schema validation.
  */
 export const USPTO_ODP_API_ORIGIN = "https://api.uspto.gov";
-export const USPTO_ODP_TMD_SEARCH_PATH = `/api/v1/trademark/decision-proceeding/search?q=serialNumber:${IFCDC_TRADEMARK_SERIAL}`;
+export const USPTO_ODP_TMD_SEARCH_PATH = "/api/v1/trademark/decision-proceeding/search";
+/** Official catalog empty request + documented `limit` (not an IFCDC serial query). Auth test only. */
+export const USPTO_ODP_AUTH_PROBE_PATH = `${USPTO_ODP_TMD_SEARCH_PATH}?limit=1`;
+/** Documented default page size for Trademark Decisions search (catalog: empty request returns top 25). */
+export const USPTO_ODP_MONITOR_PAGE_SIZE = 25;
+/** Safety cap for serial monitoring pages (25 × 20 = 500 records). */
+export const USPTO_ODP_MONITOR_MAX_PAGES = 20;
+
+export function odpSerialSearchPath(offset = 0, limit = USPTO_ODP_MONITOR_PAGE_SIZE): string {
+  const page = Math.max(1, Math.min(100, Math.floor(limit) || USPTO_ODP_MONITOR_PAGE_SIZE));
+  const start = Math.max(0, Math.floor(offset) || 0);
+  return `${USPTO_ODP_TMD_SEARCH_PATH}?q=serialNumber:${IFCDC_TRADEMARK_SERIAL}&offset=${start}&limit=${page}`;
+}
+
+/** First monitoring page — documented offset/limit, never limit=1. */
+export const USPTO_ODP_SERIAL_PROBE_PATH = odpSerialSearchPath(0, USPTO_ODP_MONITOR_PAGE_SIZE);
 export const USPTO_ODP_TMD_PUBLIC_URL = "https://data.uspto.gov/apis/trademark-decisions/search";
 export const USPTO_ODP_MANAGE_KEY_URL = "https://data.uspto.gov/apis";
+
+export type OdpProbeKind = "auth" | "serial";
+export type OdpProbeClassification =
+  | "connected_records_found"
+  | "connected_no_matching_records"
+  | "authentication_failed"
+  | "endpoint_unavailable"
+  | "rate_limited"
+  | "unverified";
+
+export type OdpClassificationResult = {
+  classification: OdpProbeClassification;
+  connectivity: "unverified" | "live_read";
+  requestIdentifier: string | null;
+  errorDetails: unknown;
+  parsedJson: unknown | null;
+  bodyKind: "json" | "html" | "empty" | "other";
+  message: string;
+};
+
+export function odpClassificationLabel(classification: OdpProbeClassification): string {
+  switch (classification) {
+    case "connected_records_found":
+      return "Connected — records found";
+    case "connected_no_matching_records":
+      return "Connected — no matching records";
+    case "authentication_failed":
+      return "Authentication failed";
+    case "endpoint_unavailable":
+      return "Endpoint unavailable";
+    case "rate_limited":
+      return "Rate limited";
+    default:
+      return "Unverified";
+  }
+}
+
+export function odpClassificationIsLive(classification: OdpProbeClassification): boolean {
+  return classification === "connected_records_found" || classification === "connected_no_matching_records";
+}
+
+function looksLikeHtmlBody(contentType: string | null, bodyText: string): boolean {
+  if (/text\/html|application\/xhtml/i.test(contentType || "")) return true;
+  const head = bodyText.trimStart().slice(0, 280).toLowerCase();
+  return head.startsWith("<!doctype") || head.startsWith("<html") || /<title[\s>]/.test(head);
+}
+
+function looksLikeUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.trim());
+}
+
+export function sanitizeOdpPublicSnippet(value: unknown, depth = 0): unknown {
+  if (depth > 4) return null;
+  if (value == null) return null;
+  if (typeof value === "string") return value.slice(0, 500);
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return value.slice(0, 8).map((item) => sanitizeOdpPublicSnippet(item, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      if (/key|secret|token|authorization|password/i.test(key)) continue;
+      out[key] = sanitizeOdpPublicSnippet(nested, depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+function odpJsonErrorBlob(rec: Record<string, unknown>): string {
+  const parts = [rec.message, rec.detailedMessage, rec.error, rec.errorDetails, rec.code]
+    .map((part) => (typeof part === "string" ? part : part != null ? JSON.stringify(part) : ""))
+    .join(" ");
+  return parts.toLowerCase();
+}
+
+function extractOdpRequestIdentifier(rec: Record<string, unknown>): string | null {
+  const raw = rec.requestIdentifier ?? rec.request_identifier ?? rec.requestId;
+  const text = typeof raw === "string" ? raw.trim() : "";
+  return text || null;
+}
+
+function extractOdpErrorDetails(rec: Record<string, unknown>): unknown {
+  if (rec.errorDetails != null) return sanitizeOdpPublicSnippet(rec.errorDetails);
+  if (rec.detailedMessage != null) return sanitizeOdpPublicSnippet(rec.detailedMessage);
+  return null;
+}
+
+const ODP_EMPTY_SEARCH_PHRASE =
+  /no matching records found|no records?( were)? found|no results found/i;
+
+function odpEmptySearchEvidenceText(rec: Record<string, unknown>, blob: string): string {
+  const details = rec.errorDetails;
+  const detailsText =
+    typeof details === "string"
+      ? details
+      : details != null
+        ? JSON.stringify(details)
+        : "";
+  const detailed = typeof rec.detailedMessage === "string" ? rec.detailedMessage : "";
+  return `${detailsText} ${detailed} ${blob}`;
+}
+
+/** Documented USPTO empty-search signals — not a generic HTTP 404 envelope. */
+export function odpJson404HasEmptySearchEvidence(rec: Record<string, unknown>, blob = ""): boolean {
+  if (/invalid (endpoint|url|path|host)|not implemented|unknown route|cannot (get|post)/i.test(blob)) {
+    return false;
+  }
+  const evidence = odpEmptySearchEvidenceText(rec, blob);
+  if (!ODP_EMPTY_SEARCH_PHRASE.test(evidence)) return false;
+  const requestIdentifier = extractOdpRequestIdentifier(rec);
+  if (requestIdentifier && !looksLikeUuid(requestIdentifier) && requestIdentifier.length < 8) return false;
+  return rec.errorDetails != null || Boolean(rec.detailedMessage) || ODP_EMPTY_SEARCH_PHRASE.test(evidence);
+}
+
+function json404IsEmptySearch(rec: Record<string, unknown>, blob: string): boolean {
+  return odpJson404HasEmptySearchEvidence(rec, blob);
+}
+
+/**
+ * Official ODP Trademark Decisions search envelope (catalog / OpenAPI-style fields):
+ * a proceedings array, or an object with trademarkDecisionsDataBag / results and/or numeric count.
+ */
+export function isOdpSearchEnvelope(parsed: unknown): boolean {
+  if (Array.isArray(parsed)) {
+    return parsed.every((item) => item != null && typeof item === "object");
+  }
+  const rec = asRecord(parsed);
+  if (!rec) return false;
+  if (odpResultsArray(rec) != null) return true;
+  return typeof rec.count === "number" && Number.isFinite(rec.count);
+}
+
+function odpResultsArray(rec: Record<string, unknown>): unknown[] | null {
+  for (const key of Object.keys(rec)) {
+    const lower = key.toLowerCase();
+    if (
+      lower.includes("trademarkdecisionsdatabag") ||
+      lower === "trademarkdecisionbag" ||
+      lower === "results" ||
+      lower === "decisionproceedings" ||
+      lower === "proceedings"
+    ) {
+      const bag = rec[key];
+      if (Array.isArray(bag)) return bag;
+    }
+  }
+  return null;
+}
+
+export function classifyOdpHttpResponse(input: {
+  httpStatus: number | null;
+  contentType: string | null;
+  bodyText: string;
+  timeout?: boolean;
+  missingKey?: boolean;
+}): OdpClassificationResult {
+  if (input.missingKey) {
+    return {
+      classification: "authentication_failed",
+      connectivity: "unverified",
+      requestIdentifier: null,
+      errorDetails: null,
+      parsedJson: null,
+      bodyKind: "empty",
+      message:
+        "USPTO_ODP_API_KEY is not configured — Trademark Decisions and Proceedings unverified. ODP keys are not TSDR keys.",
+    };
+  }
+  if (input.timeout) {
+    return {
+      classification: "endpoint_unavailable",
+      connectivity: "unverified",
+      requestIdentifier: null,
+      errorDetails: null,
+      parsedJson: null,
+      bodyKind: "empty",
+      message: "ODP request timed out — endpoint unavailable. Decisions unverified.",
+    };
+  }
+
+  const bodyText = input.bodyText || "";
+  const trimmed = bodyText.trim();
+  let parsedJson: unknown | null = null;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      parsedJson = JSON.parse(trimmed) as unknown;
+    } catch {
+      parsedJson = null;
+    }
+  }
+  const html = looksLikeHtmlBody(input.contentType, bodyText);
+  const bodyKind: OdpClassificationResult["bodyKind"] = html
+    ? "html"
+    : parsedJson != null
+      ? "json"
+      : trimmed
+        ? "other"
+        : "empty";
+  const rec = parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)
+    ? (parsedJson as Record<string, unknown>)
+    : null;
+  const requestIdentifier = rec ? extractOdpRequestIdentifier(rec) : null;
+  const errorDetails = rec ? extractOdpErrorDetails(rec) : null;
+  const blob = rec ? odpJsonErrorBlob(rec) : "";
+  const status = input.httpStatus;
+
+  const base = {
+    requestIdentifier,
+    errorDetails,
+    parsedJson,
+    bodyKind,
+  };
+
+  if (status === 401 || status === 403) {
+    return {
+      ...base,
+      classification: "authentication_failed",
+      connectivity: "unverified",
+      message: `ODP authorization failed (HTTP ${status}) — decisions unverified. Do not send this key to tsdrapi.uspto.gov.`,
+    };
+  }
+  if (status === 429) {
+    return {
+      ...base,
+      classification: "rate_limited",
+      connectivity: "unverified",
+      message: "ODP rate limited (HTTP 429) — decisions unverified.",
+    };
+  }
+  if (status != null && status >= 500) {
+    return {
+      ...base,
+      classification: "endpoint_unavailable",
+      connectivity: "unverified",
+      message: `ODP server error (HTTP ${status}) — endpoint unavailable.`,
+    };
+  }
+  if (html) {
+    return {
+      ...base,
+      bodyKind: "html",
+      classification: "endpoint_unavailable",
+      connectivity: "unverified",
+      message: `ODP HTTP ${status ?? "unknown"} returned HTML (gateway/SPA), not an ODP JSON search body — endpoint unavailable. HTTP 404 is not classified as empty search.`,
+    };
+  }
+
+  if (status === 200) {
+    if (bodyKind !== "json" || parsedJson == null || !isOdpSearchEnvelope(parsedJson)) {
+      return {
+        ...base,
+        classification: bodyKind === "html" || bodyKind === "empty" ? "endpoint_unavailable" : "unverified",
+        connectivity: "unverified",
+        message:
+          bodyKind !== "json"
+            ? "ODP HTTP 200 was not an ODP JSON search body — not connected."
+            : "ODP HTTP 200 JSON did not match the Trademark Decisions search envelope (proceedings array or documented count/results fields) — not connected.",
+      };
+    }
+    const envelopeRec = rec;
+    const bagLen = envelopeRec ? odpDecisionBag(envelopeRec).length : Array.isArray(parsedJson) ? parsedJson.length : 0;
+    const count = envelopeRec && typeof envelopeRec.count === "number" ? envelopeRec.count : bagLen;
+    const found = count > 0 || bagLen > 0;
+    return {
+      ...base,
+      classification: found ? "connected_records_found" : "connected_no_matching_records",
+      connectivity: "live_read",
+      message: found
+        ? `Connected — records found (HTTP 200 schema-valid search envelope, count ${count}).`
+        : "Connected — no matching records (HTTP 200 schema-valid empty search after authentication).",
+    };
+  }
+
+  if (status === 404) {
+    if (bodyKind === "json" && rec && json404IsEmptySearch(rec, blob)) {
+      return {
+        ...base,
+        classification: "connected_no_matching_records",
+        connectivity: "live_read",
+        message: `Connected — no matching records (ODP JSON HTTP 404 with documented empty-search evidence${requestIdentifier ? `, requestIdentifier ${requestIdentifier}` : ""}). Not an authentication failure.`,
+      };
+    }
+    return {
+      ...base,
+      classification: bodyKind === "html" || bodyKind === "empty" || bodyKind === "other" ? "endpoint_unavailable" : "unverified",
+      connectivity: "unverified",
+      message:
+        bodyKind === "json"
+          ? "ODP HTTP 404 JSON is unclassified (missing documented empty-search evidence such as errorDetails “No matching records found”). Not connected-empty. Endpoint not treated as authenticated empty search."
+          : "ODP HTTP 404 body is not ODP JSON — endpoint unavailable. Not classified as empty search.",
+    };
+  }
+
+  return {
+    ...base,
+    classification: "unverified",
+    connectivity: "unverified",
+    message: status != null ? `ODP HTTP ${status} — decisions unverified.` : "ODP read failed — decisions unverified.",
+  };
+}
 /** USPTO Intent-to-Use forms (TMEP 1108.01 note: six-month periods from original NOA issue date). */
 export const USPTO_ITU_FORMS_URL = "https://www.uspto.gov/trademarks/apply/intent-use-itu-forms";
 
@@ -367,20 +690,14 @@ export function statementOfUseOrExtensionDue(
 }
 
 export function odpDecisionBag(payload: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(payload)) {
+    return payload.map((item) => asRecord(item) || {}).filter((row) => Object.keys(row).length);
+  }
   const rec = asRecord(payload);
   if (!rec) return [];
-  for (const key of Object.keys(rec)) {
-    const lower = key.toLowerCase();
-    if (
-      lower.includes("trademarkdecisionsdatabag") ||
-      lower === "trademarkdecisionbag" ||
-      lower === "trademarkdecisionsdatabag"
-    ) {
-      const bag = rec[key];
-      if (Array.isArray(bag)) return bag.map((item) => asRecord(item) || {}).filter((row) => Object.keys(row).length);
-    }
-  }
-  return [];
+  const bag = odpResultsArray(rec);
+  if (!bag) return [];
+  return bag.map((item) => asRecord(item) || {}).filter((row) => Object.keys(row).length);
 }
 
 /**

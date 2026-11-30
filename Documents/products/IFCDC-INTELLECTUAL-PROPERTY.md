@@ -1,6 +1,6 @@
 # IFCDC Intellectual Property and Trademark Integration
 
-**Status:** Live on production SHA `ef75684` (PR #86) plus follow-up read-only USPTO wiring (this change).  
+**Status:** Production SHA `c2d298c` (PR #87) plus ODP 404 classification / independent auth probe (this change).  
 **Product:** IFCDC Headquarters + ifcdc.org  
 **HQ route:** `/hq/intellectual-property`  
 **API:** `/api/hq/intellectual-property/*`  
@@ -53,7 +53,18 @@ ODP key management remains https://data.uspto.gov/apis (already active for Found
 
 Connection **health** is the last probe result. A cached successful payload is stored separately and is **not** shown as Connected / live probe when the last probe is stale or failed.
 
-**unverified** unless the last probe was a live GET. 401 / 429 / timeout / missing key → unverified. Hub GET does not probe. Founder **Test TSDR** and **Test ODP** are independent; missing the other key must not fail the one being tested. Manual TSDR refresh (casestatus + casedocs) and 24h scheduled reads. No aggressive polling. PDF GET is rate-limited (4/min per TSDR guide).
+**TSDR:** **unverified** unless the last probe was a live GET. 401 / 429 / timeout / missing key → unverified. Hub GET does not probe. Founder **Test TSDR** and **Test ODP** are independent; missing the other key must not fail the one being tested. Manual TSDR refresh (casestatus + casedocs) and 24h scheduled reads. No aggressive polling. PDF GET is rate-limited (4/min per TSDR guide).
+
+**ODP (do not collapse HTTP 404):** Official catalog (fetched 2026-11-30) documents GET/POST `https://api.uspto.gov/api/v1/trademark/decision-proceeding/search`, optional parameters, empty requests return top 25, pagination via `offset`/`limit` (default 25), and **404** as a search status.
+
+- **JSON HTTP 404** is **Connected — no matching records** only with **documented empty-search evidence** in the body (`errorDetails` / `detailedMessage` text such as “No matching records found”, plus `requestIdentifier` when present). JSON 404 **without** those fields is **unclassified** (not connected-empty).
+- **HTML/SPA/CloudFront 404** is **Endpoint unavailable**.
+- **HTTP 200** is **Connected** only after schema validation of the Trademark Decisions search envelope (proceedings array, or documented `count` / `trademarkDecisionsDataBag` / `results`). 200 HTML, empty body, or unknown JSON is **not connected**.
+- 401/403/missing key is **Authentication failed**. 429 is **Rate limited**.
+
+Auth vs serial results are stored and shown separately. Last-write-wins by probe **finish** time; a newer finished auth failure is not overridden by an older serial success.
+
+Founder **Test ODP** (IP Center + AURA `ip_odp_test`): (1) **auth probe** `GET …/search?limit=1` only (documented empty search, not IFCDC-specific, no TSDR key); (2) if auth is connected, **serial monitoring** `q=serialNumber:99748115&offset=0&limit=25` and further pages until complete or a 500-record cap. **`limit=1` is never used for monitoring.** Integrations Center **Test ODP auth** runs step 1 only and is Founder-only (staff 403, unauth 401). AURA `ip_odp_status` reads stored classifications. Hub GET does not auto-probe `api.uspto.gov`.
 
 Public TSDR: [serial 99748115](https://tsdr.uspto.gov/#caseNumber=99748115&caseSearchType=US_APPLICATION&caseType=DEFAULT&searchType=statusSearch)
 
@@ -61,7 +72,7 @@ Public TSDR: [serial 99748115](https://tsdr.uspto.gov/#caseNumber=99748115&caseS
 
 AURA / `@ifcdc/notifications` Founder alerts at **30, 14, and 7 days** before a **calculated** due date stored from a live TSDR NOA (TMEP 1108.01). Delivery is **per channel** (in-app vs email): an email failure does not duplicate in-app rows; email is retried independently. HQ/AURA labels distinguish **confirmed USPTO** facts, **calculated deadlines**, **recommendations**, and **unverified**. SOU filed, registration, or abandonment on official TSDR cancels the clock. Founder-only manual PDF/XML import into `data/ip/99748115/` (gitignored, 0700) while TSDR GET is unavailable — source=`manual_founder_import`, hash/type checks, no fabricated first use. No new microservice.
 
-ODP Trademark Decisions and Proceedings path (official catalog fetched 2026-11-30): [Search](https://data.uspto.gov/apis/trademark-decisions/search) → `GET https://api.uspto.gov/api/v1/trademark/decision-proceeding/search`. Meaningful-event fingerprints use document identifiers, action dates, document types, and content — not record counts alone. Founder **Test TSDR** / **Test ODP** reject overlapping in-flight probes and apply a 60s cooldown per connector.
+ODP Trademark Decisions and Proceedings path (official catalog fetched 2026-11-30): [Search](https://data.uspto.gov/apis/trademark-decisions/search) → `GET https://api.uspto.gov/api/v1/trademark/decision-proceeding/search`. Meaningful-event fingerprints use document identifiers, action dates, document types, and content — not record counts alone. Founder **Test TSDR** / **Test ODP** reject overlapping in-flight probes and apply a 60s cooldown per connector. Integrations Center has a separate **USPTO ODP Trademark Decisions** card from **USPTO TSDR**.
 
 ## Architecture freeze
 

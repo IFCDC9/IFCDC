@@ -1932,7 +1932,75 @@ const ipTsdrStatus: AuraAction = {
         recommendation: data.souDeadline?.recommendation ?? null,
         recommendationAuthority: data.souDeadline?.recommendationAuthority ?? "recommendation",
         odpConnectivity: data.odp?.connectivity ?? "unverified",
+        odpClassification: data.odp?.classification ?? "unverified",
+        odpClassificationLabel: data.odp?.classificationLabel ?? "Unverified",
         tsdrUrl: data.tsdr.publicTsdrUrl,
+      },
+      navigation: { path: "/hq/intellectual-property", label: "Intellectual Property Center" },
+    };
+  },
+};
+
+const ipOdpStatus: AuraAction = {
+  id: "ip_odp_status",
+  label: "USPTO ODP Trademark Decisions",
+  module: "executive",
+  kind: "read",
+  description:
+    "Read stored USPTO Open Data Portal Trademark Decisions classification (auth probe vs serial 99748115). Separate from TSDR. Does not file or write USPTO records. HTTP 404 is classified from JSON vs HTML, not treated as a failed connection by default.",
+  parameters: {},
+  async run() {
+    const { getIntellectualPropertyDashboard } = await import("./intellectualPropertyEngine");
+    const data = await getIntellectualPropertyDashboard();
+    const odp = data.odp;
+    return {
+      status: "done",
+      summary: odp
+        ? `ODP ${odp.classificationLabel}. Auth: ${odp.authProbe?.label ?? "unverified"}. Serial 99748115: ${odp.serialProbe?.label ?? "unverified"}. Key ${odp.apiKeyConfigured ? "configured" : "missing"}. Independent of TSDR.`
+        : "ODP Trademark Decisions status is unverified.",
+      data: {
+        apiKeyConfigured: odp?.apiKeyConfigured ?? false,
+        classification: odp?.classification ?? "unverified",
+        classificationLabel: odp?.classificationLabel ?? "Unverified",
+        authProbe: odp?.authProbe ?? null,
+        serialProbe: odp?.serialProbe ?? null,
+        lastError: odp?.lastError ?? null,
+        publicUrl: odp?.publicUrl ?? "https://data.uspto.gov/apis/trademark-decisions/search",
+        tsdrKeyRequired: false,
+      },
+      navigation: { path: "/hq/intellectual-property", label: "Intellectual Property Center" },
+    };
+  },
+};
+
+const ipOdpTest: AuraAction = {
+  id: "ip_odp_test",
+  label: "Test USPTO ODP connection",
+  module: "executive",
+  kind: "execute",
+  description:
+    "Founder Test ODP: documented 1-record auth search on api.uspto.gov (limit=1), then serial 99748115 monitoring with official offset/limit pagination if auth succeeds. Uses USPTO_ODP_API_KEY + X-API-KEY only. Does not use TSDR. Does not write trademark records.",
+  parameters: {},
+  async run(_args, ctx) {
+    if (!ctx.identity?.founderMode && !ctx.identity?.isFounder) {
+      return { status: "error", summary: "Founder Mode required to test USPTO ODP." };
+    }
+    const { probeOdpConnection, getIntellectualPropertyDashboard } = await import("./intellectualPropertyEngine");
+    const result = await probeOdpConnection({
+      actorEmail: ctx.actorEmail ?? null,
+      source: "connection_test",
+      enforceGuards: true,
+      scope: "auth_and_serial",
+    });
+    const data = await getIntellectualPropertyDashboard();
+    return {
+      status: result.connectivity === "live_read" ? "done" : "error",
+      summary: result.message,
+      data: {
+        classification: result.classification,
+        auth: result.auth ?? null,
+        serial: result.serial ?? null,
+        dashboardClassification: data.odp?.classificationLabel ?? null,
       },
       navigation: { path: "/hq/intellectual-property", label: "Intellectual Property Center" },
     };
@@ -2065,6 +2133,8 @@ export const AURA_ACTIONS: AuraAction[] = [
   seCompareDeploy,
   seRequestFounderApproval,
   ipTsdrStatus,
+  ipOdpStatus,
+  ipOdpTest,
 ];
 
 const ACTION_MAP = new Map(AURA_ACTIONS.map((a) => [a.id, a]));
@@ -2098,7 +2168,7 @@ export function auraActionCatalog(): Array<{ id: string; label: string; module: 
   return AURA_ACTIONS.map(({ id, label, module, kind, description }) => ({ id, label, module, kind, description }));
 }
 
-const STAGE_ONE_READ_IDS = ["find_grants", "finance_overview", "donation_summary", "list_ops_projects", "se_portfolio_status", "ip_tsdr_status"] as const;
+const STAGE_ONE_READ_IDS = ["find_grants", "finance_overview", "donation_summary", "list_ops_projects", "se_portfolio_status", "ip_tsdr_status", "ip_odp_status"] as const;
 
 /** Read-only tools Aura may cite. Send and other execute tools are excluded. */
 export function auraStageOneReadSurface(): Array<{ id: string; module: AuraModule; kind: AuraActionKind }> {

@@ -251,6 +251,59 @@ async function buildSamGovCard(feed: Awaited<ReturnType<typeof getGrantFeedInteg
   };
 }
 
+async function buildUsptoOdpCard(): Promise<IntegrationHubCard> {
+  const { usptoOdpHubCardStatus, getIntellectualPropertyDashboard } = await import("./intellectualPropertyEngine");
+  type OdpClass = import("../../shared/ifcdcIntellectualProperty").OdpProbeClassification;
+  let classification: OdpClass | null = null;
+  let authLabel = "unverified";
+  let serialLabel = "unverified";
+  let requestIdentifier: string | null = null;
+  let httpStatus: number | null = null;
+  try {
+    const dash = await getIntellectualPropertyDashboard();
+    const raw = dash.odp?.classification;
+    classification = raw ? (raw as OdpClass) : null;
+    authLabel = dash.odp?.authProbe?.label || "unverified";
+    serialLabel = dash.odp?.serialProbe?.label || "unverified";
+    requestIdentifier = dash.odp?.authProbe?.requestIdentifier ?? dash.odp?.serialProbe?.requestIdentifier ?? null;
+    httpStatus = dash.odp?.authProbe?.httpStatus ?? dash.odp?.serialProbe?.httpStatus ?? null;
+  } catch {
+    classification = null;
+  }
+  const hub = usptoOdpHubCardStatus(classification);
+  const now = new Date().toISOString();
+  return {
+    id: "uspto_odp",
+    name: "USPTO ODP Trademark Decisions",
+    category: "Intellectual Property",
+    description:
+      "Read-only Open Data Portal Trademark Decisions and Proceedings (api.uspto.gov, X-API-KEY). Separate from TSDR. Hub GET does not auto-probe. Test runs a documented 1-record auth search, not an IFCDC serial query.",
+    status: hub.status,
+    lastChecked: now,
+    environmentReadiness: {
+      ready: envSet("USPTO_ODP_API_KEY"),
+      missing: envSet("USPTO_ODP_API_KEY") ? [] : ["USPTO_ODP_API_KEY"],
+      configured: envSet("USPTO_ODP_API_KEY") ? ["USPTO_ODP_API_KEY"] : [],
+    },
+    requiredCredentials: [credential("USPTO_ODP_API_KEY", "USPTO ODP API key")],
+    health: {
+      healthy: hub.healthy,
+      message: hub.message,
+    },
+    details: [
+      { label: "Auth probe", value: authLabel },
+      { label: "Serial 99748115", value: serialLabel },
+      { label: "Last HTTP", value: httpStatus != null ? String(httpStatus) : "none" },
+      { label: "requestIdentifier", value: requestIdentifier || "none (sanitized last probe)" },
+      { label: "Host", value: "api.uspto.gov (not tsdrapi.uspto.gov)" },
+    ],
+    actions: [
+      { id: "open-ip", label: "Open IP Center", kind: "primary", action: "link", href: "/hq/intellectual-property" },
+      { id: "test", label: "Test ODP auth", kind: "secondary", action: "test" },
+    ],
+  };
+}
+
 async function buildUsptoTsdrCard(): Promise<IntegrationHubCard> {
   const { usptoHubCardStatus, getIntellectualPropertyDashboard } = await import("./intellectualPropertyEngine");
   const hub = usptoHubCardStatus();
@@ -1051,6 +1104,7 @@ async function buildIntegrationsHubUncached() {
     buildWebsiteAppsCard(),
     buildQuickBooksCard(),
     buildUsptoTsdrCard(),
+    buildUsptoOdpCard(),
   ]);
 
   const integrations: IntegrationHubCard[] = [];
@@ -1190,6 +1244,29 @@ export async function testIntegrationHubProvider(provider: string) {
       provider,
       testedAt: new Date().toISOString(),
       details: [{ label: "Connected", value: "no" }, { label: "Status", value: "unverified" }],
+    };
+  }
+  if (provider === "uspto_odp") {
+    const { probeOdpConnection } = await import("./intellectualPropertyEngine");
+    const result = await probeOdpConnection({
+      actorEmail: null,
+      source: "connection_test",
+      enforceGuards: true,
+      scope: "auth",
+    });
+    invalidateIntegrationsHubCache();
+    return {
+      success: result.connectivity === "live_read",
+      message: result.message,
+      provider,
+      testedAt: new Date().toISOString(),
+      details: [
+        { label: "Auth classification", value: result.auth?.label || result.classification },
+        { label: "HTTP", value: result.auth?.httpStatus != null ? String(result.auth.httpStatus) : "none" },
+        { label: "requestIdentifier", value: result.auth?.requestIdentifier || "none" },
+        { label: "Serial probe", value: "not run from Integrations Center (auth-only). Use IP Center Test ODP for serial 99748115." },
+        { label: "TSDR key required", value: "no" },
+      ],
     };
   }
   if (provider === "sam_gov") {
