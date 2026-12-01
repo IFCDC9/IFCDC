@@ -92,7 +92,7 @@ RULES:
 - Compound requests (email AND SMS AND notify, or "Founder Operations Acceptance Test") must be decomposed into separate tool calls with STRICT args — never put the full user prompt into subject/body/message.
 - send_email args: ONLY { to, subject, body }. send_sms args: ONLY { to, message }. send_notification args: ONLY { title, message, recipient? }.
 - Founder Mode may use execute tools: send_email, send_sms, place_call, create_calendar_event, create_document, send_notification, hq_notification_test, hq_notification_test_all, generate_executive_report, enterprise_diagnostics, etc.
-- Trademark / HQ notification tests MUST use hq_notification_test / hq_notification_test_all / hq_notification_test_status / hq_notification_test_refresh. Execute them through HQ APIs and report genuine provider results (ids, statuses, timestamps). Never answer those requests with engineering runner capability text. Never route them through the Mac runner or se_run_tests. Test All requires confirm: true. Negative, hypothetical, or informational wording must not execute.
+- Trademark / HQ notification tests MUST use hq_notification_test / hq_notification_test_all / hq_notification_test_status / hq_notification_test_refresh. Execute them through HQ APIs and report genuine provider results (ids, statuses, timestamps). Never answer those requests with engineering runner capability text or the channel=Configured status one-liner. Never route them through the Mac runner or se_run_tests. An imperative Test All with confirm: true (including after could you/can you) MUST call hq_notification_test_all — never hq_notification_test_status. Negative, hypothetical, or informational wording must not execute. USPTO ODP "test" MUST call ip_odp_test, not ip_odp_status.
 - Software engineering (diagnose bugs, prepare fixes, run tests, prepare PRs, compare GitHub vs Render) must use se_* tools. Never invent test results. Never push/deploy without Founder approval.
 - For high-impact irreversible work (submit grant, payments, production delete/deploy, org-wide blast), stage with prepare_for_approval or queue_grant_submission — do not claim it was submitted.
 - For NJ programs, Detroit initiative, SAGE, SIGMA, DLBA, or "funding desk" work, call run_grant_center_executive_desk. Use the existing Grant Center store. Do not submit, contact funders, or scrape blocked portals.
@@ -337,32 +337,53 @@ export async function runAuraCommand(input: AuraCommandInput): Promise<AuraComma
   }
 
   {
-    const {
-      isHqNotificationTestCommand,
-      parseHqNotificationTestCommand,
-    } = await import("./notificationTestCenterEngine");
-    if (isHqNotificationTestCommand(command)) {
-      const parsed = parseHqNotificationTestCommand(command);
-      if (!parsed.execute) {
-        return runAuraAction("hq_notification_test_status", {}, ctx);
+    const { dispatchFounderHqExecuteCommand } = await import("./auraHqExecuteDispatch");
+    const dispatch = dispatchFounderHqExecuteCommand(command);
+    if (dispatch) {
+      const { logNotificationTestDispatch } = await import("./notificationTestCenterEngine");
+      const logNotif = dispatch.family === "notification_test"
+        ? (phase: "requested" | "authorized" | "executed" | "rejected" | "failed", detail?: string) =>
+            logNotificationTestDispatch({
+              phase,
+              command,
+              actorEmail: ctx.actorEmail,
+              actionId: dispatch.actionId,
+              detail,
+            })
+        : async () => undefined;
+      await logNotif("requested");
+      if (dispatch.outcome === "rejected") {
+        const reply = dispatch.reply || "No send was executed.";
+        await logNotif("rejected", reply);
+        return {
+          reply,
+          actions: [{
+            id: dispatch.actionId,
+            label: dispatch.actionId.replace(/_/g, " "),
+            status: "error",
+            summary: reply,
+          }],
+          approvalsCreated: [],
+          poweredBy: identity.founderMode ? "AURA Founder Mode" : "AURA Command Layer",
+          identity: publicIdentitySummary(identity),
+        };
       }
-      const actionId =
-        parsed.mode === "refresh"
-          ? "hq_notification_test_refresh"
-          : parsed.mode === "all"
-            ? "hq_notification_test_all"
-            : parsed.mode === "channel"
-              ? "hq_notification_test"
-              : "hq_notification_test_status";
-      const args: Record<string, unknown> =
-        parsed.mode === "all"
-          ? { confirm: parsed.confirm === true }
-          : parsed.mode === "channel"
-            ? { channel: parsed.channel }
-            : parsed.mode === "refresh"
-              ? { deliveryId: parsed.deliveryId || "" }
-              : {};
-      return runAuraAction(actionId, args, ctx);
+      if (dispatch.outcome === "execute" && (identity.founderMode || identity.isFounder)) {
+        await logNotif("authorized");
+      }
+      const executed = await runAuraAction(dispatch.actionId, dispatch.args, ctx);
+      if (dispatch.family === "notification_test") {
+        const failed = executed.actions[0]?.status === "error";
+        if (failed) {
+          const phase = /Founder Mode required|confirm: true|not authorized/i.test(executed.reply)
+            ? "rejected"
+            : "failed";
+          await logNotif(phase, executed.reply);
+        } else if (dispatch.outcome === "execute") {
+          await logNotif("executed", executed.reply);
+        }
+      }
+      return executed;
     }
   }
 
@@ -947,7 +968,8 @@ export async function runAuraCommand(input: AuraCommandInput): Promise<AuraComma
     ? `\nContext references available: ${JSON.stringify(ctx.contextRef)}`
     : "";
 
-  const tools = auraToolDefinitions().filter((t) => {
+  const { preferHqExecuteTools, rewriteHqExecuteToolCall } = await import("./auraHqExecuteDispatch");
+  const tools = preferHqExecuteTools(auraToolDefinitions().filter((t) => {
     const action = getAuraAction(t.function.name);
     if (!action) return false;
     if (
@@ -961,7 +983,7 @@ export async function runAuraCommand(input: AuraCommandInput): Promise<AuraComma
     ) return false;
     if (action.kind === "execute" && !identity.founderMode && !identity.isFounder) return false;
     return true;
-  });
+  }), command);
 
   const systemContent = [
     AURA_COMMAND_SYSTEM,
@@ -998,7 +1020,14 @@ export async function runAuraCommand(input: AuraCommandInput): Promise<AuraComma
 
     for (const call of toolCalls) {
       if (call.type !== "function") continue;
-      const action = getAuraAction(call.function.name);
+      let parsedArgs: Record<string, unknown> = {};
+      try {
+        parsedArgs = call.function.arguments ? JSON.parse(call.function.arguments) : {};
+      } catch {
+        parsedArgs = {};
+      }
+      const rewritten = rewriteHqExecuteToolCall(command, call.function.name, parsedArgs);
+      const action = getAuraAction(rewritten.actionId);
       if (!action) continue;
       if (!identity.founderMode && action.module !== "global" && !identityAllowsModule(identity, action.module)) {
         executed.push({
@@ -1050,12 +1079,7 @@ export async function runAuraCommand(input: AuraCommandInput): Promise<AuraComma
         );
         continue;
       }
-      let args: Record<string, unknown> = {};
-      try {
-        args = call.function.arguments ? JSON.parse(call.function.arguments) : {};
-      } catch {
-        args = {};
-      }
+      const args = rewritten.args;
       let r: AuraActionResult;
       try {
         r = await action.run(args, ctx);

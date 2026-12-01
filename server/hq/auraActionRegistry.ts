@@ -1989,7 +1989,7 @@ const hqNotificationTestStatus: AuraAction = {
     const data = await getNotificationTestCenter();
     return {
       status: "done",
-      summary: `Notification Test Center (runner-independent). Channels: ${data.channels.map((c) => `${c.channel}=${c.supported ? (c.configurationLabel || (c.configured ? "Configured" : "Not Configured")) : "Unsupported"}`).join(", ")}. Calculated due ${data.trademarkDeadline.calculatedDue}.`,
+      summary: `Status only — no send was executed. Notification Test Center (runner-independent). Channels: ${data.channels.map((c) => `${c.channel}=${c.supported ? (c.configurationLabel || (c.configured ? "Configured" : "Not Configured")) : "Unsupported"}`).join(", ")}. Calculated due ${data.trademarkDeadline.calculatedDue}.`,
       data,
       navigation: { path: "/hq/notifications", label: "Notification Test Center" },
     };
@@ -2038,7 +2038,7 @@ const hqNotificationTestAll: AuraAction = {
   module: "communications",
   kind: "execute",
   description:
-    "Founder-authorized Test All Notifications (email, SMS, in-app, push). Requires confirm=true. Executes through HQ Postmark/Twilio/in-app — independently of the engineering runner. Returns real execution results, not capability descriptions. Cooldown and idempotency apply. Does not blast USPTO. Does not mutate hq_ip_deadline_alerts.",
+    "Founder-authorized Test All Notifications (email, SMS, in-app, push). Requires confirm=true. If the user writes confirm: true — including after could you/can you — call this tool immediately. Never call hq_notification_test_status for Test All. Executes through HQ Postmark/Twilio/in-app — independently of the engineering runner. Returns real execution results (provider ids, timestamps, accepted vs delivered), not the channel=Configured capability line. Cooldown and idempotency apply. Does not blast USPTO. Does not mutate hq_ip_deadline_alerts.",
   parameters: {
     confirm: { type: "boolean", description: "Must be true after explicit Founder confirmation." },
     idempotencyKey: { type: "string" },
@@ -2102,7 +2102,7 @@ const ipOdpTest: AuraAction = {
   module: "executive",
   kind: "execute",
   description:
-    "Founder Test ODP: documented 1-record auth search on api.uspto.gov (limit=1), then serial 99748115 monitoring with official offset/limit pagination if auth succeeds. Uses USPTO_ODP_API_KEY + X-API-KEY only. Does not use TSDR. Does not write trademark records.",
+    "Founder Test ODP: documented 1-record auth search on api.uspto.gov (limit=1), then serial 99748115 monitoring with official offset/limit pagination if auth succeeds. Uses USPTO_ODP_API_KEY + X-API-KEY only. Does not use TSDR. Does not write trademark records. Prefer this over ip_odp_status when the Founder asks to test ODP.",
   parameters: {},
   async run(_args, ctx) {
     if (!ctx.identity?.founderMode && !ctx.identity?.isFounder) {
@@ -2256,12 +2256,12 @@ export const AURA_ACTIONS: AuraAction[] = [
   seCompareDeploy,
   seRequestFounderApproval,
   ipTsdrStatus,
-  ipOdpStatus,
   ipOdpTest,
-  hqNotificationTestStatus,
+  ipOdpStatus,
   hqNotificationTest,
   hqNotificationTestAll,
   hqNotificationTestRefresh,
+  hqNotificationTestStatus,
 ];
 
 const ACTION_MAP = new Map(AURA_ACTIONS.map((a) => [a.id, a]));

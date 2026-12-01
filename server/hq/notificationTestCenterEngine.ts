@@ -113,6 +113,7 @@ export async function resetNotificationTestCenterGuards(): Promise<void> {
 export function isNotificationStatusInquiry(command: string): boolean {
   const c = command.trim();
   if (!c) return false;
+  if (isHqNotificationTestAllIntent(c) && hasExplicitConfirmToken(c)) return false;
   if (/\b(did|does|has|have|was|were)\b[\s\S]{0,48}\b(send|sent|go out|go through|deliver(?:ed)?)\b/i.test(c)) return true;
   if (/\b(what is|what's|whats|check|show|get|read|tell me)\b[\s\S]{0,48}\b(notification|delivery|test)\b[\s\S]{0,32}\b(status|history|inbox|result)/i.test(c)) return true;
   if (/\b(notification|delivery) status\b/i.test(c) && !/\b(test all|refresh)\b/i.test(c)) return true;
@@ -131,21 +132,36 @@ export function isHqNotificationTestCommand(command: string): boolean {
   return false;
 }
 
+/** Hard negatives / hypotheticals — never send, even if confirm: true appears in the same sentence. */
 export function isNegativeOrHypotheticalNotificationCommand(command: string): boolean {
   const c = command.trim();
   if (/\b(don'?t|do not|never|without)\b[\s\S]{0,48}\b(send|test|notify|email|sms|in-app)\b/i.test(c)) return true;
+  if (/^\s*(don'?t send|do not send|do not test)\b/i.test(c)) return true;
   if (/\b(what would happen|what happens if|hypothetic)\b/i.test(c)) return true;
   if (/\bif I\b[\s\S]{0,80}\bconfirm/i.test(c)) return true;
   if (/\b(if I|if we|if you)\b[\s\S]{0,80}\b(send|test|notify)\b/i.test(c)) return true;
-  if (/\b(could you|would you|can you|should I)\b/i.test(c)) return true;
   if (/\b(explain|how (?:do|would|does)|informational)\b/i.test(c) && /\b(notification|test)\b/i.test(c)) return true;
   return false;
 }
 
-export function hasExplicitHqNotificationTestConfirm(command: string, bodyFlag?: boolean): boolean {
-  if (isNegativeOrHypotheticalNotificationCommand(command) || isNotificationStatusInquiry(command)) return false;
-  if (bodyFlag === true) return true;
+/** Polite wrappers must not strip Founder confirm: true. Without confirm they do not authorize a send. */
+export function isAskingPoliteNotificationCommand(command: string): boolean {
+  return /\b(could you|would you|can you|should I)\b/i.test(command.trim());
+}
+
+export function isHqNotificationTestAllIntent(command: string): boolean {
+  return /\btest all\b/i.test(command) || /\ball notifications\b/i.test(command);
+}
+
+function hasExplicitConfirmToken(command: string): boolean {
   return /\bconfirm\s*[:=]\s*true\b/i.test(command);
+}
+
+export function hasExplicitHqNotificationTestConfirm(command: string, bodyFlag?: boolean): boolean {
+  if (isNegativeOrHypotheticalNotificationCommand(command)) return false;
+  if (isNotificationStatusInquiry(command)) return false;
+  if (bodyFlag === true) return true;
+  return hasExplicitConfirmToken(command);
 }
 
 function hasExplicitSingleChannelSendIntent(command: string): boolean {
@@ -154,21 +170,39 @@ function hasExplicitSingleChannelSendIntent(command: string): boolean {
 }
 
 export function parseHqNotificationTestCommand(command: string): {
-  mode: "status" | "channel" | "all" | "refresh";
+  mode: "status" | "channel" | "all" | "refresh" | "rejected";
   channel?: NotificationTestChannel;
   confirm: boolean;
   execute: boolean;
   deliveryId?: string;
+  rejectReason?: string;
 } {
   const confirm = hasExplicitHqNotificationTestConfirm(command);
-  const blocked = isNegativeOrHypotheticalNotificationCommand(command) || isNotificationStatusInquiry(command);
-  const execute = !blocked;
-  if (!execute) return { mode: "status", confirm: false, execute: false };
+  if (isNegativeOrHypotheticalNotificationCommand(command)) {
+    return {
+      mode: "rejected",
+      confirm: false,
+      execute: false,
+      rejectReason: "No notification test was sent (rejected: do-not-send or hypothetical).",
+    };
+  }
+  if (isNotificationStatusInquiry(command)) {
+    return { mode: "status", confirm: false, execute: false };
+  }
+  if (isAskingPoliteNotificationCommand(command) && !confirm) {
+    return {
+      mode: "rejected",
+      confirm: false,
+      execute: false,
+      rejectReason:
+        "No notification test was sent. Asking whether AURA could send is not authorization. Test All requires an imperative command with confirm: true.",
+    };
+  }
   const uuid = command.match(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i)?.[0];
   if (/\brefresh\b/i.test(command) && /\b(delivery|status|receipt)\b/i.test(command)) {
     return { mode: "refresh", confirm: false, execute: true, deliveryId: uuid };
   }
-  if (/\btest all\b/i.test(command) || /\ball notifications\b/i.test(command) || /\btrademark\b/i.test(command)) {
+  if (isHqNotificationTestAllIntent(command) || /\btrademark\b/i.test(command)) {
     return { mode: "all", confirm, execute: true };
   }
   if (hasExplicitSingleChannelSendIntent(command)) {
@@ -395,6 +429,15 @@ async function ensureTables(): Promise<void> {
       delivery_id TEXT NOT NULL,
       run_id TEXT NOT NULL,
       acquired_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS notification_test_dispatch_log (
+      id TEXT PRIMARY KEY,
+      phase TEXT NOT NULL,
+      command TEXT NOT NULL,
+      actor_email TEXT NOT NULL,
+      action_id TEXT NOT NULL,
+      detail TEXT,
+      created_at TEXT NOT NULL
     );
   `);
   await db.exec("ALTER TABLE notification_test_deliveries ADD COLUMN refresh_error TEXT").catch(() => undefined);
@@ -1368,11 +1411,52 @@ export function summarizeDeliveries(deliveries: NotificationTestDelivery[]): str
   if (!deliveries.length) return "No notification test was executed.";
   return deliveries
     .map((d) => {
-      const id = d.providerMessageId ? ` id=${d.providerMessageId}` : "";
+      const id = d.providerMessageId ? ` id=${d.providerMessageId}` : " id=(none)";
+      const at = d.completedAt || d.requestedAt;
+      const ts = at ? ` at=${at}` : "";
       const skip = d.skippedReason ? ` skipped=${d.skippedReason}` : "";
-      return `${d.channel}: ${d.status}${id}${skip}`;
+      const honesty =
+        d.status === "provider_accepted" || d.status === "queued"
+          ? " (accepted ≠ delivered)"
+          : "";
+      return `${d.channel}: ${d.status}${id}${ts}${honesty}${skip}`;
     })
     .join("; ");
+}
+
+export type NotificationTestDispatchPhase = "requested" | "authorized" | "executed" | "rejected" | "failed";
+
+export async function logNotificationTestDispatch(opts: {
+  phase: NotificationTestDispatchPhase;
+  command: string;
+  actorEmail: string;
+  actionId: string;
+  detail?: string;
+}): Promise<void> {
+  await ensureTables();
+  const db = await getDb();
+  await db.run(
+    `INSERT INTO notification_test_dispatch_log (id, phase, command, actor_email, action_id, detail, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    crypto.randomUUID(),
+    opts.phase,
+    opts.command.slice(0, 500),
+    opts.actorEmail,
+    opts.actionId,
+    (opts.detail || "").slice(0, 500),
+    nowIso(),
+  );
+}
+
+export async function listNotificationTestDispatchLog(limit = 20): Promise<
+  Array<{ phase: string; command: string; action_id: string; detail: string | null }>
+> {
+  await ensureTables();
+  const db = await getDb();
+  return db.all(
+    `SELECT phase, command, action_id, detail FROM notification_test_dispatch_log ORDER BY created_at DESC LIMIT ?`,
+    Math.min(Math.max(limit, 1), 100),
+  );
 }
 
 export async function countIpDeadlineAlertRows(): Promise<number> {
