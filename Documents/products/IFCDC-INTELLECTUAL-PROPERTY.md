@@ -72,6 +72,8 @@ Public TSDR: [serial 99748115](https://tsdr.uspto.gov/#caseNumber=99748115&caseS
 
 AURA / `@ifcdc/notifications` Founder alerts at **30, 14, and 7 days** before a **calculated** due date stored from a live TSDR NOA (TMEP 1108.01). Delivery is **per channel** (in-app vs email): an email failure does not duplicate in-app rows; email is retried independently. HQ/AURA labels distinguish **confirmed USPTO** facts, **calculated deadlines**, **recommendations**, and **unverified**. SOU filed, registration, or abandonment on official TSDR cancels the clock. Founder-only manual PDF/XML import into `data/ip/99748115/` (gitignored, 0700) while TSDR GET is unavailable — source=`manual_founder_import`, hash/type checks, no fabricated first use. No new microservice.
 
+Founder **Notification Test Center** (`/hq/notifications`, AURA `hq_notification_test*`) sends **TEST — IFCDC HQ** messages through existing HQ Postmark/Twilio/in-app. Tests **must work without TSDR**, must **not** write `hq_ip_deadline_alerts`, and must **not** use the engineering runner. Push is reported **unsupported** until HQ implements it. See [HQ-NOTIFICATION-TEST-CENTER.md](HQ-NOTIFICATION-TEST-CENTER.md).
+
 ODP Trademark Decisions and Proceedings path (official catalog fetched 2026-11-30): [Search](https://data.uspto.gov/apis/trademark-decisions/search) → `GET https://api.uspto.gov/api/v1/trademark/decision-proceeding/search`. Meaningful-event fingerprints use document identifiers, action dates, document types, and content — not record counts alone. Founder **Test TSDR** / **Test ODP** reject overlapping in-flight probes and apply a 60s cooldown per connector. Integrations Center has a separate **USPTO ODP Trademark Decisions** card from **USPTO TSDR**.
 
 ## Architecture freeze

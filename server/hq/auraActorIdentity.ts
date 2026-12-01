@@ -31,6 +31,8 @@ const CONSEQUENTIAL_ACTION_IDS = new Set([
   "send_sms",
   "place_call",
   "send_notification",
+  "hq_notification_test",
+  "hq_notification_test_all",
   "broadcast_announcement",
   "queue_grant_submission",
   "run_live_grant_workflow",

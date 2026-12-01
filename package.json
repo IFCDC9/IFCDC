@@ -21,6 +21,7 @@
     "test:intake-medical-billing-readiness": "node --import tsx --test script/hq-intake-medical-billing-readiness.test.ts",
     "test:universal-participant-intake": "node --import tsx --test script/hq-universal-participant-intake.test.ts script/hq-intake-medical-billing-readiness.test.ts",
     "test:aura-music-live-readiness": "node --import tsx --test script/hq-aura-music-status-map.test.ts script/hq-aura-music-lab-mastery.test.ts",
+    "test:hq-notification-test-center": "node --import tsx --test --test-concurrency=1 script/hq-notification-test-center.test.ts",
     "build:client": "vite build",
     "people:readiness": "node script/people-phase3-readiness.mjs",
     "finance:readiness": "node script/finance-phase4-readiness.mjs",

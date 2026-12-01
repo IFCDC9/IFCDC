@@ -20,6 +20,7 @@ import {
 import { deliverExecutiveDocument } from "../hq/executiveDocumentDelivery";
 import { enterpriseGlobalSearch } from "../hq/enterpriseHub";
 import { createPackageCache } from "../hq/packageCache";
+import { engineeringApprovalAllowed } from "../hq/auraEngineeringWorkflow";
 
 const router = Router();
 router.use(hqAuthRequired);
@@ -109,9 +110,13 @@ router.get("/search/quick", async (req, res) => {
   res.json({ results: await enterpriseGlobalSearch(q) });
 });
 
-router.get("/notifications", async (_req, res) => {
+router.get("/notifications", async (req, res) => {
   await ensureNotificationQueueTables();
-  res.json(await buildNotificationPriorityQueue());
+  const user = req.hqUser;
+  res.json(await buildNotificationPriorityQueue(50, {
+    email: user?.email,
+    isFounder: Boolean(user && engineeringApprovalAllowed(user)),
+  }));
 });
 
 router.patch("/notifications/:id/read", async (req, res) => {

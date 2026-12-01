@@ -11,6 +11,9 @@ import { HqLoading } from "../../components/hq/HqLoading";
 import { ActivityFeed } from "../../components/hq/ActivityFeed";
 import { analyticsApi } from "../../api/analyticsApi";
 import { formatDateTime } from "../../utils/safeFormat";
+import { useAuth } from "../../auth/AuthContext";
+import { isFounderRole } from "../../auth/founderSession";
+import { HqApiError } from "../../api/hqApiFetch";
 
 const TYPE_ICONS: Record<string, React.ElementType> = {
   compliance: Shield,
@@ -26,7 +29,211 @@ function formatTime(ts: string): string {
   return formatDateTime(ts);
 }
 
+type TestChannel = "email" | "sms" | "in_app" | "push";
+
+type TestCenter = {
+  label: string;
+  publicMark: string;
+  serial: string;
+  runnerIndependent: boolean;
+  destinations: { email: string; sms: string | null; inApp: string; push: null };
+  channels: Array<{ channel: TestChannel; supported: boolean; configured: boolean; configurationLabel?: string; provider: string; honestLabel: string }>;
+  trademarkDeadline: {
+    publicMark: string;
+    serial: string;
+    confirmedNoaDate: string;
+    calculatedDue: string;
+    storedDueAt: string | null;
+    storedDueAtAuthority: string;
+    noaVerificationMethod: string;
+    noaVerificationLabel: string;
+    dueMatchesCalculatedApril2027: boolean;
+    alertWindows: number[];
+    daysUntilDue: number | null;
+    windowStatus: Array<{ windowDays: number; entered: boolean; label: string }>;
+    note: string;
+  };
+  recent: Array<{
+    id: string;
+    channel: TestChannel;
+    status: string;
+    provider: string | null;
+    providerMessageId: string | null;
+    providerStatus: string | null;
+    error: string | null;
+    skippedReason: string | null;
+    requestedAt: string;
+    completedAt: string | null;
+  }>;
+};
+
+type TestResult = { message: string; rejected?: boolean; center: TestCenter; deliveries: TestCenter["recent"] };
+
+async function testCenterApi<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`/api/hq/notifications${path}`, {
+    credentials: "include",
+    ...init,
+    headers: { "Content-Type": "application/json", ...init?.headers },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new HqApiError(
+      (data as { error?: string; message?: string }).error
+        || (data as { message?: string }).message
+        || "Notification test failed",
+      response.status,
+    );
+  }
+  return data as T;
+}
+
+const FounderNotificationTestCenter: React.FC = () => {
+  const qc = useQueryClient();
+  const [confirmAll, setConfirmAll] = useState(false);
+  const [message, setMessage] = useState("");
+  const query = useQuery({
+    queryKey: ["hq-notification-test-center"],
+    queryFn: () => testCenterApi<TestCenter>("/test-center"),
+    retry: false,
+  });
+
+  const runChannel = useMutation({
+    mutationFn: (channel: TestChannel) =>
+      testCenterApi<TestResult>("/test", { method: "POST", body: JSON.stringify({ channel }) }),
+    onSuccess: (data) => {
+      setMessage(data.message);
+      qc.setQueryData(["hq-notification-test-center"], data.center);
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Channel test failed"),
+  });
+
+  const refreshStatus = useMutation({
+    mutationFn: (id: string) =>
+      testCenterApi<TestResult>(`/test/${id}/refresh-status`, { method: "POST", body: JSON.stringify({}) }),
+    onSuccess: (data) => {
+      setMessage(data.message);
+      qc.setQueryData(["hq-notification-test-center"], data.center);
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Status refresh failed"),
+  });
+
+  const runAll = useMutation({
+    mutationFn: () =>
+      testCenterApi<TestResult>("/test-all", {
+        method: "POST",
+        body: JSON.stringify({ confirm: true }),
+      }),
+    onSuccess: (data) => {
+      setMessage(data.message);
+      setConfirmAll(false);
+      qc.setQueryData(["hq-notification-test-center"], data.center);
+    },
+    onError: (error) => setMessage(error instanceof Error ? error.message : "Test all failed"),
+  });
+
+  if (query.error instanceof HqApiError && query.error.status === 403) {
+    return (
+      <HqPanel title="Founder Notification Test Center" subtitle="Founder-only" className="hq-mb-md">
+        <p className="hq-muted-text">Staff cannot run notification tests.</p>
+      </HqPanel>
+    );
+  }
+
+  const d = query.data;
+  const busy = runChannel.isPending || runAll.isPending || refreshStatus.isPending;
+
+  return (
+    <HqPanel
+      title="Founder Notification Test Center"
+      subtitle="TEST — IFCDC HQ · Postmark email, Twilio SMS, HQ in-app · independent of the engineering runner and TSDR"
+      className="hq-mb-md"
+    >
+      {query.isLoading && <HqLoading message="Loading test center…" />}
+      {d && (
+        <>
+          <p>
+            {d.publicMark} serial {d.serial}. AURA tools <code>hq_notification_test</code> / <code>hq_notification_test_all</code> execute these HQ endpoints and return real statuses — not runner capability text.
+          </p>
+          <p className="hq-muted-text">{d.trademarkDeadline.note}</p>
+          <ul>
+            <li>Confirmed NOA (read-only): {d.trademarkDeadline.confirmedNoaDate} — {d.trademarkDeadline.noaVerificationLabel}</li>
+            <li>Calculated due: {d.trademarkDeadline.calculatedDue} vs stored {d.trademarkDeadline.storedDueAt || "unverified"} ({d.trademarkDeadline.storedDueAtAuthority})</li>
+            <li>April 13, 2027 match: {d.trademarkDeadline.dueMatchesCalculatedApril2027 ? "yes (calculated)" : "no / unverified"}</li>
+            <li>Windows: {d.trademarkDeadline.windowStatus.map((w) => w.label).join("; ")}</li>
+            <li>Days until calculated due: {d.trademarkDeadline.daysUntilDue ?? "unverified"}</li>
+            <li>Founder destinations (masked): email {d.destinations.email}; SMS {d.destinations.sms || "unconfigured"}</li>
+          </ul>
+          <div className="hq-kpi-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))" }}>
+            {d.channels.map((ch) => (
+              <div key={ch.channel} className="hq-kpi-card">
+                <div className="hq-kpi-label">{ch.channel}</div>
+                <StatusBadge
+                  label={ch.configurationLabel || (ch.supported ? (ch.configured ? "Configured" : "Not Configured") : "Unsupported")}
+                  variant={ch.supported ? (ch.configured ? "success" : "warning") : "muted"}
+                />
+                <p className="hq-muted-text">{ch.honestLabel}</p>
+                <button
+                  type="button"
+                  className="hq-btn hq-btn-sm hq-btn-secondary"
+                  disabled={busy}
+                  onClick={() => runChannel.mutate(ch.channel)}
+                >
+                  Test {ch.channel}
+                </button>
+              </div>
+            ))}
+          </div>
+          <label className="hq-muted-text" style={{ display: "flex", gap: 8, alignItems: "center", margin: "12px 0" }}>
+            <input type="checkbox" checked={confirmAll} onChange={(e) => setConfirmAll(e.target.checked)} />
+            I confirm Test All Notifications (Founder). Sends TEST — IFCDC HQ on every supported channel, subject to cooldown.
+          </label>
+          <button
+            type="button"
+            className="hq-btn hq-btn-primary"
+            disabled={busy || !confirmAll}
+            onClick={() => runAll.mutate()}
+          >
+            Test All Notifications
+          </button>
+          {message && <p className="hq-muted-text">{message}</p>}
+          <h3 className="hq-section-title">Recent test results</h3>
+          <ul className="hq-activity-list">
+            {d.recent.map((row) => (
+              <li key={row.id} className="hq-activity-item">
+                <div className="hq-activity-content">
+                  <div className="hq-activity-title">{row.channel} — {row.status}</div>
+                  <div className="hq-activity-detail">
+                    {row.provider || "none"}
+                    {row.providerMessageId ? ` · id ${row.providerMessageId}` : ""}
+                    {row.providerStatus ? ` · provider ${row.providerStatus}` : ""}
+                    {row.skippedReason ? ` · skipped ${row.skippedReason}` : ""}
+                    {row.error ? ` · ${row.error}` : ""}
+                    {" · "}
+                    {formatTime(row.requestedAt)}
+                    {" · "}
+                    <button
+                      type="button"
+                      className="hq-btn hq-btn-sm hq-btn-secondary"
+                      disabled={busy}
+                      onClick={() => refreshStatus.mutate(row.id)}
+                    >
+                      Refresh status
+                    </button>
+                  </div>
+                </div>
+              </li>
+            ))}
+            {!d.recent.length && <li className="hq-muted-text">No notification tests recorded yet.</li>}
+          </ul>
+        </>
+      )}
+    </HqPanel>
+  );
+};
+
 const NotificationsCenterPage: React.FC = () => {
+  const { user } = useAuth();
+  const founder = isFounderRole(user?.role) || user?.enterpriseRole === "founder";
   const [filter, setFilter] = useState<"all" | "unread" | "high">("all");
   const qc = useQueryClient();
 
@@ -71,6 +278,8 @@ const NotificationsCenterPage: React.FC = () => {
           <div className="hq-kpi-value">{priorityQueue.data?.highPriorityCount ?? items.filter((n) => n.priority === "high").length}</div>
         </div>
       </div>
+
+      {founder && <FounderNotificationTestCenter />}
 
       {executiveQueue.length > 0 && (
         <HqPanel title="Executive Priority Queue" subtitle="Alerts requiring founder or executive attention" className="hq-mb-md">

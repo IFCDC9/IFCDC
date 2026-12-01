@@ -49,6 +49,9 @@ jobs:
       - name: Intellectual property desk tests
         run: node --import tsx --test --test-concurrency=1 script/hq-intellectual-property.test.ts
 
+      - name: HQ notification test center
+        run: node --import tsx --test --test-concurrency=1 script/hq-notification-test-center.test.ts
+
       - name: Run Tests
         run: npm test
 
