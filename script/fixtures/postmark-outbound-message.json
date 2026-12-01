@@ -1,0 +1,30 @@
+{
+  "HtmlBody": "<html><body><p>TEST — IFCDC HQ</p></body></html>",
+  "TextBody": "TEST — IFCDC HQ",
+  "Body": "TEST — IFCDC HQ",
+  "Tag": "hq-notification-test",
+  "MessageID": "0736d845-afe1-4c08-aadc-d2761134ce45",
+  "To": [{ "Email": "service@ifcdc.org", "Name": "" }],
+  "Cc": [],
+  "Bcc": [],
+  "Recipients": ["service@ifcdc.org"],
+  "ReceivedAt": "2014-02-14T11:12:18.3451233-05:00",
+  "From": "IFCDC HQ <notifications@ifcdc.org>",
+  "Subject": "TEST — IFCDC HQ — email",
+  "Attachments": [],
+  "Status": "Sent",
+  "TrackOpens": true,
+  "TrackLinks": "HtmlAndText",
+  "MessageEvents": [
+    {
+      "Recipient": "service@ifcdc.org",
+      "Type": "Delivered",
+      "ReceivedAt": "2014-02-14T11:13:10.0000000-05:00",
+      "Details": {
+        "DeliveryMessage": "smtp;250 2.0.0 OK l10si21599969qks.146 - gsmtp",
+        "DestinationServer": "ifcdc.org",
+        "DestinationIP": "98.136.149.23"
+      }
+    }
+  ]
+}

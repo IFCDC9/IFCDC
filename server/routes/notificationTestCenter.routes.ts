@@ -3,6 +3,8 @@ import { hqAuthRequired } from "../middleware/hqAuth";
 import { engineeringApprovalAllowed } from "../hq/auraEngineeringWorkflow";
 import {
   getNotificationTestCenter,
+  listNotificationTestHistory,
+  listNotificationTestInbox,
   refreshNotificationTestDelivery,
   runNotificationChannelTest,
   runNotificationTestAll,
@@ -24,6 +26,16 @@ function founderRequired(req: Request, res: Response): boolean {
 router.get("/notifications/test-center", hqAuthRequired, async (req, res) => {
   if (!founderRequired(req, res)) return;
   res.json(await getNotificationTestCenter());
+});
+
+router.get("/notifications/test-history", hqAuthRequired, async (req, res) => {
+  if (!founderRequired(req, res)) return;
+  res.json(await listNotificationTestHistory());
+});
+
+router.get("/notifications/test-inbox", hqAuthRequired, async (req, res) => {
+  if (!founderRequired(req, res)) return;
+  res.json(await listNotificationTestInbox());
 });
 
 router.post("/notifications/test", hqAuthRequired, async (req, res) => {
@@ -51,13 +63,16 @@ router.post("/notifications/test-all", hqAuthRequired, async (req, res) => {
   res.status(result.rejected ? 400 : 200).json(result);
 });
 
-router.post("/notifications/test/:id/refresh-status", hqAuthRequired, async (req, res) => {
+async function refreshStatus(req: Request, res: Response): Promise<void> {
   if (!founderRequired(req, res)) return;
   const result = await refreshNotificationTestDelivery({
     actorEmail: req.hqUser?.email || "unknown",
     deliveryId: String(req.params.id || "").trim(),
   });
   res.status(result.delivery ? 200 : 404).json(result);
-});
+}
+
+router.get("/notifications/test/:id/refresh-status", hqAuthRequired, refreshStatus);
+router.post("/notifications/test/:id/refresh-status", hqAuthRequired, refreshStatus);
 
 export default router;

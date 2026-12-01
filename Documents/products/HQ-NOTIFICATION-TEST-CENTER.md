@@ -22,9 +22,11 @@ AURA calls these HQ tools **directly**. They are **not** routed through `auraRun
 
 ## Guards
 
-- Founder-only mutations (staff 403, unauth 401)
-- Test All requires explicit `confirm: true` (HQ body flag or `confirm: true` token). Negative / hypothetical / informational AURA text never executes
-- Channel reservation (`BEGIN IMMEDIATE` + unique row) is acquired before async provider checks
+- Founder-only **reads and** mutations for test history, test inbox, and status refresh (staff 403, unauth 401)
+- Test All requires explicit Founder `confirm: true`. Status inquiries (“did it send?”, “what is notification status”), negatives (“don’t send”, “do not test”), and hypotheticals (“if I confirmed”, “would you send”) never execute email/SMS/in-app/push
+- Channel reservation (`BEGIN IMMEDIATE` + unique row) is acquired before async provider checks. Interrupted reservations expire without automatically resending; Founder may retry explicitly
+- Postmark delivery is parsed from GetOutboundMessageDetails `MessageEvents` (never from `Status: Sent` alone). Twilio delivery is parsed from Message `status` / `sid` / `dateSent` / `errorCode`. Unknown shapes stay **unverified**
+- Failed status refresh stores `refresh_error` and keeps the last verified receipt/status
 - Missing Postmark/Twilio credentials report **Not Configured** or **Unverified**, never **Configured**
 - Founder-targeted tests never appear in unauthorized staff inboxes
 - Read-only delivery-status refresh via stored Postmark/Twilio ids — no resend; unsupported without an id

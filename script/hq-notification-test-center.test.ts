@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -30,13 +31,18 @@ const {
   hasExplicitHqNotificationTestConfirm,
   isHqNotificationTestCommand,
   isNegativeOrHypotheticalNotificationCommand,
+  isNotificationStatusInquiry,
   parseHqNotificationTestCommand,
+  parsePostmarkOutboundReceipt,
+  parseTwilioMessageReceipt,
+  recoverInterruptedChannelReservations,
   refreshNotificationTestDelivery,
   resetNotificationTestCenterGuards,
   runNotificationChannelTest,
   runNotificationTestAll,
   setNotificationTestReceiptFetchers,
   setNotificationTestSenders,
+  CHANNEL_RESERVATION_TTL_MS,
   NOTIFICATION_TEST_LABEL,
 } = await import("../server/hq/notificationTestCenterEngine");
 const { runAuraCommand } = await import("../server/hq/auraCommandLayer");
@@ -52,6 +58,12 @@ await new Promise<void>((resolve) => server.once("listening", resolve));
 const url = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/api/hq`;
 const founder = jwt.sign({ id: "owner", role: "owner", email: "service@ifcdc.org" }, JWT_SECRET);
 const staff = jwt.sign({ id: "staff", role: "barber", email: "staff@example.test" }, JWT_SECRET);
+const postmarkOutboundFixture = JSON.parse(
+  readFileSync(path.join(process.cwd(), "script/fixtures/postmark-outbound-message.json"), "utf8"),
+) as Record<string, unknown>;
+const twilioMessageFixture = JSON.parse(
+  readFileSync(path.join(process.cwd(), "script/fixtures/twilio-message.json"), "utf8"),
+) as Record<string, unknown>;
 const call = (endpoint: string, method = "GET", body?: unknown, auth = founder) =>
   fetch(`${url}${endpoint}`, {
     method,
@@ -89,22 +101,30 @@ test.beforeEach(async () => {
     }),
   });
   setNotificationTestReceiptFetchers({
-    postmark: async () => ({ status: "Delivered", providerStatus: "Delivered", resent: false }),
-    twilio: async () => ({ status: "delivered", providerStatus: "delivered", resent: false }),
+    postmark: async () => ({ ...postmarkOutboundFixture, resent: false }),
+    twilio: async () => ({ ...twilioMessageFixture, resent: false }),
   });
 });
 
 test("Founder-only auth: unauth 401, staff 403", async () => {
   assert.equal((await call("/notifications/test-center", "GET", undefined, "")).status, 401);
   assert.equal((await call("/notifications/test-center", "GET", undefined, staff)).status, 403);
+  assert.equal((await call("/notifications/test-history", "GET", undefined, "")).status, 401);
+  assert.equal((await call("/notifications/test-history", "GET", undefined, staff)).status, 403);
+  assert.equal((await call("/notifications/test-inbox", "GET", undefined, "")).status, 401);
+  assert.equal((await call("/notifications/test-inbox", "GET", undefined, staff)).status, 403);
   assert.equal((await call("/notifications/test", "POST", { channel: "in_app" }, "")).status, 401);
   assert.equal((await call("/notifications/test", "POST", { channel: "in_app" }, staff)).status, 403);
   assert.equal((await call("/notifications/test-all", "POST", { confirm: true }, staff)).status, 403);
   assert.equal((await call("/notifications/test-all", "POST", { confirm: true }, "")).status, 401);
   assert.equal((await call("/notifications/test/not-a-real-id/refresh-status", "POST", {}, "")).status, 401);
   assert.equal((await call("/notifications/test/not-a-real-id/refresh-status", "POST", {}, staff)).status, 403);
+  assert.equal((await call("/notifications/test/not-a-real-id/refresh-status", "GET", undefined, "")).status, 401);
+  assert.equal((await call("/notifications/test/not-a-real-id/refresh-status", "GET", undefined, staff)).status, 403);
   const ok = await call("/notifications/test-center");
   assert.equal(ok.status, 200);
+  assert.equal((await call("/notifications/test-history")).status, 200);
+  assert.equal((await call("/notifications/test-inbox")).status, 200);
 });
 
 test("channel matrix is honest about push and labels TEST — IFCDC HQ", async () => {
@@ -265,6 +285,8 @@ test("Founder-targeted in-app tests are absent from unauthorized staff inboxes",
   assert.equal(founderInbox.some((n) => String(n.id) === queueId), true);
   assert.equal(staffInbox.some((n) => String(n.id) === queueId), false);
   assert.equal(result.deliveries[0].receipt?.inStaffInbox, false);
+  const inbox = await (await call("/notifications/test-inbox")).json() as { inbox: Array<{ id: string }> };
+  assert.equal(inbox.inbox.some((n) => n.id === queueId), true);
 });
 
 test("read-only delivery-status refresh uses stored ids and never resends", async () => {
@@ -280,7 +302,7 @@ test("read-only delivery-status refresh uses stored ids and never resends", asyn
     postmark: async (id) => {
       postmarkGets += 1;
       assert.equal(id, "pm-refresh");
-      return { status: "Delivered", providerStatus: "Delivered" };
+      return { ...postmarkOutboundFixture, MessageID: id };
     },
   });
   const sent = await runNotificationChannelTest({ actorEmail: "service@ifcdc.org", channel: "email" });
@@ -329,12 +351,29 @@ test("AURA executes HQ notification tests instead of runner capability blurbs", 
 });
 
 test("negative, hypothetical, and informational AURA text never executes Test All or sends", async () => {
+  assert.equal(isNotificationStatusInquiry("did it send?"), true);
+  assert.equal(isNotificationStatusInquiry("what is notification status"), true);
   assert.equal(isNegativeOrHypotheticalNotificationCommand("could you test all notifications"), true);
+  assert.equal(isNegativeOrHypotheticalNotificationCommand("don't send"), true);
   assert.equal(isNegativeOrHypotheticalNotificationCommand("don't send a notification test"), true);
+  assert.equal(isNegativeOrHypotheticalNotificationCommand("do not test"), true);
+  assert.equal(isNegativeOrHypotheticalNotificationCommand("do not test notifications"), true);
+  assert.equal(isNegativeOrHypotheticalNotificationCommand("if I confirmed"), true);
+  assert.equal(isNegativeOrHypotheticalNotificationCommand("if I confirmed, would you send"), true);
+  assert.equal(isNegativeOrHypotheticalNotificationCommand("would you send"), true);
   assert.equal(isNegativeOrHypotheticalNotificationCommand("what would happen if we test notifications"), true);
   assert.equal(hasExplicitHqNotificationTestConfirm("please confirm the notification test"), false);
+  assert.equal(hasExplicitHqNotificationTestConfirm("if I confirmed confirm: true"), false);
   assert.equal(hasExplicitHqNotificationTestConfirm("Test all notifications confirm: true"), true);
   assert.equal(parseHqNotificationTestCommand("could you test all notifications confirm: true").execute, false);
+  assert.equal(parseHqNotificationTestCommand("did it send?").execute, false);
+  assert.equal(parseHqNotificationTestCommand("what is notification status").execute, false);
+  assert.equal(parseHqNotificationTestCommand("don't send").execute, false);
+  assert.equal(parseHqNotificationTestCommand("do not test").execute, false);
+  assert.equal(parseHqNotificationTestCommand("if I confirmed, would you send a notification test").execute, false);
+  assert.equal(parseHqNotificationTestCommand("would you send a notification test").execute, false);
+  assert.equal(parseHqNotificationTestCommand("Test in-app notification").execute, true);
+  assert.equal(parseHqNotificationTestCommand("Test all notifications confirm: true").confirm, true);
   const identity = resolveIdentityFromHqUser({
     user: { id: "owner", email: "service@ifcdc.org", role: "owner", name: "Founder" },
   });
@@ -348,7 +387,13 @@ test("negative, hypothetical, and informational AURA text never executes Test Al
   for (const command of [
     "Could you test all notifications confirm: true",
     "Don't send a notification test",
+    "Don't send",
+    "Do not test",
     "What would happen if we test notifications",
+    "did it send?",
+    "what is notification status",
+    "if I confirmed, would you send a notification test",
+    "would you send a notification test",
   ]) {
     const result = await runAuraCommand({ command, actorEmail: "service@ifcdc.org", identity });
     assert.notEqual(result.actions[0]?.id, "hq_notification_test_all");
@@ -372,4 +417,132 @@ test("AURA registry tools are HQ-executable and not on the stage-one read surfac
   assert.doesNotMatch(aura.slice(aura.lastIndexOf("STAGE_ONE_READ_IDS")), /hq_notification_test/);
   assert.doesNotMatch(runner, /hq_notification_test/);
   assert.match(aura, /id: "ip_odp_test"/);
+});
+
+test("Postmark and Twilio receipts parse real API shapes and unknown JSON stays unverified", () => {
+  const delivered = parsePostmarkOutboundReceipt(postmarkOutboundFixture);
+  assert.equal(delivered.knownShape, true);
+  assert.equal(delivered.status, "delivered");
+  assert.equal(delivered.providerMessageId, "0736d845-afe1-4c08-aadc-d2761134ce45");
+  const sentOnly = parsePostmarkOutboundReceipt({
+    ...postmarkOutboundFixture,
+    MessageEvents: [],
+    Status: "Sent",
+  });
+  assert.equal(sentOnly.knownShape, true);
+  assert.equal(sentOnly.status, "provider_accepted");
+  assert.notEqual(sentOnly.status, "delivered");
+  const unknownPm = parsePostmarkOutboundReceipt({ ok: true, delivered: true });
+  assert.equal(unknownPm.knownShape, false);
+  assert.equal(unknownPm.status, "unverified");
+  const twilio = parseTwilioMessageReceipt(twilioMessageFixture);
+  assert.equal(twilio.knownShape, true);
+  assert.equal(twilio.status, "delivered");
+  assert.equal(twilio.providerMessageId, "SMaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  assert.equal(twilio.dateSent, "Thu, 30 Jul 2015 20:12:33 +0000");
+  assert.equal(twilio.errorCode, null);
+  const queued = parseTwilioMessageReceipt({ ...twilioMessageFixture, status: "queued", date_sent: null });
+  assert.equal(queued.status, "queued");
+  assert.notEqual(queued.status, "delivered");
+  const failed = parseTwilioMessageReceipt({
+    ...twilioMessageFixture,
+    status: "undelivered",
+    error_code: 30005,
+    errorCode: 30005,
+  });
+  assert.equal(failed.status, "failed");
+  const unknownTwilio = parseTwilioMessageReceipt({ success: true, status: "delivered" });
+  assert.equal(unknownTwilio.knownShape, false);
+  assert.equal(unknownTwilio.status, "unverified");
+});
+
+test("failed provider refresh keeps last verified delivery and stores refresh_error", async () => {
+  const sent = await runNotificationChannelTest({ actorEmail: "service@ifcdc.org", channel: "email" });
+  setNotificationTestReceiptFetchers({
+    postmark: async () => ({ ...postmarkOutboundFixture, MessageID: "pm-test-message" }),
+  });
+  const verified = await refreshNotificationTestDelivery({
+    actorEmail: "service@ifcdc.org",
+    deliveryId: sent.deliveries[0].id,
+  });
+  assert.equal(verified.delivery?.status, "delivered");
+  const goodReceipt = verified.delivery?.receipt;
+  setNotificationTestReceiptFetchers({
+    postmark: async () => {
+      throw new Error("Postmark 503");
+    },
+  });
+  const failed = await refreshNotificationTestDelivery({
+    actorEmail: "service@ifcdc.org",
+    deliveryId: sent.deliveries[0].id,
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.resent, false);
+  assert.equal(failed.delivery?.status, "delivered");
+  assert.equal(failed.delivery?.refreshError, "Postmark 503");
+  assert.deepEqual(failed.delivery?.receipt, goodReceipt);
+  setNotificationTestReceiptFetchers({
+    postmark: async () => ({ hello: "world" }),
+  });
+  const unknown = await refreshNotificationTestDelivery({
+    actorEmail: "service@ifcdc.org",
+    deliveryId: sent.deliveries[0].id,
+  });
+  assert.equal(unknown.delivery?.status, "delivered");
+  assert.match(String(unknown.delivery?.refreshError), /unknown receipt shape/i);
+  assert.deepEqual(unknown.delivery?.receipt, goodReceipt);
+});
+
+test("interrupted channel reservations expire without automatically resending", async () => {
+  let emailCalls = 0;
+  setNotificationTestSenders({
+    email: async () => {
+      emailCalls += 1;
+      return { success: true, messageId: `pm-retry-${emailCalls}`, provider: "postmark", providerStatus: "202" };
+    },
+  });
+  await call("/notifications/test-center");
+  const db = await getDb();
+  const runId = randomUUID();
+  const deliveryId = randomUUID();
+  const acquiredAt = new Date(Date.now() - CHANNEL_RESERVATION_TTL_MS - 1_000).toISOString();
+  await db.run(
+    `INSERT INTO notification_test_runs (id, actor_email, mode, confirm, idempotency_key, created_at)
+     VALUES (?, ?, ?, 0, NULL, ?)`,
+    runId,
+    "service@ifcdc.org",
+    "email",
+    acquiredAt,
+  );
+  await db.run(
+    `INSERT INTO notification_test_deliveries
+      (id, run_id, channel, status, provider, provider_message_id, provider_status, receipt_json, error, skipped_reason, requested_at, completed_at)
+     VALUES (?, ?, 'email', 'queued', 'postmark', NULL, 'queued', '{}', NULL, NULL, ?, NULL)`,
+    deliveryId,
+    runId,
+    acquiredAt,
+  );
+  await db.run(
+    `INSERT INTO notification_test_channel_reservations (channel, delivery_id, run_id, acquired_at)
+     VALUES ('email', ?, ?, ?)`,
+    deliveryId,
+    runId,
+    acquiredAt,
+  );
+  const recovered = await recoverInterruptedChannelReservations();
+  assert.equal(recovered.resent, false);
+  assert.equal(recovered.released, 1);
+  assert.equal(emailCalls, 0);
+  const lock = await db.get("SELECT channel FROM notification_test_channel_reservations WHERE channel = 'email'");
+  assert.equal(lock, undefined);
+  const row = await db.get<{ status: string; error: string; completed_at: string }>(
+    "SELECT status, error, completed_at FROM notification_test_deliveries WHERE id = ?",
+    deliveryId,
+  );
+  assert.equal(row?.status, "unverified");
+  assert.match(String(row?.error), /without automatically resending/i);
+  assert.ok(row?.completed_at);
+  const retry = await runNotificationChannelTest({ actorEmail: "service@ifcdc.org", channel: "email" });
+  assert.equal(emailCalls, 1);
+  assert.equal(retry.deliveries[0].status, "provider_accepted");
 });

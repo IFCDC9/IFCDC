@@ -9,6 +9,7 @@ import { getDb } from "../db";
 import {
   enqueueNotification,
   getNotificationQueueRow,
+  isFounderTargetedTestQueueRow,
   listHqQueueInboxForViewer,
 } from "./notificationQueue";
 import { sendHqNotification, sendFounderSecuritySms } from "../lib/notifications";
@@ -23,6 +24,7 @@ import {
 
 export const NOTIFICATION_TEST_LABEL = "TEST — IFCDC HQ";
 export const NOTIFICATION_TEST_COOLDOWN_MS = 60_000;
+export const CHANNEL_RESERVATION_TTL_MS = 120_000;
 export type NotificationTestChannel = "email" | "sms" | "in_app" | "push";
 export type NotificationTestStatus =
   | "not_configured"
@@ -48,6 +50,7 @@ export type NotificationTestDelivery = {
   receipt: Record<string, unknown> | null;
   error: string | null;
   skippedReason: "cooldown" | "in_flight" | "idempotent" | null;
+  refreshError: string | null;
   requestedAt: string;
   completedAt: string | null;
 };
@@ -107,27 +110,47 @@ export async function resetNotificationTestCenterGuards(): Promise<void> {
   await db.exec("DELETE FROM notification_test_channel_reservations").catch(() => undefined);
 }
 
+export function isNotificationStatusInquiry(command: string): boolean {
+  const c = command.trim();
+  if (!c) return false;
+  if (/\b(did|does|has|have|was|were)\b[\s\S]{0,48}\b(send|sent|go out|go through|deliver(?:ed)?)\b/i.test(c)) return true;
+  if (/\b(what is|what's|whats|check|show|get|read|tell me)\b[\s\S]{0,48}\b(notification|delivery|test)\b[\s\S]{0,32}\b(status|history|inbox|result)/i.test(c)) return true;
+  if (/\b(notification|delivery) status\b/i.test(c) && !/\b(test all|refresh)\b/i.test(c)) return true;
+  return false;
+}
+
 export function isHqNotificationTestCommand(command: string): boolean {
   const c = command.trim();
   if (!c) return false;
   const mentionsNotif = /\b(notifications?|postmark|twilio|in-app|trademark (?:deadline )?alerts?)\b/i.test(c);
   const wantsTest = /\b(test|verify delivery|probe delivery|refresh(?: delivery)? status|delivery status)\b/i.test(c);
-  return mentionsNotif && wantsTest;
+  if (mentionsNotif && wantsTest) return true;
+  if (isNotificationStatusInquiry(c) && (mentionsNotif || /\bdid (it|you|we) (already )?send\b/i.test(c))) return true;
+  if (mentionsNotif && isNegativeOrHypotheticalNotificationCommand(c)) return true;
+  if (/^\s*(don'?t send|do not send|do not test|would you send|if I confirmed)\b/i.test(c)) return true;
+  return false;
 }
 
 export function isNegativeOrHypotheticalNotificationCommand(command: string): boolean {
   const c = command.trim();
   if (/\b(don'?t|do not|never|without)\b[\s\S]{0,48}\b(send|test|notify|email|sms|in-app)\b/i.test(c)) return true;
-  if (/\b(what would happen|what happens if|hypothetic|if we (?:were to )?test)\b/i.test(c)) return true;
+  if (/\b(what would happen|what happens if|hypothetic)\b/i.test(c)) return true;
+  if (/\bif I\b[\s\S]{0,80}\bconfirm/i.test(c)) return true;
+  if (/\b(if I|if we|if you)\b[\s\S]{0,80}\b(send|test|notify)\b/i.test(c)) return true;
   if (/\b(could you|would you|can you|should I)\b/i.test(c)) return true;
   if (/\b(explain|how (?:do|would|does)|informational)\b/i.test(c) && /\b(notification|test)\b/i.test(c)) return true;
   return false;
 }
 
 export function hasExplicitHqNotificationTestConfirm(command: string, bodyFlag?: boolean): boolean {
+  if (isNegativeOrHypotheticalNotificationCommand(command) || isNotificationStatusInquiry(command)) return false;
   if (bodyFlag === true) return true;
-  if (isNegativeOrHypotheticalNotificationCommand(command)) return false;
   return /\bconfirm\s*[:=]\s*true\b/i.test(command);
+}
+
+function hasExplicitSingleChannelSendIntent(command: string): boolean {
+  if (isNegativeOrHypotheticalNotificationCommand(command) || isNotificationStatusInquiry(command)) return false;
+  return /\b(test|send|verify delivery|probe delivery)\b/i.test(command);
 }
 
 export function parseHqNotificationTestCommand(command: string): {
@@ -138,7 +161,8 @@ export function parseHqNotificationTestCommand(command: string): {
   deliveryId?: string;
 } {
   const confirm = hasExplicitHqNotificationTestConfirm(command);
-  const execute = !isNegativeOrHypotheticalNotificationCommand(command);
+  const blocked = isNegativeOrHypotheticalNotificationCommand(command) || isNotificationStatusInquiry(command);
+  const execute = !blocked;
   if (!execute) return { mode: "status", confirm: false, execute: false };
   const uuid = command.match(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i)?.[0];
   if (/\brefresh\b/i.test(command) && /\b(delivery|status|receipt)\b/i.test(command)) {
@@ -147,10 +171,12 @@ export function parseHqNotificationTestCommand(command: string): {
   if (/\btest all\b/i.test(command) || /\ball notifications\b/i.test(command) || /\btrademark\b/i.test(command)) {
     return { mode: "all", confirm, execute: true };
   }
-  if (/\bpush\b/i.test(command)) return { mode: "channel", channel: "push", confirm, execute: true };
-  if (/\bsms\b|\btext\b/i.test(command)) return { mode: "channel", channel: "sms", confirm, execute: true };
-  if (/\bin[-\s]?app\b/i.test(command)) return { mode: "channel", channel: "in_app", confirm, execute: true };
-  if (/\bemail\b/i.test(command)) return { mode: "channel", channel: "email", confirm, execute: true };
+  if (hasExplicitSingleChannelSendIntent(command)) {
+    if (/\bpush\b/i.test(command)) return { mode: "channel", channel: "push", confirm, execute: true };
+    if (/\bsms\b|\btext\b/i.test(command)) return { mode: "channel", channel: "sms", confirm, execute: true };
+    if (/\bin[-\s]?app\b/i.test(command)) return { mode: "channel", channel: "in_app", confirm, execute: true };
+    if (/\bemail\b/i.test(command)) return { mode: "channel", channel: "email", confirm, execute: true };
+  }
   return { mode: "status", confirm: false, execute: false };
 }
 
@@ -217,6 +243,123 @@ function mapReceiptStatus(channel: NotificationTestChannel, raw: string | undefi
   return "unverified";
 }
 
+export type ProviderReceiptParse = {
+  knownShape: boolean;
+  status: NotificationTestStatus;
+  providerStatus: string | null;
+  providerMessageId: string | null;
+  dateSent: string | null;
+  errorCode: string | number | null;
+  events: unknown;
+};
+
+function unknownReceiptParse(): ProviderReceiptParse {
+  return {
+    knownShape: false,
+    status: "unverified",
+    providerStatus: null,
+    providerMessageId: null,
+    dateSent: null,
+    errorCode: null,
+    events: null,
+  };
+}
+
+function eventType(event: unknown): string {
+  if (!event || typeof event !== "object") return "";
+  const type = (event as Record<string, unknown>).Type ?? (event as Record<string, unknown>).type;
+  return typeof type === "string" ? type.toLowerCase() : "";
+}
+
+/** Postmark GetOutboundMessageDetails / MessageEvents — never treat Status "Sent" as delivered. */
+export function parsePostmarkOutboundReceipt(payload: unknown): ProviderReceiptParse {
+  if (!payload || typeof payload !== "object") return unknownReceiptParse();
+  const body = payload as Record<string, unknown>;
+  const messageId = body.MessageID ?? body.MessageId ?? body.messageId;
+  const events = Array.isArray(body.MessageEvents)
+    ? body.MessageEvents
+    : Array.isArray(body.messageEvents)
+      ? body.messageEvents
+      : null;
+  const rawStatus = body.Status ?? body.status;
+  const knownShape = typeof messageId === "string" && messageId.length > 0 && (events != null || typeof rawStatus === "string");
+  if (!knownShape) return unknownReceiptParse();
+  const types = (events || []).map(eventType);
+  if (types.some((type) => type.includes("bounce") || type === "smtpapierror")) {
+    return {
+      knownShape: true,
+      status: "failed",
+      providerStatus: types.find((type) => type.includes("bounce") || type === "smtpapierror") || String(rawStatus || "bounced"),
+      providerMessageId: String(messageId),
+      dateSent: typeof body.ReceivedAt === "string" ? body.ReceivedAt : null,
+      errorCode: null,
+      events,
+    };
+  }
+  if (types.includes("delivered")) {
+    return {
+      knownShape: true,
+      status: "delivered",
+      providerStatus: "Delivered",
+      providerMessageId: String(messageId),
+      dateSent: typeof body.ReceivedAt === "string" ? body.ReceivedAt : null,
+      errorCode: null,
+      events,
+    };
+  }
+  if (types.includes("opened")) {
+    return {
+      knownShape: true,
+      status: "read",
+      providerStatus: "Opened",
+      providerMessageId: String(messageId),
+      dateSent: typeof body.ReceivedAt === "string" ? body.ReceivedAt : null,
+      errorCode: null,
+      events,
+    };
+  }
+  const mapped = mapReceiptStatus("email", typeof rawStatus === "string" ? rawStatus : undefined) || "unverified";
+  const honest = mapped === "delivered" || mapped === "read" ? "unverified" : mapped;
+  return {
+    knownShape: true,
+    status: honest,
+    providerStatus: typeof rawStatus === "string" ? rawStatus : null,
+    providerMessageId: String(messageId),
+    dateSent: typeof body.ReceivedAt === "string" ? body.ReceivedAt : null,
+    errorCode: null,
+    events,
+  };
+}
+
+function twilioField(body: Record<string, unknown>, camel: string, snake: string): unknown {
+  return body[camel] ?? body[snake] ?? body[camel[0].toUpperCase() + camel.slice(1)];
+}
+
+/** Twilio Message resource — status, sid, dateSent, errorCode. Unknown shapes stay unverified. */
+export function parseTwilioMessageReceipt(payload: unknown): ProviderReceiptParse {
+  if (!payload || typeof payload !== "object") return unknownReceiptParse();
+  const body = payload as Record<string, unknown>;
+  const sid = twilioField(body, "sid", "Sid");
+  const status = twilioField(body, "status", "Status");
+  const dateSent = twilioField(body, "dateSent", "date_sent");
+  const errorCode = twilioField(body, "errorCode", "error_code");
+  const sidOk = typeof sid === "string" && /^(SM|MM|MG|[A-Z]{2})[0-9a-fA-F]{8,}/.test(sid);
+  const statusOk = typeof status === "string" && status.trim().length > 0;
+  if (!sidOk || !statusOk) return unknownReceiptParse();
+  const mapped = mapTwilioStatus(status, true, String(sid));
+  const failedByError = errorCode != null && errorCode !== "" && errorCode !== 0 && errorCode !== "0"
+    && mapped !== "delivered";
+  return {
+    knownShape: true,
+    status: failedByError ? "failed" : mapped,
+    providerStatus: String(status),
+    providerMessageId: String(sid),
+    dateSent: dateSent == null ? null : String(dateSent),
+    errorCode: errorCode == null ? null : (errorCode as string | number),
+    events: null,
+  };
+}
+
 async function ensureTables(): Promise<void> {
   const db = await getDb();
   await db.exec(`
@@ -241,6 +384,7 @@ async function ensureTables(): Promise<void> {
       receipt_json TEXT,
       error TEXT,
       skipped_reason TEXT,
+      refresh_error TEXT,
       requested_at TEXT NOT NULL,
       completed_at TEXT
     );
@@ -253,6 +397,7 @@ async function ensureTables(): Promise<void> {
       acquired_at TEXT NOT NULL
     );
   `);
+  await db.exec("ALTER TABLE notification_test_deliveries ADD COLUMN refresh_error TEXT").catch(() => undefined);
 }
 
 function rowToDelivery(row: Record<string, unknown>): NotificationTestDelivery {
@@ -273,6 +418,7 @@ function rowToDelivery(row: Record<string, unknown>): NotificationTestDelivery {
     receipt,
     error: row.error ? String(row.error) : null,
     skippedReason: (row.skipped_reason as NotificationTestDelivery["skippedReason"]) || null,
+    refreshError: row.refresh_error ? String(row.refresh_error) : null,
     requestedAt: String(row.requested_at),
     completedAt: row.completed_at ? String(row.completed_at) : null,
   };
@@ -376,6 +522,7 @@ export function channelMatrix(): Array<{
 
 export async function getNotificationTestCenter(opts?: { limit?: number }) {
   await ensureTables();
+  await recoverInterruptedChannelReservations();
   const db = await getDb();
   const limit = Math.min(Math.max(opts?.limit ?? 40, 1), 100);
   const rows = await db.all(
@@ -442,15 +589,16 @@ async function persistDelivery(row: {
   providerStatus: string | null;
   receipt: Record<string, unknown> | null;
   error: string | null;
-  skippedReason: NotificationTestDelivery["skippedReason"];
+    skippedReason: NotificationTestDelivery["skippedReason"];
+  refreshError?: string | null;
   requestedAt: string;
   completedAt: string | null;
 }): Promise<NotificationTestDelivery> {
   const db = await getDb();
   await db.run(
     `INSERT INTO notification_test_deliveries
-      (id, run_id, channel, status, provider, provider_message_id, provider_status, receipt_json, error, skipped_reason, requested_at, completed_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, run_id, channel, status, provider, provider_message_id, provider_status, receipt_json, error, skipped_reason, refresh_error, requested_at, completed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     row.id,
     row.runId,
     row.channel,
@@ -461,6 +609,7 @@ async function persistDelivery(row: {
     row.receipt ? JSON.stringify(row.receipt) : null,
     row.error,
     row.skippedReason,
+    row.refreshError ?? null,
     row.requestedAt,
     row.completedAt,
   );
@@ -475,6 +624,7 @@ async function persistDelivery(row: {
     receipt: row.receipt,
     error: row.error,
     skippedReason: row.skippedReason,
+    refreshError: row.refreshError ?? null,
     requestedAt: row.requestedAt,
     completedAt: row.completedAt,
   };
@@ -488,6 +638,7 @@ async function updateDelivery(id: string, patch: Partial<{
   receipt: Record<string, unknown> | null;
   error: string | null;
   skippedReason: NotificationTestDelivery["skippedReason"];
+  refreshError: string | null;
   completedAt: string | null;
 }>): Promise<NotificationTestDelivery> {
   const db = await getDb();
@@ -503,11 +654,12 @@ async function updateDelivery(id: string, patch: Partial<{
     receipt: patch.receipt !== undefined ? patch.receipt : current.receipt,
     error: patch.error !== undefined ? patch.error : current.error,
     skippedReason: patch.skippedReason !== undefined ? patch.skippedReason : current.skippedReason,
+    refreshError: patch.refreshError !== undefined ? patch.refreshError : current.refreshError,
     completedAt: patch.completedAt !== undefined ? patch.completedAt : current.completedAt,
   };
   await db.run(
     `UPDATE notification_test_deliveries
-     SET status = ?, provider = ?, provider_message_id = ?, provider_status = ?, receipt_json = ?, error = ?, skipped_reason = ?, completed_at = ?
+     SET status = ?, provider = ?, provider_message_id = ?, provider_status = ?, receipt_json = ?, error = ?, skipped_reason = ?, refresh_error = ?, completed_at = ?
      WHERE id = ?`,
     next.status,
     next.provider,
@@ -516,6 +668,7 @@ async function updateDelivery(id: string, patch: Partial<{
     next.receipt ? JSON.stringify(next.receipt) : null,
     next.error,
     next.skippedReason,
+    next.refreshError,
     next.completedAt,
     id,
   );
@@ -560,6 +713,7 @@ function withReservationTx<T>(fn: () => Promise<T>): Promise<T> {
 
 async function tryAcquireChannelReservation(channel: NotificationTestChannel, deliveryId: string, runId: string): Promise<boolean> {
   await ensureTables();
+  await recoverInterruptedChannelReservations();
   return withReservationTx(async () => {
     const db = await getDb();
     await db.exec("BEGIN IMMEDIATE");
@@ -593,6 +747,68 @@ async function releaseChannelReservation(channel: NotificationTestChannel, deliv
     channel,
     deliveryId,
   );
+}
+
+export async function recoverInterruptedChannelReservations(opts?: { now?: number }): Promise<{
+  released: number;
+  resent: false;
+  deliveryIds: string[];
+}> {
+  await ensureTables();
+  const now = opts?.now ?? Date.now();
+  const db = await getDb();
+  const rows = await db.all("SELECT * FROM notification_test_channel_reservations").catch(() => []);
+  const deliveryIds: string[] = [];
+  for (const raw of rows as Record<string, unknown>[]) {
+    const channel = String(raw.channel) as NotificationTestChannel;
+    const deliveryId = String(raw.delivery_id);
+    const acquiredAt = Date.parse(String(raw.acquired_at || ""));
+    const expired = !Number.isFinite(acquiredAt) || now - acquiredAt >= CHANNEL_RESERVATION_TTL_MS;
+    const deliveryRow = await db.get("SELECT * FROM notification_test_deliveries WHERE id = ?", deliveryId);
+    const delivery = deliveryRow ? rowToDelivery(deliveryRow as Record<string, unknown>) : null;
+    const incomplete = !delivery || !delivery.completedAt;
+    if (!expired && incomplete) continue;
+    await db.run(
+      "DELETE FROM notification_test_channel_reservations WHERE channel = ? AND delivery_id = ?",
+      channel,
+      deliveryId,
+    );
+    deliveryIds.push(deliveryId);
+    if (delivery && incomplete) {
+      await updateDelivery(deliveryId, {
+        status: delivery.status === "delivered" || delivery.status === "read" ? delivery.status : "unverified",
+        error: "Channel reservation expired after an interrupted send. The reservation was released without automatically resending. Founder may retry explicitly.",
+        completedAt: nowIso(),
+      });
+    }
+  }
+  return { released: deliveryIds.length, resent: false, deliveryIds };
+}
+
+export async function listNotificationTestHistory(opts?: { limit?: number }) {
+  const center = await getNotificationTestCenter(opts);
+  return {
+    publicMark: center.publicMark,
+    serial: center.serial,
+    recent: center.recent,
+  };
+}
+
+export async function listNotificationTestInbox() {
+  await recoverInterruptedChannelReservations();
+  const founderEmail = getFounderEmail();
+  const rows = await listHqQueueInboxForViewer({ email: founderEmail, isFounder: true });
+  const inbox = rows.filter((row) => isFounderTargetedTestQueueRow(row)).map((row) => ({
+    id: String(row.id),
+    title: String(row.title || ""),
+    status: String(row.status || ""),
+    targetEmail: String(row.target_email || ""),
+    createdAt: String(row.created_at || ""),
+  }));
+  return {
+    recipient: maskEmail(founderEmail),
+    inbox,
+  };
 }
 
 function mapInAppQueueStatus(row: Record<string, unknown> | null, inFounderInbox: boolean): NotificationTestStatus {
@@ -955,7 +1171,7 @@ export async function runNotificationTestAll(opts: {
 async function defaultPostmarkReceipt(messageId: string): Promise<NotificationTestReceipt> {
   const token = readPostmarkServerToken();
   if (!token) {
-    return { status: "unverified", error: "Postmark is not configured.", resent: false };
+    return { error: "Postmark is not configured.", resent: false };
   }
   const res = await fetch(`https://api.postmarkapp.com/messages/outbound/${encodeURIComponent(messageId)}/details`, {
     method: "GET",
@@ -963,18 +1179,40 @@ async function defaultPostmarkReceipt(messageId: string): Promise<NotificationTe
     signal: AbortSignal.timeout(8_000),
   });
   const data = await res.json().catch(() => ({})) as Record<string, unknown>;
-  return { ...data, status: String(data.Status || data.status || ""), providerStatus: String(data.Status || data.status || res.status), resent: false };
+  return { ...data, resent: false };
 }
 
 async function defaultTwilioReceipt(messageId: string): Promise<NotificationTestReceipt> {
   const sid = (process.env.TWILIO_ACCOUNT_SID || "").trim();
   const token = (process.env.TWILIO_AUTH_TOKEN || "").trim();
   if (!sid || !token) {
-    return { status: "unverified", error: "Twilio is not configured.", resent: false };
+    return { error: "Twilio is not configured.", resent: false };
   }
   const twilio = await import("twilio");
   const message = await twilio.default(sid, token).messages(messageId).fetch();
-  return { status: message.status, providerStatus: message.status, sid: message.sid, resent: false };
+  return {
+    sid: message.sid,
+    status: message.status,
+    date_sent: message.dateSent,
+    dateSent: message.dateSent,
+    error_code: message.errorCode,
+    errorCode: message.errorCode,
+    resent: false,
+  };
+}
+
+function isVerifiedDeliveryStatus(status: NotificationTestStatus): boolean {
+  return status === "delivered" || status === "read";
+}
+
+async function preserveVerifiedOnFailedRefresh(
+  current: NotificationTestDelivery,
+  refreshError: string,
+): Promise<NotificationTestDelivery> {
+  return updateDelivery(current.id, {
+    refreshError,
+    completedAt: current.completedAt || nowIso(),
+  });
 }
 
 export async function refreshNotificationTestDelivery(opts: {
@@ -1054,13 +1292,67 @@ export async function refreshNotificationTestDelivery(opts: {
   const fetcher = current.channel === "email"
     ? (postmarkReceiptFetcher || defaultPostmarkReceipt)
     : (twilioReceiptFetcher || defaultTwilioReceipt);
-  const receipt = await fetcher(current.providerMessageId);
-  const mapped = mapReceiptStatus(current.channel, String(receipt.status || receipt.providerStatus || "")) || "unverified";
+  let receipt: NotificationTestReceipt;
+  try {
+    receipt = await fetcher(current.providerMessageId);
+  } catch (error) {
+    const refreshError = error instanceof Error ? error.message : "Provider status refresh failed.";
+    const delivery = isVerifiedDeliveryStatus(current.status)
+      ? await preserveVerifiedOnFailedRefresh(current, refreshError)
+      : await updateDelivery(current.id, {
+        status: "unverified",
+        refreshError,
+        completedAt: nowIso(),
+      });
+    return {
+      ok: false,
+      message: summarizeDeliveries([delivery]),
+      resent: false,
+      delivery,
+      center: await getNotificationTestCenter(),
+    };
+  }
+  const parsed = current.channel === "email"
+    ? parsePostmarkOutboundReceipt(receipt)
+    : parseTwilioMessageReceipt(receipt);
+  if (!parsed.knownShape || parsed.status === "unverified") {
+    if (isVerifiedDeliveryStatus(current.status)) {
+      const delivery = await preserveVerifiedOnFailedRefresh(
+        current,
+        parsed.knownShape
+          ? "Provider refresh did not confirm a new delivery event. Last verified receipt was kept."
+          : "Provider refresh returned an unknown receipt shape. Last verified receipt was kept; status remains unverified from this refresh.",
+      );
+      return {
+        ok: false,
+        message: summarizeDeliveries([delivery]),
+        resent: false,
+        delivery,
+        center: await getNotificationTestCenter(),
+      };
+    }
+    const delivery = await updateDelivery(current.id, {
+      status: "unverified",
+      providerStatus: parsed.providerStatus,
+      receipt: { ...(current.receipt || {}), ...receipt, parsed, resent: false, refresh: "provider_get" },
+      refreshError: parsed.knownShape ? null : "Unknown provider receipt shape; delivery was not inferred.",
+      completedAt: nowIso(),
+    });
+    return {
+      ok: true,
+      message: summarizeDeliveries([delivery]),
+      resent: false,
+      delivery,
+      center: await getNotificationTestCenter(),
+    };
+  }
   const delivery = await updateDelivery(current.id, {
-    status: mapped,
-    providerStatus: String(receipt.providerStatus || receipt.status || mapped),
-    receipt: { ...(current.receipt || {}), ...receipt, resent: false, refresh: "provider_get" },
-    error: mapped === "failed" ? String(receipt.error || "Provider reported failure.") : null,
+    status: parsed.status,
+    providerStatus: parsed.providerStatus,
+    providerMessageId: parsed.providerMessageId || current.providerMessageId,
+    receipt: { ...(current.receipt || {}), ...receipt, parsed, resent: false, refresh: "provider_get" },
+    error: parsed.status === "failed" ? String(receipt.error || "Provider reported failure.") : current.error,
+    refreshError: null,
     completedAt: nowIso(),
   });
   return {
