@@ -29,9 +29,11 @@ const { getDb } = await import("../server/db");
 const {
   countIpDeadlineAlertRows,
   hasExplicitHqNotificationTestConfirm,
+  isAskingPoliteNotificationCommand,
   isHqNotificationTestCommand,
   isNegativeOrHypotheticalNotificationCommand,
   isNotificationStatusInquiry,
+  listNotificationTestDispatchLog,
   parseHqNotificationTestCommand,
   parsePostmarkOutboundReceipt,
   parseTwilioMessageReceipt,
@@ -48,11 +50,60 @@ const {
 const { runAuraCommand } = await import("../server/hq/auraCommandLayer");
 const { resolveIdentityFromHqUser } = await import("../server/hq/auraFounderTrustEngine");
 const { isMacEngineeringCapabilityQuestion } = await import("../server/hq/auraCommandReplies");
+const {
+  dispatchFounderHqExecuteCommand,
+  parseHqOdpExecuteCommand,
+  preferHqExecuteTools,
+  rewriteHqExecuteToolCall,
+} = await import("../server/hq/auraHqExecuteDispatch");
+const { hqAuthRequired, requireHQModule } = await import("../server/middleware/hqAuth");
 const { listHqQueueInboxForViewer, markQueueNotificationRead } = await import("../server/hq/notificationQueue");
 
 const app = express();
 app.use(express.json());
 app.use("/api/hq", testCenterRouter);
+app.post("/api/hq/aura/command", hqAuthRequired, requireHQModule("aura"), async (req, res) => {
+  try {
+    const command = String(req.body?.command ?? "").trim();
+    if (command.length < 2) return res.status(400).json({ error: "command must be at least 2 characters" });
+    const module = typeof req.body?.module === "string" ? req.body.module : undefined;
+    const contextRef =
+      req.body?.contextRef && typeof req.body.contextRef === "object" ? req.body.contextRef : undefined;
+    const deviceId =
+      typeof req.body?.deviceId === "string"
+        ? req.body.deviceId
+        : typeof req.headers["x-aura-device-id"] === "string"
+          ? req.headers["x-aura-device-id"]
+          : null;
+    const {
+      resolveIdentityFromHqUser: resolveIdentity,
+      resolveTrustedFounderDevice,
+    } = await import("../server/hq/auraFounderTrustEngine");
+    const device = await resolveTrustedFounderDevice({
+      deviceId,
+      email: req.hqUser?.email ?? null,
+    });
+    const identity = resolveIdentity({
+      user: req.hqUser,
+      channel: "hq_web",
+      sessionKey: req.hqUser?.email || req.hqUser?.id || "hq",
+      trustedDeviceId: device.deviceId,
+      deviceTrusted: device.trusted,
+    });
+    const result = await runAuraCommand({
+      command,
+      module,
+      contextRef,
+      actorEmail: req.hqUser?.email ?? identity.email ?? "unknown",
+      actorUser: req.hqUser,
+      identity,
+    });
+    res.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "AURA command failed";
+    res.status(500).json({ error: message });
+  }
+});
 const server = app.listen(0, "127.0.0.1");
 await new Promise<void>((resolve) => server.once("listening", resolve));
 const url = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/api/hq`;
@@ -84,7 +135,7 @@ test.beforeEach(async () => {
   await resetNotificationTestCenterGuards();
   const db = await getDb();
   await db.run(
-    "UPDATE notification_test_deliveries SET requested_at = ? WHERE skipped_reason IS NULL",
+    "UPDATE notification_test_deliveries SET requested_at = ?",
     new Date(Date.now() - 120_000).toISOString(),
   ).catch(() => undefined);
   setNotificationTestSenders({
@@ -353,27 +404,34 @@ test("AURA executes HQ notification tests instead of runner capability blurbs", 
 test("negative, hypothetical, and informational AURA text never executes Test All or sends", async () => {
   assert.equal(isNotificationStatusInquiry("did it send?"), true);
   assert.equal(isNotificationStatusInquiry("what is notification status"), true);
-  assert.equal(isNegativeOrHypotheticalNotificationCommand("could you test all notifications"), true);
+  assert.equal(isNotificationStatusInquiry("Test all notifications, confirm: true"), false);
+  assert.equal(isAskingPoliteNotificationCommand("could you test all notifications"), true);
+  assert.equal(isNegativeOrHypotheticalNotificationCommand("could you test all notifications"), false);
   assert.equal(isNegativeOrHypotheticalNotificationCommand("don't send"), true);
   assert.equal(isNegativeOrHypotheticalNotificationCommand("don't send a notification test"), true);
   assert.equal(isNegativeOrHypotheticalNotificationCommand("do not test"), true);
   assert.equal(isNegativeOrHypotheticalNotificationCommand("do not test notifications"), true);
   assert.equal(isNegativeOrHypotheticalNotificationCommand("if I confirmed"), true);
   assert.equal(isNegativeOrHypotheticalNotificationCommand("if I confirmed, would you send"), true);
-  assert.equal(isNegativeOrHypotheticalNotificationCommand("would you send"), true);
+  assert.equal(isAskingPoliteNotificationCommand("would you send"), true);
   assert.equal(isNegativeOrHypotheticalNotificationCommand("what would happen if we test notifications"), true);
   assert.equal(hasExplicitHqNotificationTestConfirm("please confirm the notification test"), false);
   assert.equal(hasExplicitHqNotificationTestConfirm("if I confirmed confirm: true"), false);
   assert.equal(hasExplicitHqNotificationTestConfirm("Test all notifications confirm: true"), true);
-  assert.equal(parseHqNotificationTestCommand("could you test all notifications confirm: true").execute, false);
+  assert.equal(hasExplicitHqNotificationTestConfirm("Could you test all notifications, confirm: true"), true);
+  assert.equal(parseHqNotificationTestCommand("could you test all notifications confirm: true").execute, true);
+  assert.equal(parseHqNotificationTestCommand("could you test all notifications confirm: true").mode, "all");
   assert.equal(parseHqNotificationTestCommand("did it send?").execute, false);
   assert.equal(parseHqNotificationTestCommand("what is notification status").execute, false);
+  assert.equal(parseHqNotificationTestCommand("what is notification status").mode, "status");
   assert.equal(parseHqNotificationTestCommand("don't send").execute, false);
+  assert.equal(parseHqNotificationTestCommand("don't send").mode, "rejected");
   assert.equal(parseHqNotificationTestCommand("do not test").execute, false);
   assert.equal(parseHqNotificationTestCommand("if I confirmed, would you send a notification test").execute, false);
   assert.equal(parseHqNotificationTestCommand("would you send a notification test").execute, false);
   assert.equal(parseHqNotificationTestCommand("Test in-app notification").execute, true);
-  assert.equal(parseHqNotificationTestCommand("Test all notifications confirm: true").confirm, true);
+  assert.equal(parseHqNotificationTestCommand("Test all notifications, confirm: true").confirm, true);
+  assert.equal(parseHqNotificationTestCommand("Test all notifications, confirm: true").mode, "all");
   const identity = resolveIdentityFromHqUser({
     user: { id: "owner", email: "service@ifcdc.org", role: "owner", name: "Founder" },
   });
@@ -385,7 +443,6 @@ test("negative, hypothetical, and informational AURA text never executes Test Al
     },
   });
   for (const command of [
-    "Could you test all notifications confirm: true",
     "Don't send a notification test",
     "Don't send",
     "Do not test",
@@ -396,14 +453,144 @@ test("negative, hypothetical, and informational AURA text never executes Test Al
     "would you send a notification test",
   ]) {
     const result = await runAuraCommand({ command, actorEmail: "service@ifcdc.org", identity });
-    assert.notEqual(result.actions[0]?.id, "hq_notification_test_all");
     assert.notEqual(result.actions[0]?.id, "hq_notification_test");
-    assert.equal(result.actions[0]?.id, "hq_notification_test_status");
+    if (command === "what is notification status" || command === "did it send?") {
+      assert.equal(result.actions[0]?.id, "hq_notification_test_status");
+      assert.match(result.reply, /Status only — no send was executed/);
+    } else {
+      assert.notEqual(result.actions[0]?.status, "done");
+      assert.doesNotMatch(result.reply, /email=Configured/);
+      assert.match(result.reply, /No notification test was sent/i);
+    }
   }
   assert.equal(emailCalls, 0);
   const denied = await runNotificationTestAll({ actorEmail: "service@ifcdc.org", confirm: false });
   assert.equal(denied.rejected, true);
   assert.equal(emailCalls, 0);
+});
+
+test("explicit confirm: true executes Test All and never returns the status capability line", async () => {
+  const identity = resolveIdentityFromHqUser({
+    user: { id: "owner", email: "service@ifcdc.org", role: "owner", name: "Founder" },
+  });
+  let emailCalls = 0;
+  let smsCalls = 0;
+  setNotificationTestSenders({
+    email: async () => {
+      emailCalls += 1;
+      return { success: true, messageId: "pm-exec-all", provider: "postmark", providerStatus: "202" };
+    },
+    sms: async () => {
+      smsCalls += 1;
+      return { success: true, messageId: "SM-exec-all", providerStatus: "queued" };
+    },
+  });
+  for (const command of [
+    "Test all notifications, confirm: true",
+    "Could you test all notifications, confirm: true",
+    "Can you test all notifications confirm: true",
+  ]) {
+    await resetNotificationTestCenterGuards();
+    await (await getDb()).run(
+      "UPDATE notification_test_deliveries SET requested_at = ?",
+      new Date(Date.now() - 120_000).toISOString(),
+    );
+    emailCalls = 0;
+    smsCalls = 0;
+    const result = await runAuraCommand({ command, actorEmail: "service@ifcdc.org", identity });
+    assert.equal(result.actions[0]?.id, "hq_notification_test_all", command);
+    assert.doesNotMatch(result.reply, /email=Configured/);
+    assert.doesNotMatch(result.reply, /Status only — no send was executed/);
+    assert.match(result.reply, /id=pm-exec-all/);
+    assert.match(result.reply, /id=SM-exec-all/);
+    assert.match(result.reply, /accepted ≠ delivered/);
+    assert.equal(emailCalls, 1, command);
+    assert.equal(smsCalls, 1, command);
+  }
+  const log = await listNotificationTestDispatchLog(20);
+  assert.ok(log.some((row) => row.phase === "requested"));
+  assert.ok(log.some((row) => row.phase === "authorized"));
+  assert.ok(log.some((row) => row.phase === "executed"));
+});
+
+test("Command Center POST /aura/command payload executes Test All and blocks staff", async () => {
+  const commandCenterBody = (command: string) => ({
+    command,
+    module: "aura",
+    contextRef: undefined,
+    deviceId: "test-founder-device",
+  });
+  const workspace = readFileSync(path.join(process.cwd(), "client/src/components/hq/aura/AuraExecutiveChatWorkspace.tsx"), "utf8");
+  const hqApiSrc = readFileSync(path.join(process.cwd(), "client/src/api/hqApi.ts"), "utf8");
+  assert.match(workspace, /hqApi\.auraCommand\(command,/);
+  assert.match(hqApiSrc, /hqFetch<AuraCommandResponse>\("\/aura\/command"/);
+  assert.match(hqApiSrc, /JSON\.stringify\(\{ command, module: opts\?\.module, contextRef: opts\?\.contextRef, deviceId \}\)/);
+  await resetNotificationTestCenterGuards();
+  let emailCalls = 0;
+  setNotificationTestSenders({
+    email: async () => {
+      emailCalls += 1;
+      return { success: true, messageId: "pm-cc", provider: "postmark", providerStatus: "202" };
+    },
+  });
+  const founderRes = await fetch(`${url}/aura/command`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${founder}` },
+    body: JSON.stringify(commandCenterBody("Test all notifications, confirm: true")),
+  });
+  assert.equal(founderRes.status, 200);
+  const founderBody = await founderRes.json() as { actions: Array<{ id: string }>; reply: string };
+  assert.equal(founderBody.actions[0]?.id, "hq_notification_test_all");
+  assert.match(founderBody.reply, /id=pm-cc/);
+  assert.doesNotMatch(founderBody.reply, /email=Configured/);
+  assert.equal(emailCalls, 1);
+
+  const statusRes = await fetch(`${url}/aura/command`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${founder}` },
+    body: JSON.stringify(commandCenterBody("what is notification status")),
+  });
+  const statusBody = await statusRes.json() as { actions: Array<{ id: string }>; reply: string };
+  assert.equal(statusBody.actions[0]?.id, "hq_notification_test_status");
+  assert.match(statusBody.reply, /Status only — no send was executed/);
+  assert.equal(emailCalls, 1);
+
+  const staffBefore = emailCalls;
+  const staffRes = await fetch(`${url}/aura/command`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${staff}` },
+    body: JSON.stringify(commandCenterBody("Test all notifications, confirm: true")),
+  });
+  assert.equal(staffRes.status, 200);
+  const staffBody = await staffRes.json() as { actions: Array<{ id: string; status: string }>; reply: string };
+  assert.notEqual(staffBody.actions[0]?.status, "done");
+  assert.match(staffBody.reply, /Founder Mode required|not authorized|Execute action/i);
+  assert.equal(emailCalls, staffBefore);
+});
+
+test("HQ execute dispatcher prefers ODP test over ODP status and rewrites status tool calls", () => {
+  assert.equal(parseHqOdpExecuteCommand("test USPTO ODP")?.actionId, "ip_odp_test");
+  assert.equal(parseHqOdpExecuteCommand("test USPTO ODP")?.outcome, "execute");
+  assert.equal(parseHqOdpExecuteCommand("what is odp status")?.actionId, "ip_odp_status");
+  assert.equal(parseHqOdpExecuteCommand("don't test odp")?.outcome, "rejected");
+  const rewritten = rewriteHqExecuteToolCall(
+    "Test all notifications, confirm: true",
+    "hq_notification_test_status",
+    {},
+  );
+  assert.equal(rewritten.actionId, "hq_notification_test_all");
+  assert.equal(rewritten.args.confirm, true);
+  const tools = preferHqExecuteTools(
+    [
+      { function: { name: "hq_notification_test_status" } },
+      { function: { name: "hq_notification_test_all" } },
+      { function: { name: "ip_odp_status" } },
+    ],
+    "Test all notifications, confirm: true",
+  );
+  assert.equal(tools[0]?.function?.name, "hq_notification_test_all");
+  assert.equal(tools.some((t) => t.function?.name === "hq_notification_test_status"), false);
+  assert.equal(dispatchFounderHqExecuteCommand("Test all notifications, confirm: true")?.actionId, "hq_notification_test_all");
 });
 
 test("AURA registry tools are HQ-executable and not on the stage-one read surface", () => {
