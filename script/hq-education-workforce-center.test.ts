@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -39,10 +39,17 @@ const { pcsDoesNotCoverBarberCosmo, BOARD_COSMO_REGULATOR, TECHNOLOGY_REGULATOR 
 const { buildEducationFundingFramework, restrictedIsNotPayroll } = await import("../server/hq/educationGrantFramework");
 const { staffMayFounderApprove } = await import("../server/hq/educationGates");
 const { EDUCATION_LEGAL_IDENTITY } = await import("../server/hq/educationIdentity");
-const { authorizeProgramApproval, isProgramApproved } = await import("../server/hq/educationApprovals");
+const { authorizeProgramApproval, authenticRegulatoryEvidence, isProgramApproved, programActionIndicators } = await import(
+  "../server/hq/educationApprovals"
+);
+const { buildEducationAuraIntelligence } = await import("../server/hq/educationAuraIntelligence");
+const { EDUCATION_BACKUP_TABLES } = await import("../server/hq/educationBackupIsolation");
+const { canReadEducationCompliance, canReadStudentRecords, EducationValidationError } = await import(
+  "../server/hq/educationSisSecurity"
+);
 const { searchEducationForViewer } = await import("../server/hq/auraModuleSearch");
 const { getDbPath } = await import("../server/config/dataPaths");
-const { EducationValidationError } = await import("../server/hq/educationSisSecurity");
+const { evaluateActivationGates } = await import("../server/hq/educationGates");
 
 const express = (await import("express")).default;
 const jwt = (await import("jsonwebtoken")).default;
@@ -58,6 +65,8 @@ const port = (server.address() as import("node:net").AddressInfo).port;
 const base = `http://127.0.0.1:${port}/api/hq/education`;
 const founder = jwt.sign({ id: "owner", role: "owner", email: "service@ifcdc.org" }, JWT_SECRET);
 const finance = jwt.sign({ id: "fin", role: "finance", email: "finance@example.test" }, JWT_SECRET);
+const faculty = jwt.sign({ id: "fac", role: "hr", email: "faculty@example.test" }, JWT_SECRET);
+const compliance = jwt.sign({ id: "cmp", role: "manager", email: "compliance@example.test" }, JWT_SECRET);
 const barber = jwt.sign({ id: "barb", role: "barber", email: "barber@example.test" }, JWT_SECRET);
 
 async function http(pathName: string, opts: { method?: string; token?: string; body?: unknown } = {}) {
@@ -140,6 +149,41 @@ test("RBAC: barber/public cannot read SIS; finance cannot read student records; 
   assert.ok(auraAdmin.some((r) => r.module === "education_sis"));
 });
 
+test("AURA education intelligence respects faculty/finance/compliance SIS RBAC", async () => {
+  await enableAndSeed();
+  assert.equal(canReadStudentRecords("hr"), false);
+  assert.equal(canReadStudentRecords("finance"), false);
+  assert.equal(canReadEducationCompliance("finance"), false);
+  assert.equal(canReadStudentRecords("manager"), false);
+  const facultyAura = await buildEducationAuraIntelligence("SYN-001 student records", { role: "hr" });
+  assert.equal(facultyAura.sisAuthorized, false);
+  assert.equal(facultyAura.grantsAuthorized, false);
+  assert.equal(facultyAura.facts.some((f) => /SYN-00/.test(f.statement)), false);
+  const financeAura = await buildEducationAuraIntelligence("SYN-001 grants", { role: "finance" });
+  assert.equal(financeAura.sisAuthorized, false);
+  assert.equal(financeAura.grantsAuthorized, true);
+  assert.equal(financeAura.facts.some((f) => /SYN-00/.test(f.statement)), false);
+  const complianceAura = await buildEducationAuraIntelligence("SYN-001 compliance", { role: "manager" });
+  assert.equal(complianceAura.sisAuthorized, false);
+  assert.equal(complianceAura.facts.some((f) => /SYN-00/.test(f.statement)), false);
+  const adminAura = await buildEducationAuraIntelligence("SYN-001", { role: "administrator" });
+  assert.equal(adminAura.sisAuthorized, true);
+  assert.ok(adminAura.facts.some((f) => /SYN-00/.test(f.statement)));
+  const facultyDash = await educationDashboard("hr");
+  assert.equal((facultyDash.students as unknown[]).length, 0);
+  assert.equal((facultyDash.aura as { sisAuthorized: boolean }).sisAuthorized, false);
+  const facultyHttp = await http("/aura?q=SYN-001", { token: faculty });
+  assert.equal(facultyHttp.status, 200);
+  assert.equal(facultyHttp.json.sisAuthorized, false);
+  assert.equal(JSON.stringify(facultyHttp.json).includes("SYN-001"), false);
+  const financeHttp = await http("/aura?q=SYN-001", { token: finance });
+  assert.equal(financeHttp.status, 200);
+  assert.equal(financeHttp.json.sisAuthorized, false);
+  assert.equal(JSON.stringify(financeHttp.json).includes("SYN-001"), false);
+  const complianceHttp = await http("/dashboard", { token: compliance });
+  assert.equal(complianceHttp.status, 403);
+});
+
 test("activation gates block enrollment, tuition, transcripts, credentials, state-approved copy", async () => {
   await ensureEducationTables();
   const enroll = await attemptPublicEnrollment();
@@ -183,16 +227,32 @@ test("school-specific approval isolation: tech approval does not activate barber
     campus_id: campus!.id,
     program_id: program!.id,
     official_evidence: "Draft PCS packet — not a Certificate of Approval",
+    issuing_authority: "New Jersey Department of Labor and Workforce Development, Training Evaluation Unit",
+    license_or_certificate_id: "PCS-COA-REVIEW-0001",
     verification_date: "2026-12-02",
     expiration_date: "2028-12-02",
     role: "executive",
   });
   assert.equal(denied.ok, false);
+  const placeholder = await authorizeProgramApproval({
+    school_id: tech!.id,
+    campus_id: campus!.id,
+    program_id: program!.id,
+    official_evidence: "approved",
+    issuing_authority: "approved",
+    license_or_certificate_id: "approved",
+    verification_date: "2026-12-02",
+    expiration_date: "2028-12-02",
+    role: "founder",
+  });
+  assert.equal(placeholder.ok, false);
   const ok = await authorizeProgramApproval({
     school_id: tech!.id,
     campus_id: campus!.id,
     program_id: program!.id,
-    official_evidence: "Founder review evidence binder (not a NJ instrument)",
+    official_evidence: "NJDOL TEU Certificate of Approval instrument copy for isolated review binding only",
+    issuing_authority: "New Jersey Department of Labor and Workforce Development, Training Evaluation Unit",
+    license_or_certificate_id: "PCS-COA-REVIEW-0001",
     verification_date: "2026-12-02",
     expiration_date: "2028-12-02",
     role: "founder",
@@ -200,9 +260,96 @@ test("school-specific approval isolation: tech approval does not activate barber
   assert.equal(ok.ok, true);
   assert.equal(await isProgramApproved(tech!.id, campus!.id, program!.id), true);
   assert.equal(await isProgramApproved(barb!.id, barbCampus!.id, barbProgram!.id), false);
+  const techIndicator = await programActionIndicators({
+    school_id: tech!.id,
+    campus_id: campus!.id,
+    program_id: program!.id,
+  });
+  const barbIndicator = await programActionIndicators({
+    school_id: barb!.id,
+    campus_id: barbCampus!.id,
+    program_id: barbProgram!.id,
+  });
+  assert.equal(techIndicator.publicEnrollment, true);
+  assert.equal(barbIndicator.publicEnrollment, false);
   const global = await setEducationFlag({ flag: "regulatory_verified", enabled: true, role: "founder" });
   assert.equal(global.doesNotApproveSchools, true);
   assert.equal(await isProgramApproved(barb!.id, barbCampus!.id, barbProgram!.id), false);
+});
+
+test("nonempty placeholder text is not authentic regulatory evidence", () => {
+  assert.equal(authenticRegulatoryEvidence({
+    official_evidence: "approved",
+    issuing_authority: "approved",
+    license_or_certificate_id: "approved",
+    verification_date: "2026-12-02",
+    expiration_date: "2028-12-02",
+  }).ok, false);
+  assert.equal(authenticRegulatoryEvidence({
+    official_evidence: "   ",
+    issuing_authority: "NJ",
+    license_or_certificate_id: "x",
+    verification_date: "2026-12-02",
+    expiration_date: "2028-12-02",
+  }).ok, false);
+  assert.equal(authenticRegulatoryEvidence({
+    official_evidence: "Certificate of Approval file for IFCDC School of Technology site",
+    issuing_authority: "New Jersey Department of Labor and Workforce Development, Training Evaluation Unit",
+    license_or_certificate_id: "PCS-COA-REVIEW-0001",
+    verification_date: "2026-12-02",
+    expiration_date: "2028-12-02",
+  }).ok, true);
+});
+
+test("global software flags never imply school+campus+program regulatory approval", async () => {
+  await enableAndSeed();
+  await setEducationFlag({ flag: "regulatory_verified", enabled: true, role: "founder" });
+  await setEducationFlag({ flag: "founder_approved", enabled: true, role: "founder" });
+  await setEducationFlag({ flag: "public_enrollment", enabled: true, role: "founder" });
+  await setEducationFlag({ flag: "live_tuition_collection", enabled: true, role: "founder" });
+  await setEducationFlag({ flag: "official_transcripts", enabled: true, role: "founder" });
+  await setEducationFlag({ flag: "issue_credentials", enabled: true, role: "founder" });
+  await setEducationFlag({ flag: "state_approved_copy", enabled: true, role: "founder" });
+  const gates = await evaluateActivationGates();
+  assert.equal(gates.globalSoftwareFlagsNeverApprove, true);
+  assert.equal(gates.publicEnrollment, false);
+  assert.equal(gates.liveTuition, false);
+  assert.equal(gates.officialTranscripts, false);
+  assert.equal(gates.issueCredentials, false);
+  assert.equal(gates.stateApprovedCopy, false);
+  const enroll = await attemptPublicEnrollment();
+  assert.equal(enroll.ok, false);
+  assert.equal(enroll.gate.code, "school_campus_program_unauthorized");
+  const db = await getDb();
+  const barb = await db.get<{ id: string }>("SELECT id FROM hq_edu_schools WHERE slug = 'barbering'");
+  const barbCampus = await db.get<{ id: string }>("SELECT id FROM hq_edu_campuses WHERE school_id = ?", barb!.id);
+  const barbProgram = await db.get<{ id: string }>("SELECT id FROM hq_edu_programs WHERE code = 'barb-900'");
+  const barbAttempt = await attemptPublicEnrollment({
+    school_id: barb!.id,
+    campus_id: barbCampus!.id,
+    program_id: barbProgram!.id,
+  });
+  assert.equal(barbAttempt.ok, false);
+  assert.equal(barbAttempt.programAuthorized, false);
+  const tuition = await attemptCollectTuition("syn", 1, {
+    school_id: barb!.id,
+    campus_id: barbCampus!.id,
+    program_id: barbProgram!.id,
+  });
+  assert.equal(tuition.paymentsInvoked, false);
+  assert.equal(tuition.ok, false);
+  const copy = await attemptStateApprovedCopy({
+    school_id: barb!.id,
+    campus_id: barbCampus!.id,
+    program_id: barbProgram!.id,
+  });
+  assert.equal(copy.ok, false);
+  const dash = await educationDashboard("administrator");
+  assert.equal((dash.indicators as { globalSoftwareFlagsNeverApprove: boolean }).globalSoftwareFlagsNeverApprove, true);
+  const barbRow = ((dash.indicators as { programs: Array<{ program_id: string; authorized: boolean }> }).programs).find(
+    (p) => p.program_id === barbProgram!.id,
+  );
+  assert.equal(barbRow?.authorized, false);
 });
 
 test("functional SIS clock hours and dashboard modules", async () => {
@@ -223,6 +370,7 @@ test("functional SIS clock hours and dashboard modules", async () => {
   assert.equal(dash.schools.length, 3);
   assert.ok(dash.modules.includes("sis"));
   assert.ok(dash.modules.includes("aura_education_intelligence"));
+  assert.equal((dash.indicators as { globalSoftwareFlagsNeverApprove: boolean }).globalSoftwareFlagsNeverApprove, true);
   const hours = (dash.attendance as Array<{ student_id: string; hours: number }>).find((r) => r.student_id === student!.id);
   assert.equal(Number(hours?.hours), 4);
 });
@@ -329,24 +477,44 @@ test("isolated backup restore writes only recovery DB and verifies exact records
   assert.ok(snap.file.includes("education-isolated-backups"));
   const db = await getDb();
   const beforeStudents = (await db.all(
-    "SELECT id, student_code, program_id FROM hq_edu_students ORDER BY student_code",
+    "SELECT id, student_code, program_id FROM hq_edu_students ORDER BY id",
   )) as Array<{ id: string; student_code: string; program_id: string | null }>;
   const beforeEnroll = (await db.all(
-    "SELECT student_id, program_id FROM hq_edu_enrollments ORDER BY student_id, program_id",
-  )) as Array<{ student_id: string; program_id: string }>;
+    "SELECT id, student_id, program_id FROM hq_edu_enrollments ORDER BY id",
+  )) as Array<{ id: string; student_id: string; program_id: string }>;
   const beforeAudit = (await db.all(
-    "SELECT id, action, detail FROM hq_edu_audit ORDER BY created_at, id",
+    "SELECT id, action, detail FROM hq_edu_audit ORDER BY id",
   )) as Array<{ id: string; action: string; detail: string }>;
+  const beforeIds: Record<string, string[]> = {};
+  for (const table of EDUCATION_BACKUP_TABLES) {
+    const info = (await db.all(`PRAGMA table_info(${table})`)) as Array<{ name: string; pk: number }>;
+    const key = info.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk)[0]?.name ?? "id";
+    const rows = (await db.all(`SELECT ${key} as id FROM ${table} ORDER BY ${key}`)) as Array<{ id: string }>;
+    beforeIds[table] = rows.map((r) => String(r.id));
+  }
   const restored = await isolatedRestore(snap.file);
   assert.equal(restored.productionDbUntouched, true);
+  assert.ok(restored.sha256);
   assert.notEqual(path.resolve(restored.recoveryDb), path.resolve(getDbPath()));
   assert.deepEqual(restored.exact.students, beforeStudents);
   assert.deepEqual(restored.exact.enrollments, beforeEnroll);
   assert.deepEqual(restored.exact.audit, beforeAudit);
-  const after = await db.all("SELECT id, student_code FROM hq_edu_students ORDER BY student_code");
+  assert.deepEqual(restored.exact.idsByTable, beforeIds);
+  const after = await db.all("SELECT id, student_code FROM hq_edu_students ORDER BY id");
   assert.deepEqual(after, beforeStudents.map((s) => ({ id: s.id, student_code: s.student_code })));
   await assert.rejects(() => isolatedRestore("../etc/passwd"), /Invalid education backup filename/);
   await assert.rejects(() => isolatedRestore(getDbPath()), /Invalid education backup filename/);
+  const incomplete = path.join(path.dirname(snap.file), "edu-2026-12-02T00-00-00-000Z.json");
+  writeFileSync(
+    incomplete,
+    JSON.stringify({ sha256: "deadbeef", dump: { hq_edu_students: [] } }),
+  );
+  await assert.rejects(() => isolatedRestore(incomplete), /missing table/);
+  const parsed = JSON.parse(readFileSync(snap.file, "utf8")) as { dump: Record<string, unknown[]>; sha256: string };
+  parsed.dump.hq_edu_students = [];
+  const badChecksum = path.join(path.dirname(snap.file), "edu-2026-12-02T00-00-01-000Z.json");
+  writeFileSync(badChecksum, JSON.stringify(parsed));
+  await assert.rejects(() => isolatedRestore(badChecksum), /checksum/);
 });
 
 test("authenticated HTTP: unauthorized, disabled flag, and SIS isolation", async () => {

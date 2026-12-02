@@ -136,27 +136,39 @@ router.post("/placements", requireHQPermission("hq.education.admissions"), async
   }
 });
 
-router.post("/public-enrollment", async (_req, res) => {
-  const result = await attemptPublicEnrollment();
+function programScopeFrom(body: Record<string, unknown> | undefined) {
+  return {
+    school_id: String(body?.school_id ?? ""),
+    campus_id: String(body?.campus_id ?? ""),
+    program_id: String(body?.program_id ?? ""),
+  };
+}
+
+router.post("/public-enrollment", async (req, res) => {
+  const result = await attemptPublicEnrollment(programScopeFrom(req.body));
   res.status(409).json(result);
 });
 
 router.post("/tuition/collect", requireHQPermission("hq.education.finance"), async (req, res) => {
-  const result = await attemptCollectTuition(String(req.body?.student_id ?? "SYN-000"), Number(req.body?.amount_cents) || 0);
+  const result = await attemptCollectTuition(
+    String(req.body?.student_id ?? "SYN-000"),
+    Number(req.body?.amount_cents) || 0,
+    programScopeFrom(req.body),
+  );
   res.status(409).json(result);
 });
 
 router.post("/transcripts/official", requireHQPermission("hq.education.student_records"), async (req, res) => {
-  const result = await attemptOfficialTranscript(String(req.body?.student_id ?? ""));
+  const result = await attemptOfficialTranscript(String(req.body?.student_id ?? ""), programScopeFrom(req.body));
   res.status(409).json(result);
 });
 
-router.post("/credentials/issue", requireHQPermission("hq.education.admin"), async (_req, res) => {
-  res.status(409).json(await attemptIssueCredential());
+router.post("/credentials/issue", requireHQPermission("hq.education.admin"), async (req, res) => {
+  res.status(409).json(await attemptIssueCredential(programScopeFrom(req.body)));
 });
 
-router.post("/copy/state-approved", requireHQPermission("hq.education.compliance"), async (_req, res) => {
-  res.status(409).json(await attemptStateApprovedCopy());
+router.post("/copy/state-approved", requireHQPermission("hq.education.compliance"), async (req, res) => {
+  res.status(409).json(await attemptStateApprovedCopy(programScopeFrom(req.body)));
 });
 
 router.get("/grants", requireHQPermission("hq.education.finance"), async (_req, res) => {
@@ -164,7 +176,7 @@ router.get("/grants", requireHQPermission("hq.education.finance"), async (_req, 
 });
 
 router.get("/aura", async (req, res) => {
-  res.json(await buildEducationAuraIntelligence(String(req.query.q ?? "education")));
+  res.json(await buildEducationAuraIntelligence(String(req.query.q ?? "education"), { role: req.hqUser?.role ?? "" }));
 });
 
 router.post("/approvals", requireHQPermission("hq.education.approve"), async (req, res) => {
@@ -173,6 +185,8 @@ router.post("/approvals", requireHQPermission("hq.education.approve"), async (re
     campus_id: String(req.body?.campus_id ?? ""),
     program_id: String(req.body?.program_id ?? ""),
     official_evidence: String(req.body?.official_evidence ?? ""),
+    issuing_authority: String(req.body?.issuing_authority ?? ""),
+    license_or_certificate_id: String(req.body?.license_or_certificate_id ?? ""),
     verification_date: String(req.body?.verification_date ?? ""),
     expiration_date: String(req.body?.expiration_date ?? ""),
     role: req.hqUser?.role ?? "",

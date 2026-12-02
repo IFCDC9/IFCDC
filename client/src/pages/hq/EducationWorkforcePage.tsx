@@ -188,6 +188,26 @@ const EducationWorkforcePage: React.FC = () => {
                   </li>
                 ))}
               </ul>
+              <h3 style={{ color: "var(--hq-gold)", marginTop: "1rem" }}>School administration — authorization indicators</h3>
+              <p style={{ color: "var(--hq-text-muted)", fontSize: "0.85rem" }}>
+                Enrollment, tuition, transcripts, credentials, and “state approved” copy follow school + campus + program
+                authorization. Global software flags never imply NJ approval.
+              </p>
+              <ul className="hq-activity-list" style={{ margin: 0, padding: 0, listStyle: "none" }}>
+                {asList<Record<string, unknown>>((dash.indicators as Record<string, unknown> | undefined)?.programs).map((row) => (
+                  <li key={`${row.school_id}-${row.program_id}`} className="hq-activity-item">
+                    <div className="hq-activity-content">
+                      <div className="hq-activity-title">{String(row.program_title ?? row.program_id)}</div>
+                      <div className="hq-activity-detail">
+                        {String(row.school_name ?? "school")} · {String(row.campus_name ?? "campus")} · enrollment{" "}
+                        {row.publicEnrollment ? "authorized" : "blocked"} · tuition {row.liveTuition ? "authorized" : "blocked"} ·
+                        transcripts {row.officialTranscripts ? "authorized" : "blocked"}
+                      </div>
+                    </div>
+                    <StatusBadge label={row.authorized ? "bound evidence" : "PROPOSED"} variant={row.authorized ? "muted" : "gold"} />
+                  </li>
+                ))}
+              </ul>
             </HqPanel>
           )}
 

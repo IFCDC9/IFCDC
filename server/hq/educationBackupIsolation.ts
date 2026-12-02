@@ -52,7 +52,7 @@ export function educationRecoveryDir(): string {
 
 function assertInside(dir: string, candidate: string): string {
   const root = fs.realpathSync(dir);
-  const resolved = path.resolve(candidate);
+  const resolved = fs.existsSync(candidate) ? fs.realpathSync(candidate) : path.resolve(candidate);
   if (resolved !== root && !resolved.startsWith(root + path.sep)) {
     throw new Error("Path is outside the approved education backup directory.");
   }
@@ -106,16 +106,26 @@ export async function exportEducationIsolatedBackup(): Promise<{
   assertInside(educationBackupDir(), file);
   fs.writeFileSync(
     file,
-    JSON.stringify({ watermark: "PROPOSED — NOT APPROVED", sha256: digest, dump }, null, 2),
+    JSON.stringify(
+      {
+        watermark: "PROPOSED — NOT APPROVED",
+        sha256: digest,
+        expectedTables: [...EDUCATION_BACKUP_TABLES],
+        dump,
+      },
+      null,
+      2,
+    ),
   );
   return { file, tables: EDUCATION_BACKUP_TABLES.length, rows, sha256: digest };
 }
 
 export type RestoredExact = {
   students: Array<{ id: string; student_code: string; program_id: string | null }>;
-  enrollments: Array<{ student_id: string; program_id: string }>;
+  enrollments: Array<{ id: string; student_id: string; program_id: string }>;
   audit: Array<{ id: string; action: string; detail: string }>;
-  attendance: Array<{ student_id: string; program_id: string; session_date: string; clock_hours: number }>;
+  attendance: Array<{ id: string; student_id: string; program_id: string; session_date: string; clock_hours: number }>;
+  idsByTable: Record<string, string[]>;
 };
 
 export async function restoreEducationIsolatedBackup(filePath: string): Promise<{
@@ -140,9 +150,20 @@ export async function restoreEducationIsolatedBackup(filePath: string): Promise<
       throw new Error(`Backup schema invalid: unexpected table ${key}.`);
     }
   }
+  for (const table of EDUCATION_BACKUP_TABLES) {
+    if (!Object.prototype.hasOwnProperty.call(parsed.dump, table)) {
+      throw new Error(`Backup schema invalid: missing table ${table}.`);
+    }
+    if (!Array.isArray(parsed.dump[table])) {
+      throw new Error(`Backup schema invalid: ${table} must be an array.`);
+    }
+  }
+  if (typeof parsed.sha256 !== "string" || !parsed.sha256.trim()) {
+    throw new Error("Backup checksum missing.");
+  }
   const dumpJson = JSON.stringify(parsed.dump);
   const digest = sha256(dumpJson);
-  if (parsed.sha256 && parsed.sha256 !== digest) {
+  if (parsed.sha256 !== digest) {
     throw new Error("Backup checksum mismatch.");
   }
 
@@ -173,23 +194,40 @@ export async function restoreEducationIsolatedBackup(filePath: string): Promise<
       }
     }
     const students = (await rec.all(
-      "SELECT id, student_code, program_id FROM hq_edu_students ORDER BY student_code",
+      "SELECT id, student_code, program_id FROM hq_edu_students ORDER BY id",
     )) as RestoredExact["students"];
     const enrollments = (await rec.all(
-      "SELECT student_id, program_id FROM hq_edu_enrollments ORDER BY student_id, program_id",
+      "SELECT id, student_id, program_id FROM hq_edu_enrollments ORDER BY id",
     )) as RestoredExact["enrollments"];
     const audit = (await rec.all(
-      "SELECT id, action, detail FROM hq_edu_audit ORDER BY created_at, id",
+      "SELECT id, action, detail FROM hq_edu_audit ORDER BY id",
     )) as RestoredExact["audit"];
     const attendance = (await rec.all(
-      "SELECT student_id, program_id, session_date, clock_hours FROM hq_edu_attendance ORDER BY session_date, student_id",
+      "SELECT id, student_id, program_id, session_date, clock_hours FROM hq_edu_attendance ORDER BY id",
     )) as RestoredExact["attendance"];
+    const idsByTable: Record<string, string[]> = {};
+    for (const table of EDUCATION_BACKUP_TABLES) {
+      const info = (await rec.all(`PRAGMA table_info(${safeIdent(table)})`)) as Array<{ name: string; pk: number }>;
+      const pk = info
+        .filter((c) => c.pk > 0 && IDENT.test(c.name))
+        .sort((a, b) => a.pk - b.pk)
+        .map((c) => c.name);
+      const key = pk[0] ?? (info.some((c) => c.name === "id") ? "id" : "");
+      if (!key || !IDENT.test(key)) {
+        idsByTable[table] = [];
+        continue;
+      }
+      const rows = (await rec.all(`SELECT ${key} as id FROM ${safeIdent(table)} ORDER BY ${key}`)) as Array<{
+        id: string;
+      }>;
+      idsByTable[table] = rows.map((r) => String(r.id));
+    }
     return {
       restored,
       recoveryDb,
       sha256: digest,
       productionDbUntouched: true,
-      exact: { students, enrollments, audit, attendance },
+      exact: { students, enrollments, audit, attendance, idsByTable },
     };
   } finally {
     await rec.close();

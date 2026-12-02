@@ -41,11 +41,21 @@ export function staffMayFounderApprove(role: string): boolean {
   return hasPermission(role, "hq.education.approve");
 }
 
+export function denyUnauthorizedProgram(): GateDecision {
+  return {
+    allowed: false,
+    code: "school_campus_program_unauthorized",
+    message:
+      "Enrollment, tuition, transcripts, credentials, and state-approved copy require school + campus + program authorization with authentic regulatory evidence. Global software flags never imply NJ approval.",
+    watermark: EDUCATION_WATERMARK,
+  };
+}
+
 export function denyPublicEnrollment(): GateDecision {
   return {
     allowed: false,
     code: "public_enrollment_blocked",
-    message: "Public enrollment is blocked until regulatory_verified and founder_approved flags are set. Schools remain PROPOSED — NOT APPROVED.",
+    message: "Public enrollment is blocked. Software flags are not a Certificate of Approval. Schools remain PROPOSED — NOT APPROVED.",
     watermark: EDUCATION_WATERMARK,
   };
 }
@@ -88,16 +98,16 @@ export function denyStateApprovedCopy(): GateDecision {
 
 export async function evaluateActivationGates() {
   const flags = await readEducationFlags();
-  const dual = flags.regulatory_verified && flags.founder_approved;
   return {
     flags,
     productionReady: false,
     watermark: EDUCATION_WATERMARK,
-    publicEnrollment: dual && flags.public_enrollment,
-    liveTuition: dual && flags.live_tuition_collection,
-    officialTranscripts: dual && flags.official_transcripts,
-    issueCredentials: dual && flags.issue_credentials,
-    stateApprovedCopy: dual && flags.state_approved_copy,
+    globalSoftwareFlagsNeverApprove: true as const,
+    publicEnrollment: false,
+    liveTuition: false,
+    officialTranscripts: false,
+    issueCredentials: false,
+    stateApprovedCopy: false,
     blocked: {
       publicEnrollment: denyPublicEnrollment(),
       liveTuition: denyLiveTuition(),
@@ -109,31 +119,21 @@ export async function evaluateActivationGates() {
 }
 
 export async function assertOfficialTranscriptAllowed(): Promise<GateDecision | null> {
-  const g = await evaluateActivationGates();
-  if (!g.officialTranscripts) return denyOfficialTranscript();
-  return null;
+  return denyOfficialTranscript();
 }
 
 export async function assertLiveTuitionAllowed(): Promise<GateDecision | null> {
-  const g = await evaluateActivationGates();
-  if (!g.liveTuition) return denyLiveTuition();
-  return null;
+  return denyLiveTuition();
 }
 
 export async function assertPublicEnrollmentAllowed(): Promise<GateDecision | null> {
-  const g = await evaluateActivationGates();
-  if (!g.publicEnrollment) return denyPublicEnrollment();
-  return null;
+  return denyPublicEnrollment();
 }
 
 export async function assertCredentialsAllowed(): Promise<GateDecision | null> {
-  const g = await evaluateActivationGates();
-  if (!g.issueCredentials) return denyCredentials();
-  return null;
+  return denyCredentials();
 }
 
 export async function assertStateApprovedCopyAllowed(): Promise<GateDecision | null> {
-  const g = await evaluateActivationGates();
-  if (!g.stateApprovedCopy) return denyStateApprovedCopy();
-  return null;
+  return denyStateApprovedCopy();
 }

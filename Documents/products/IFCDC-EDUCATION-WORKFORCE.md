@@ -63,6 +63,10 @@ Startup lines are **categories**. Official amounts cited where the rule states t
 
 ## Tests
 
-`script/hq-education-workforce-center.test.ts` — functional, RBAC, Grant Center read, gates, isolated backup restore, mobile wrapping CSS, Barbers booking untouched.
+`script/hq-education-workforce-center.test.ts` — **16/16 passed** (isolated `.edu-isolated-testdb`). Covers AURA education RBAC, authentic regulatory evidence (placeholder “approved” rejected), school+campus+program indicators vs global flags, isolated backup checksums/schema/exact IDs, Grant Center read, SIS validation, mobile wrapping CSS, Barbers booking untouched.
+
+Evidence: `Documents/products/IFCDC-EDUCATION-WORKFORCE-TEST-EVIDENCE.md`. Isolated walkthroughs on port **15194**.
+
+**Remaining UNVERIFIED:** BRC, certified standing, SAM. Schools remain **PROPOSED — NOT APPROVED**.
 
 **Not production-ready.**

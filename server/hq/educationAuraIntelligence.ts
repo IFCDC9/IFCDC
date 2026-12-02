@@ -2,10 +2,23 @@ import { EDUCATION_LEGAL_IDENTITY } from "./educationIdentity";
 import { BARBERS_APP_EDUCATIONAL_LABEL, EDUCATION_WATERMARK, pcsDoesNotCoverBarberCosmo } from "./educationRegulatory";
 import { buildEducationFundingFramework } from "./educationGrantFramework";
 import { evaluateActivationGates } from "./educationGates";
+import {
+  canReadEducationCompliance,
+  canReadEducationFinance,
+  canReadStudentRecords,
+} from "./educationSisSecurity";
+import { getDb } from "../db";
 
-export async function buildEducationAuraIntelligence(query = "education workforce") {
-  const [funding, gates] = await Promise.all([buildEducationFundingFramework(), evaluateActivationGates()]);
-  let memoryFacts: Array<{ statement: string; verified: boolean; source: string }> = [
+const SIS_LEAK_RE = /\bSYN-\d{3}\b|student_code|hq_edu_students|synthetic student/i;
+
+export async function buildEducationAuraIntelligence(query = "education workforce", viewer?: { role?: string }) {
+  const role = viewer?.role ?? "";
+  const maySis = canReadStudentRecords(role);
+  const mayGrants = canReadEducationFinance(role);
+  const mayCompliance = canReadEducationCompliance(role);
+  const gates = await evaluateActivationGates();
+
+  let memoryFacts: Array<{ statement: string; verified: boolean; source: string; sis?: boolean; grants?: boolean }> = [
     {
       statement: `${EDUCATION_LEGAL_IDENTITY.legalName}, NJ ${EDUCATION_LEGAL_IDENTITY.njEntityId}, formed ${EDUCATION_LEGAL_IDENTITY.formed}, EIN ${EDUCATION_LEGAL_IDENTITY.ein}. No second corporation or EIN.`,
       verified: true,
@@ -33,14 +46,47 @@ export async function buildEducationAuraIntelligence(query = "education workforc
     },
   ];
 
+  if (maySis) {
+    try {
+      const db = await getDb();
+      const codes = (await db.all(
+        "SELECT student_code FROM hq_edu_students WHERE synthetic = 1 ORDER BY student_code",
+      )) as Array<{ student_code: string }>;
+      if (codes.length) {
+        memoryFacts.push({
+          statement: `Authorized SIS review codes: ${codes.map((c) => c.student_code).join(", ")}. Synthetic only.`,
+          verified: true,
+          source: "hq_edu_students",
+          sis: true,
+        });
+      }
+    } catch {
+      /* tables optional */
+    }
+  }
+
+  if (mayCompliance && !maySis) {
+    memoryFacts.push({
+      statement: "Compliance view is limited to licensing readiness. Student information system records are not included.",
+      verified: true,
+      source: "education RBAC",
+    });
+  }
+
   try {
     const { retrieveOrganizationalMemory } = await import("./auraOrganizationalMemory");
     const mem = await retrieveOrganizationalMemory(query);
     for (const fact of mem.facts.slice(0, 8)) {
+      const sisLike = SIS_LEAK_RE.test(fact.statement);
+      const grantLike = /grant|award|NOFO|funder/i.test(fact.statement);
+      if (sisLike && !maySis) continue;
+      if (grantLike && !mayGrants) continue;
       memoryFacts.push({
         statement: fact.statement,
         verified: fact.citation.verified,
         source: fact.citation.source,
+        sis: sisLike,
+        grants: grantLike,
       });
     }
   } catch {
@@ -51,22 +97,37 @@ export async function buildEducationAuraIntelligence(query = "education workforc
     });
   }
 
+  const funding = mayGrants
+    ? await buildEducationFundingFramework()
+    : {
+        opportunities: [] as Array<{ awarded?: boolean; received?: boolean; source?: string }>,
+        requestedVsAwardedVsReceivedVsUnfunded: [] as unknown[],
+        redacted: true as const,
+      };
   const fakeAwards = funding.opportunities.filter((o) => o.awarded || o.received);
+  const publicQuery = maySis || !SIS_LEAK_RE.test(query) ? query : "education workforce";
   return {
     watermark: EDUCATION_WATERMARK,
     productionReady: false,
-    query,
+    query: publicQuery,
+    role,
+    sisAuthorized: maySis,
+    grantsAuthorized: mayGrants,
+    complianceAuthorized: mayCompliance,
     facts: memoryFacts,
-    grantCenterRead: funding.opportunities.filter((o) => o.source === "grant_center").length,
-    packetRows: funding.opportunities.filter((o) => o.source === "school_packet").length,
-    opportunities: funding.requestedVsAwardedVsReceivedVsUnfunded,
+    grantCenterRead: mayGrants ? funding.opportunities.filter((o) => o.source === "grant_center").length : 0,
+    packetRows: mayGrants ? funding.opportunities.filter((o) => o.source === "school_packet").length : 0,
+    opportunities: mayGrants ? funding.requestedVsAwardedVsReceivedVsUnfunded : [],
     noFakeAwards: fakeAwards.length === 0 || fakeAwards.every((o) => o.source === "grant_center"),
     inventedAwardsForbidden: true,
     gates: {
       officialTranscripts: gates.officialTranscripts,
       liveTuition: gates.liveTuition,
       stateApprovedCopy: gates.stateApprovedCopy,
+      globalSoftwareFlagsNeverApprove: gates.globalSoftwareFlagsNeverApprove,
     },
-    speechSummary: `${EDUCATION_WATERMARK}. Three proposed schools. PCS does not cover barber or cosmetology. Grant rows are requested/unfunded/past unless Grant Center stores an award. Restricted funds are not payroll.`,
+    speechSummary: mayGrants
+      ? `${EDUCATION_WATERMARK}. Three proposed schools. PCS does not cover barber or cosmetology. Grant rows are requested/unfunded/past unless Grant Center stores an award. Restricted funds are not payroll.`
+      : `${EDUCATION_WATERMARK}. Three proposed schools. Grant details are redacted for this education role.`,
   };
 }

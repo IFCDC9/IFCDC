@@ -16,6 +16,7 @@ import {
   assertOfficialTranscriptAllowed,
   assertPublicEnrollmentAllowed,
   assertStateApprovedCopyAllowed,
+  denyUnauthorizedProgram,
   evaluateActivationGates,
   staffMayFounderApprove,
   type EducationFlagKey,
@@ -23,7 +24,7 @@ import {
 import { buildEducationFundingFramework } from "./educationGrantFramework";
 import { buildEducationAuraIntelligence } from "./educationAuraIntelligence";
 import { exportEducationIsolatedBackup, restoreEducationIsolatedBackup } from "./educationBackupIsolation";
-import { approvalIsolationSnapshot } from "./educationApprovals";
+import { approvalIsolationSnapshot, programActionIndicators, type ProgramScope } from "./educationApprovals";
 import {
   assertValidSisWrite,
   canExportStudentRecords,
@@ -61,8 +62,26 @@ export async function educationDashboard(role = "founder") {
   const funding = canReadEducationFinance(role)
     ? await buildEducationFundingFramework()
     : { redacted: true, restrictedIsNotPayroll: "Restricted award funds are not unrestricted HQ payroll." };
-  const aura = await buildEducationAuraIntelligence();
+  const aura = await buildEducationAuraIntelligence("education workforce", { role });
   const approvals = await approvalIsolationSnapshot();
+  const campusRows = campuses as Array<{ id: string; school_id: string; name?: string }>;
+  const programRows = programs as Array<{ id: string; school_id: string; title?: string }>;
+  const schoolRows = schools as Array<{ id: string; name?: string }>;
+  const indicators = [];
+  for (const program of programRows) {
+    const campus = campusRows.find((c) => c.school_id === program.school_id);
+    const school = schoolRows.find((s) => s.id === program.school_id);
+    indicators.push({
+      ...(await programActionIndicators({
+        school_id: program.school_id,
+        campus_id: campus?.id,
+        program_id: program.id,
+      })),
+      school_name: school?.name ?? null,
+      campus_name: campus?.name ?? null,
+      program_title: program.title ?? null,
+    });
+  }
 
   return {
     ...educationCenterStatusPayload(),
@@ -90,6 +109,10 @@ export async function educationDashboard(role = "founder") {
     curriculum,
     schedules,
     gates,
+    indicators: {
+      globalSoftwareFlagsNeverApprove: true,
+      programs: indicators,
+    },
     funding,
     approvals,
     aura,
@@ -223,21 +246,27 @@ export async function addPlacement(input: { student_id: string; kind: string; em
   return { id, placementRateInvented: false };
 }
 
-export async function attemptPublicEnrollment() {
-  const deny = await assertPublicEnrollmentAllowed();
+async function gateForLiveAction(
+  scope: ProgramScope | undefined,
+  fallback: () => Promise<{ allowed: false; code: string; message: string; watermark: string } | null>,
+) {
+  const indicators = await programActionIndicators(scope ?? {});
+  if (!indicators.authorized) return denyUnauthorizedProgram();
+  return fallback();
+}
+
+export async function attemptPublicEnrollment(scope?: ProgramScope) {
+  const deny = await gateForLiveAction(scope, assertPublicEnrollmentAllowed);
   return {
     ok: false as const,
-    gate: deny ?? {
-      allowed: false as const,
-      code: "no_nj_instrument",
-      message: "Software flags are not a Certificate of Approval or Board school license. Public enrollment remains blocked.",
-      watermark: EDUCATION_WATERMARK,
-    },
+    programAuthorized: Boolean(scope && (await programActionIndicators(scope)).authorized),
+    globalSoftwareFlagsNeverApprove: true as const,
+    gate: deny ?? denyUnauthorizedProgram(),
   };
 }
 
-export async function attemptCollectTuition(studentId: string, amountCents: number) {
-  const deny = await assertLiveTuitionAllowed();
+export async function attemptCollectTuition(studentId: string, amountCents: number, scope?: ProgramScope) {
+  const deny = await gateForLiveAction(scope, assertLiveTuitionAllowed);
   await ensureEducationTables();
   const db = await getDb();
   const id = educationId();
@@ -250,11 +279,18 @@ export async function attemptCollectTuition(studentId: string, amountCents: numb
     deny?.message ?? "blocked",
     new Date().toISOString(),
   );
-  return { ok: false as const, collectedLive: false, paymentsInvoked: false, gate: deny };
+  return {
+    ok: false as const,
+    collectedLive: false,
+    paymentsInvoked: false,
+    programAuthorized: Boolean(scope && (await programActionIndicators(scope)).authorized),
+    globalSoftwareFlagsNeverApprove: true as const,
+    gate: deny,
+  };
 }
 
-export async function attemptOfficialTranscript(studentId: string) {
-  const deny = await assertOfficialTranscriptAllowed();
+export async function attemptOfficialTranscript(studentId: string, scope?: ProgramScope) {
+  const deny = await gateForLiveAction(scope, assertOfficialTranscriptAllowed);
   await ensureEducationTables();
   const db = await getDb();
   const id = educationId();
@@ -265,17 +301,35 @@ export async function attemptOfficialTranscript(studentId: string) {
     deny?.message ?? "blocked",
     new Date().toISOString(),
   );
-  return { ok: false as const, official: false, gate: deny };
+  return {
+    ok: false as const,
+    official: false,
+    programAuthorized: Boolean(scope && (await programActionIndicators(scope)).authorized),
+    globalSoftwareFlagsNeverApprove: true as const,
+    gate: deny,
+  };
 }
 
-export async function attemptIssueCredential() {
-  const deny = await assertCredentialsAllowed();
-  return { ok: false as const, issued: false, gate: deny };
+export async function attemptIssueCredential(scope?: ProgramScope) {
+  const deny = await gateForLiveAction(scope, assertCredentialsAllowed);
+  return {
+    ok: false as const,
+    issued: false,
+    programAuthorized: Boolean(scope && (await programActionIndicators(scope)).authorized),
+    globalSoftwareFlagsNeverApprove: true as const,
+    gate: deny,
+  };
 }
 
-export async function attemptStateApprovedCopy() {
-  const deny = await assertStateApprovedCopyAllowed();
-  return { ok: false as const, copy: null, gate: deny };
+export async function attemptStateApprovedCopy(scope?: ProgramScope) {
+  const deny = await gateForLiveAction(scope, assertStateApprovedCopyAllowed);
+  return {
+    ok: false as const,
+    copy: null,
+    programAuthorized: Boolean(scope && (await programActionIndicators(scope)).authorized),
+    globalSoftwareFlagsNeverApprove: true as const,
+    gate: deny,
+  };
 }
 
 export async function setEducationFlag(opts: {

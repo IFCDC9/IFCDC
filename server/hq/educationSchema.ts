@@ -64,6 +64,8 @@ export async function ensureEducationTables(dbHandle?: Database): Promise<void> 
       program_id TEXT NOT NULL,
       regulator_key TEXT NOT NULL,
       official_evidence TEXT NOT NULL DEFAULT '',
+      issuing_authority TEXT NOT NULL DEFAULT '',
+      license_or_certificate_id TEXT NOT NULL DEFAULT '',
       verification_date TEXT,
       expiration_date TEXT,
       founder_authorized INTEGER NOT NULL DEFAULT 0,
@@ -260,6 +262,17 @@ export async function ensureEducationTables(dbHandle?: Database): Promise<void> 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_edu_attend_unique ON hq_edu_attendance(student_id, program_id, session_date);
   `);
 
+  const approvalCols = (await db.all("PRAGMA table_info(hq_edu_program_approvals)")) as Array<{ name: string }>;
+  const approvalNames = new Set(approvalCols.map((c) => c.name));
+  if (!approvalNames.has("issuing_authority")) {
+    await db.exec("ALTER TABLE hq_edu_program_approvals ADD COLUMN issuing_authority TEXT NOT NULL DEFAULT ''");
+  }
+  if (!approvalNames.has("license_or_certificate_id")) {
+    await db.exec(
+      "ALTER TABLE hq_edu_program_approvals ADD COLUMN license_or_certificate_id TEXT NOT NULL DEFAULT ''",
+    );
+  }
+
   if (!dbHandle) await seedEducationIfNeeded();
 }
 
@@ -337,8 +350,9 @@ async function seedEducationIfNeeded(): Promise<void> {
       await db.run(
         `INSERT INTO hq_edu_program_approvals (
           id, school_id, campus_id, program_id, regulator_key, official_evidence,
+          issuing_authority, license_or_certificate_id,
           verification_date, expiration_date, founder_authorized, founder_authorized_at, status, updated_at
-        ) VALUES (?, ?, ?, ?, ?, '', NULL, NULL, 0, NULL, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, '', '', '', NULL, NULL, 0, NULL, ?, ?)`,
         educationId(),
         id,
         campusId,
