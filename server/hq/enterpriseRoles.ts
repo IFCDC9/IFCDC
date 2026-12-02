@@ -132,6 +132,12 @@ export type Permission =
   | "hq.intake.medical"
   | "hq.ip"
   | "hq.education"
+  | "hq.education.admin"
+  | "hq.education.faculty"
+  | "hq.education.admissions"
+  | "hq.education.finance"
+  | "hq.education.compliance"
+  | "hq.education.student_records"
   | "hq.education.approve"
   | "app.barbers"
   | "app.music"
@@ -147,29 +153,37 @@ export const ROLE_PERMISSIONS: Record<EnterpriseRole, Permission[]> = {
     "hq.finance", "hq.finance.manage", "hq.donations", "hq.programs", "hq.clients", "hq.clients.manage", "hq.software", "hq.aura",
     "hq.analytics", "hq.notifications", "hq.settings", "hq.settings.manage", "hq.documents",
     "hq.intake", "hq.intake.department", "hq.intake.clinical", "hq.intake.medical", "hq.ip",
-    "hq.education", "hq.education.approve",
+    "hq.education", "hq.education.admin", "hq.education.faculty", "hq.education.admissions",
+    "hq.education.finance", "hq.education.compliance", "hq.education.student_records", "hq.education.approve",
     "app.barbers", "app.music", "app.radio", "app.tapis", "app.inclusive", "app.swiftware", "app.cryptocoin",
   ],
   executive: [
     "hq.executive", "hq.hr", "hq.hr.manage", "hq.hr.approve", "hq.payroll", "hq.grants", "hq.grants.manage",
     "hq.finance", "hq.donations", "hq.programs", "hq.clients", "hq.clients.manage", "hq.software", "hq.aura",
     "hq.analytics", "hq.notifications", "hq.settings", "hq.documents", "hq.education",
+    "hq.education.admin", "hq.education.faculty", "hq.education.admissions", "hq.education.finance",
+    "hq.education.compliance", "hq.education.student_records",
     "app.barbers", "app.music", "app.radio", "app.tapis", "app.inclusive", "app.swiftware", "app.cryptocoin",
   ],
   administrator: [
     "hq.executive", "hq.hr", "hq.hr.manage", "hq.hr.approve", "hq.payroll", "hq.grants", "hq.grants.manage",
     "hq.finance", "hq.finance.manage", "hq.donations", "hq.programs", "hq.clients", "hq.clients.manage", "hq.software", "hq.aura",
     "hq.analytics", "hq.notifications", "hq.settings", "hq.settings.manage", "hq.documents", "hq.education",
+    "hq.education.admin", "hq.education.faculty", "hq.education.admissions", "hq.education.finance",
+    "hq.education.compliance", "hq.education.student_records",
     "app.barbers", "app.music", "app.radio", "app.tapis", "app.inclusive", "app.swiftware", "app.cryptocoin",
   ],
   hr: [
     "hq.hr", "hq.hr.manage", "hq.hr.approve", "hq.payroll", "hq.programs", "hq.aura", "hq.notifications", "hq.analytics", "hq.documents", "hq.education",
+    "hq.education.faculty",
   ],
   finance: [
     "hq.finance", "hq.finance.manage", "hq.payroll", "hq.hr", "hq.donations", "hq.aura", "hq.notifications", "hq.analytics", "hq.documents", "hq.education",
+    "hq.education.finance",
   ],
   program_director: [
     "hq.programs", "hq.grants", "hq.hr", "hq.clients", "hq.clients.manage", "hq.analytics", "hq.aura", "hq.notifications", "hq.documents", "hq.education",
+    "hq.education.admissions", "hq.education.faculty", "hq.education.compliance", "hq.education.student_records",
   ],
   manager: [
     "hq.programs", "hq.hr", "hq.hr.approve", "hq.clients", "hq.aura", "hq.notifications", "hq.documents",

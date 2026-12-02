@@ -4,7 +4,8 @@
 **Watermark:** **PROPOSED — NOT APPROVED**  
 **Flag:** `IFCDC_EDUCATION_CENTER_ENABLED` default **false**  
 **Route:** `/hq/education`  
-**Legal identity:** Imperial Foundation Community Development Center, NJ Entity ID **0400724318**, formed **2015-02-13**, EIN **47-3125994**. No second corporation. No second EIN.
+**Legal identity:** Imperial Foundation Community Development Center, NJ Entity ID **0400724318**, formed **2015-02-13**, EIN **47-3125994**. No second corporation. No second EIN.  
+**Founder-verified:** NJ **2027 annual report filed 2026-12-02**. **BRC, certified standing, and SAM remain UNVERIFIED** (not implied by the annual report).
 
 This file is Founder review documentation. It does **not** submit NJ PCS, ETPL, or Board applications; collect tuition; issue credentials; contact agencies; enable production flags; or merge itself.
 

@@ -16,4 +16,14 @@ export const EDUCATION_LEGAL_IDENTITY = {
   secondCorporationForbidden: true,
   secondEinForbidden: true,
   watermark: "PROPOSED — NOT APPROVED",
+  njAnnualReport2027: {
+    filed: true,
+    filingDate: "2026-12-02",
+    period: "2027",
+    verification: "founder_verified" as const,
+    note: "Founder-verified New Jersey annual report filing for 2027 on December 2, 2026. This is not a Business Registration Certificate, not a certified standing certificate, and not SAM.gov registration.",
+  },
+  brc: "UNVERIFIED" as const,
+  corporateStandingCertificate: "UNVERIFIED" as const,
+  sam: "UNVERIFIED" as const,
 } as const;

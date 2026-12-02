@@ -3,16 +3,24 @@
  * Synthetic students only. No production classification.
  */
 import crypto from "crypto";
+import type { Database } from "sqlite";
 import { getDb } from "../db";
+import { isEducationCenterEnabled } from "./educationFlag";
 import { EDUCATION_LEGAL_IDENTITY } from "./educationIdentity";
 import { BOARD_COSMO_REGULATOR, EDUCATION_SCHOOLS, EDUCATION_WATERMARK, TECHNOLOGY_REGULATOR } from "./educationRegulatory";
+import { isProductionHq } from "./grantProductionPolicy";
 
 export function educationId() {
   return crypto.randomUUID();
 }
 
-export async function ensureEducationTables(): Promise<void> {
-  const db = await getDb();
+export function maySeedEducationReviewData(): boolean {
+  if (isProductionHq() || process.env.NODE_ENV === "production") return false;
+  return isEducationCenterEnabled();
+}
+
+export async function ensureEducationTables(dbHandle?: Database): Promise<void> {
+  const db = dbHandle ?? (await getDb());
   await db.exec(`
     CREATE TABLE IF NOT EXISTS hq_edu_schools (
       id TEXT PRIMARY KEY,
@@ -47,6 +55,22 @@ export async function ensureEducationTables(): Promise<void> {
       cip TEXT,
       status TEXT NOT NULL,
       UNIQUE(school_id, code)
+    );
+
+    CREATE TABLE IF NOT EXISTS hq_edu_program_approvals (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL,
+      campus_id TEXT NOT NULL,
+      program_id TEXT NOT NULL,
+      regulator_key TEXT NOT NULL,
+      official_evidence TEXT NOT NULL DEFAULT '',
+      verification_date TEXT,
+      expiration_date TEXT,
+      founder_authorized INTEGER NOT NULL DEFAULT 0,
+      founder_authorized_at TEXT,
+      status TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(school_id, campus_id, program_id)
     );
 
     CREATE TABLE IF NOT EXISTS hq_edu_activation_flags (
@@ -233,9 +257,10 @@ export async function ensureEducationTables(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_edu_students_school ON hq_edu_students(school_id);
     CREATE INDEX IF NOT EXISTS idx_edu_enroll_student ON hq_edu_enrollments(student_id);
     CREATE INDEX IF NOT EXISTS idx_edu_attend_student ON hq_edu_attendance(student_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_edu_attend_unique ON hq_edu_attendance(student_id, program_id, session_date);
   `);
 
-  await seedEducationIfNeeded();
+  if (!dbHandle) await seedEducationIfNeeded();
 }
 
 const FLAG_KEYS = [
@@ -250,7 +275,6 @@ const FLAG_KEYS = [
 
 async function seedEducationIfNeeded(): Promise<void> {
   const db = await getDb();
-  const count = (await db.get<{ c: number }>("SELECT COUNT(*) as c FROM hq_edu_schools"))?.c ?? 0;
   const now = new Date().toISOString();
 
   for (const key of FLAG_KEYS) {
@@ -262,6 +286,8 @@ async function seedEducationIfNeeded(): Promise<void> {
     );
   }
 
+  if (!maySeedEducationReviewData()) return;
+  const count = (await db.get<{ c: number }>("SELECT COUNT(*) as c FROM hq_edu_schools"))?.c ?? 0;
   if (count > 0) return;
 
   const schoolIds: Record<string, string> = {};
@@ -282,10 +308,11 @@ async function seedEducationIfNeeded(): Promise<void> {
       EDUCATION_LEGAL_IDENTITY.ein,
       now,
     );
+    const campusId = educationId();
     await db.run(
       `INSERT INTO hq_edu_campuses (id, school_id, name, address, sqft_unknown, status, created_at)
        VALUES (?, ?, ?, ?, 1, ?, ?)`,
-      educationId(),
+      campusId,
       id,
       "Proposed Asbury Park campus",
       EDUCATION_LEGAL_IDENTITY.mailingAddress + " (mailing; facility lease Unknown)",
@@ -306,6 +333,19 @@ async function seedEducationIfNeeded(): Promise<void> {
         program.clockHours,
         "cip" in program ? program.cip : null,
         EDUCATION_WATERMARK,
+      );
+      await db.run(
+        `INSERT INTO hq_edu_program_approvals (
+          id, school_id, campus_id, program_id, regulator_key, official_evidence,
+          verification_date, expiration_date, founder_authorized, founder_authorized_at, status, updated_at
+        ) VALUES (?, ?, ?, ?, ?, '', NULL, NULL, 0, NULL, ?, ?)`,
+        educationId(),
+        id,
+        campusId,
+        pid,
+        school.regulator,
+        EDUCATION_WATERMARK,
+        now,
       );
       await db.run(
         `INSERT INTO hq_edu_lms_courses (id, program_id, title, status) VALUES (?, ?, ?, ?)`,
@@ -474,5 +514,11 @@ async function seedEducationIfNeeded(): Promise<void> {
     `INSERT INTO hq_edu_scholarships (id, title, amount_cents, status, notes)
      VALUES (?, 'Proposed IFCDC education scholarship (unfunded)', NULL, 'unfunded', 'Not an award. Cannot collect tuition against this.')`,
     educationId(),
+  );
+  await db.run(
+    `INSERT INTO hq_edu_audit (id, action, actor_role, detail, created_at)
+     VALUES (?, 'seed_synthetic_review', 'system', 'Synthetic catalog and students for isolated review only.', ?)`,
+    educationId(),
+    now,
   );
 }

@@ -5,8 +5,18 @@
 import { getDb } from "../db";
 import { evaluateGrantAllowableCostRecovery } from "./grantAllowableCostRecovery";
 import { EDUCATION_WATERMARK } from "./educationRegulatory";
+import { isQaOpportunityRecord } from "./grantQaFixtureQuarantine";
+import { GRANT_CENTER_OPPORTUNITY_SQL } from "./grantRecurringFundingEngine";
 
-export type MoneyStatus = "potential_funding" | "requested" | "unfunded" | "deadline_past" | "no_go" | "draft_not_submitted";
+export type MoneyStatus =
+  | "potential"
+  | "requested"
+  | "awards"
+  | "received"
+  | "unfunded"
+  | "deadline_past"
+  | "no_go"
+  | "draft_not_submitted";
 
 export type EducationGrantRow = {
   id: string;
@@ -36,7 +46,7 @@ const PACKET_ROWS: EducationGrantRow[] = [
     awarded: false,
     received: false,
     unfunded: false,
-    moneyStatus: "deadline_past",
+    moneyStatus: "deadline_past" as MoneyStatus,
     restrictedVsPayroll: "Restricted award funds ≠ unrestricted HQ payroll. No award exists.",
     notes: "Deadline past as of 2026-12-02. Not school startup. Not an award.",
   },
@@ -51,7 +61,7 @@ const PACKET_ROWS: EducationGrantRow[] = [
     awarded: false,
     received: false,
     unfunded: true,
-    moneyStatus: "no_go",
+    moneyStatus: "no_go" as MoneyStatus,
     restrictedVsPayroll: "Published category amounts are not a request and not guaranteed.",
     notes: "Not School of Technology funding.",
   },
@@ -66,7 +76,7 @@ const PACKET_ROWS: EducationGrantRow[] = [
     awarded: false,
     received: false,
     unfunded: true,
-    moneyStatus: "draft_not_submitted",
+    moneyStatus: "draft_not_submitted" as MoneyStatus,
     restrictedVsPayroll: "Draft local request figures are not treated as submitted or awarded.",
     notes: "Not an award.",
   },
@@ -82,7 +92,7 @@ const PACKET_ROWS: EducationGrantRow[] = [
     awarded: false,
     received: false,
     unfunded: true,
-    moneyStatus: "unfunded",
+    moneyStatus: "unfunded" as MoneyStatus,
     restrictedVsPayroll: "Cannot pay school payroll or tuition from WIOA ITA now.",
     notes: "Blocked until PCS/ETPL. Do not pre-award spend.",
   },
@@ -98,7 +108,7 @@ const PACKET_ROWS: EducationGrantRow[] = [
     awarded: false,
     received: false,
     unfunded: true,
-    moneyStatus: "potential_funding",
+    moneyStatus: "potential" as MoneyStatus,
     restrictedVsPayroll: "Unrestricted gifts only may support general payroll. Restricted ≠ payroll.",
     notes: "Not a school approval. Not a listed open NOFO unless Grant Center supplies one.",
   },
@@ -125,57 +135,139 @@ export function restrictedIsNotPayroll(): string {
   return "Restricted award funds are not unrestricted HQ payroll. Personnel is allowable only if the awarded NOFO allows personnel and time is allocable. No pre-award spend.";
 }
 
-export async function readGrantCenterEducationRows(): Promise<EducationGrantRow[]> {
-  const db = await getDb();
+function classifyGrantMoney(row: Record<string, unknown>): {
+  requested: boolean;
+  awarded: boolean;
+  received: boolean;
+  unfunded: boolean;
+  moneyStatus: MoneyStatus;
+} {
+  const funding = String(row.funding_status ?? row.status ?? "").toLowerCase();
+  const received = funding === "received" || funding === "received_revenue";
+  const awarded = funding === "awarded";
+  const requested = funding === "in_progress" || funding === "submitted" || funding === "eligible";
+  const unfunded = funding === "declined" || funding === "closed";
+  const moneyStatus: MoneyStatus = received
+    ? "received"
+    : awarded
+      ? "awards"
+      : requested
+        ? "requested"
+        : unfunded
+          ? "unfunded"
+          : "potential";
+  return { requested, awarded, received, unfunded, moneyStatus };
+}
+
+function isFixtureGrantRow(row: Record<string, unknown>): boolean {
+  const source = String(row.source_type ?? "");
+  const importStatus = String(row.import_status ?? "");
+  if (source === "dev_seed" || importStatus === "seed" || importStatus === "static" || importStatus === "rss_fallback") {
+    return true;
+  }
+  return isQaOpportunityRecord(row);
+}
+
+function grantCenterWantedColumns(): string[] {
+  const fromBriefing = GRANT_CENTER_OPPORTUNITY_SQL
+    .replace(/^SELECT\s+/i, "")
+    .replace(/\s+FROM\s+grant_opportunities\s*$/i, "")
+    .split(",")
+    .map((column) => column.trim());
+  return [...new Set([...fromBriefing, "url", "import_status", "is_live"])];
+}
+
+export async function readGrantCenterEducationRows(): Promise<{
+  rows: EducationGrantRow[];
+  liveReadFailed: boolean;
+  liveReadError: string | null;
+}> {
   try {
-    const exists = await db.get<{ c: number }>(
-      "SELECT COUNT(*) as c FROM sqlite_master WHERE type='table' AND name='grant_opportunities'",
+    const db = await getDb();
+    const info = await db.all("SELECT name FROM pragma_table_info('grant_opportunities')");
+    const names = new Set(
+      (info as Array<{ name?: unknown }>).map((row) => String(row.name ?? "")).filter(Boolean),
     );
-    if (!exists?.c) return [];
-    const rows = (await db.all(
-      `SELECT id, title, funder, description, deadline, url, status, funding_status, amount_min, amount_max
-       FROM grant_opportunities
-       LIMIT 50`,
-    )) as Array<Record<string, unknown>>;
-    return rows.map((row) => {
-      const funding = String(row.funding_status ?? row.status ?? "").toLowerCase();
-      const awarded = funding === "awarded";
-      const received = funding === "received" || funding === "received_revenue";
-      return {
-        id: `gc-${String(row.id)}`,
-        title: String(row.title ?? "Untitled"),
-        source: "grant_center" as const,
-        officialUrl: row.url ? String(row.url) : null,
-        deadline: row.deadline ? String(row.deadline) : null,
-        eligibilityAsStated: [row.funder, row.description].filter(Boolean).map(String).join(" — ").slice(0, 500) || "As stored in Grant Center; keyword match is not a gate pass.",
-        requested: funding === "in_progress" || funding === "submitted" || funding === "eligible",
-        awarded,
-        received,
-        unfunded: funding === "declined" || funding === "closed",
-        moneyStatus: awarded
-          ? ("requested" as MoneyStatus)
-          : received
-            ? ("requested" as MoneyStatus)
-            : funding === "submitted"
-              ? ("requested" as MoneyStatus)
-              : ("potential_funding" as MoneyStatus),
-        restrictedVsPayroll: restrictedIsNotPayroll(),
-        notes: "Grant Center row as stored. Education module does not invent awards. Awarded ≠ school approval.",
-      };
-    });
-  } catch {
-    return [];
+    if (!names.has("id")) throw new Error("grant_opportunities is not available");
+    const columns = grantCenterWantedColumns().filter((column) => names.has(column));
+    const statement = `SELECT ${columns.join(", ")} FROM grant_opportunities`;
+    if (!/^SELECT\b/i.test(statement) || /\b(INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER)\b/i.test(statement)) {
+      throw new Error("Education Grant Center read is SELECT only");
+    }
+    const raw = (await db.all(statement)) as Record<string, unknown>[];
+    const rows = raw
+      .filter((row) => !isFixtureGrantRow(row))
+      .slice(0, 50)
+      .map((row) => {
+        const money = classifyGrantMoney(row);
+        return {
+          id: `gc-${String(row.id)}`,
+          title: String(row.title ?? "Untitled"),
+          source: "grant_center" as const,
+          officialUrl: row.url ? String(row.url) : null,
+          deadline: row.deadline ? String(row.deadline) : row.close_date ? String(row.close_date) : null,
+          eligibilityAsStated:
+            [row.funder, row.description, row.eligibility].filter(Boolean).map(String).join(" — ").slice(0, 500) ||
+            "As stored in Grant Center; keyword match is not a gate pass.",
+          ...money,
+          restrictedVsPayroll: restrictedIsNotPayroll(),
+          notes: "Grant Center row as stored (schema-aware SELECT). Education module does not invent awards. Awarded ≠ school approval.",
+        };
+      });
+    return { rows, liveReadFailed: false, liveReadError: null };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Grant Center records could not be read.";
+    return { rows: [], liveReadFailed: true, liveReadError: message };
   }
 }
 
+export const FUNDING_PRIORITIES = [
+  "existing_ifcdc_operations",
+  "hr_payroll",
+  "workforce",
+  "curriculum",
+  "equipment",
+] as const;
+
 export async function buildEducationFundingFramework() {
   const db = await getDb();
-  const budgets = await db.all(
-    `SELECT b.*, s.slug as school_slug, s.name as school_name
-     FROM hq_edu_budget_lines b JOIN hq_edu_schools s ON s.id = b.school_id`,
-  );
+  let budgets: unknown[] = [];
+  try {
+    budgets = await db.all(
+      `SELECT b.*, s.slug as school_slug, s.name as school_name
+       FROM hq_edu_budget_lines b JOIN hq_edu_schools s ON s.id = b.school_id`,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Education budget lines could not be read.";
+    return {
+      watermark: EDUCATION_WATERMARK,
+      productionReady: false,
+      liveReadFailed: true,
+      liveReadError: message,
+      requestedVsAwardedVsReceivedVsUnfunded: PACKET_ROWS.map((o) => ({
+        id: o.id,
+        title: o.title,
+        requested: o.requested,
+        awarded: o.awarded,
+        received: o.received,
+        unfunded: o.unfunded,
+        moneyStatus: o.moneyStatus,
+        officialUrl: o.officialUrl,
+        deadline: o.deadline,
+      })),
+      opportunities: PACKET_ROWS,
+      assessments: [],
+      budgetLines: [],
+      independentBudgetsBySchool: {},
+      categories: STARTUP_BUDGET_CATEGORIES,
+      fundingPriorities: FUNDING_PRIORITIES,
+      restrictedIsNotPayroll: restrictedIsNotPayroll(),
+      neverAutoSubmit: true,
+      schemaAwareGrantSelect: GRANT_CENTER_OPPORTUNITY_SQL,
+    };
+  }
   const grantCenter = await readGrantCenterEducationRows();
-  const opportunities = [...PACKET_ROWS, ...grantCenter];
+  const opportunities = [...PACKET_ROWS, ...grantCenter.rows];
   const assessments = opportunities.map((opp) => {
     const recovery = evaluateGrantAllowableCostRecovery({
       title: opp.title,
@@ -195,9 +287,18 @@ export async function buildEducationFundingFramework() {
     };
   });
 
+  const independentBudgetsBySchool: Record<string, unknown[]> = {};
+  for (const line of budgets as Array<{ school_slug?: string }>) {
+    const slug = String(line.school_slug ?? "unknown");
+    independentBudgetsBySchool[slug] ??= [];
+    independentBudgetsBySchool[slug].push(line);
+  }
+
   return {
     watermark: EDUCATION_WATERMARK,
     productionReady: false,
+    liveReadFailed: grantCenter.liveReadFailed,
+    liveReadError: grantCenter.liveReadError,
     requestedVsAwardedVsReceivedVsUnfunded: opportunities.map((o) => ({
       id: o.id,
       title: o.title,
@@ -212,8 +313,11 @@ export async function buildEducationFundingFramework() {
     opportunities,
     assessments,
     budgetLines: budgets,
+    independentBudgetsBySchool,
     categories: STARTUP_BUDGET_CATEGORIES,
+    fundingPriorities: FUNDING_PRIORITIES,
     restrictedIsNotPayroll: restrictedIsNotPayroll(),
     neverAutoSubmit: true,
+    schemaAwareGrantSelect: GRANT_CENTER_OPPORTUNITY_SQL,
   };
 }

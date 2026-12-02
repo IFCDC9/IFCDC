@@ -12,6 +12,11 @@ export async function buildEducationAuraIntelligence(query = "education workforc
       source: "educationIdentity / grant-readiness packet",
     },
     {
+      statement: "Founder-verified New Jersey annual report for 2027 filed December 2, 2026. BRC, certified corporate standing, and SAM remain UNVERIFIED and are not implied by the annual report.",
+      verified: true,
+      source: "Founder-verified filing fact; BRC/SAM/standing separately unverified",
+    },
+    {
       statement: "All schools and programs are PROPOSED — NOT APPROVED. No PCS, ETPL, or Board school license is claimed.",
       verified: true,
       source: "educationRegulatory",

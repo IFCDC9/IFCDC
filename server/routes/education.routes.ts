@@ -1,7 +1,7 @@
+import type { NextFunction, Request, Response } from "express";
 import { Router } from "express";
 import { hqAuthRequired, requireHQModule, requireHQPermission } from "../middleware/hqAuth";
 import { educationCenterStatusPayload, isEducationCenterEnabled } from "../hq/educationFlag";
-import { ensureEducationTables } from "../hq/educationSchema";
 import {
   addPlacement,
   addSisNote,
@@ -11,6 +11,7 @@ import {
   attemptPublicEnrollment,
   attemptStateApprovedCopy,
   educationDashboard,
+  exportStudentsForRole,
   isolatedBackup,
   isolatedRestore,
   listStudentsForRole,
@@ -21,77 +22,118 @@ import {
 } from "../hq/educationCenterEngine";
 import { buildEducationFundingFramework } from "../hq/educationGrantFramework";
 import { buildEducationAuraIntelligence } from "../hq/educationAuraIntelligence";
+import { authorizeProgramApproval } from "../hq/educationApprovals";
 import type { EducationFlagKey } from "../hq/educationGates";
+import { EducationValidationError } from "../hq/educationSisSecurity";
 
 const router = Router();
-router.use(hqAuthRequired, requireHQModule("education"));
 
-router.get("/status", async (_req, res) => {
-  await ensureEducationTables();
-  res.json({ ...educationCenterStatusPayload(), enabled: isEducationCenterEnabled() });
+function requireEducationEnabled(req: Request, res: Response, next: NextFunction) {
+  if (!isEducationCenterEnabled()) {
+    return res.status(404).json({
+      error: "Not found",
+      code: "education_center_disabled",
+      flag: "IFCDC_EDUCATION_CENTER_ENABLED",
+    });
+  }
+  next();
+}
+
+function mapEducationError(res: Response, error: unknown) {
+  if (error instanceof EducationValidationError) {
+    return res.status(error.status).json({ error: error.message, code: error.code });
+  }
+  const message = error instanceof Error ? error.message : "Education request failed";
+  if (/Invalid education backup|outside the approved|checksum|schema invalid|Unrestricted SQL|Restore refused/i.test(message)) {
+    return res.status(400).json({ error: message });
+  }
+  console.error("education route", error);
+  return res.status(500).json({ error: "Education request failed" });
+}
+
+router.get("/status", hqAuthRequired, async (_req, res) => {
+  res.json(educationCenterStatusPayload());
 });
+
+router.use(hqAuthRequired, requireHQModule("education"), requireEducationEnabled);
 
 router.get("/dashboard", async (req, res) => {
   try {
-    if (!isEducationCenterEnabled() && process.env.IFCDC_GRANTS_QA !== "1") {
-      return res.status(409).json({
-        error: "IFCDC_EDUCATION_CENTER_ENABLED is disabled",
-        ...educationCenterStatusPayload(),
-      });
-    }
-    res.json(await educationDashboard());
+    res.json(await educationDashboard(req.hqUser?.role ?? "client"));
   } catch (error) {
-    console.error("GET /education/dashboard", error);
-    res.status(500).json({ error: "Education dashboard unavailable" });
+    mapEducationError(res, error);
   }
 });
 
-router.get("/students", async (req, res) => {
-  const role = req.hqUser?.role ?? "client";
-  res.json(await listStudentsForRole(role));
+router.get("/students", requireHQPermission("hq.education.student_records"), async (req, res) => {
+  res.json(await listStudentsForRole(req.hqUser?.role ?? "client"));
 });
 
-router.post("/attendance", async (req, res) => {
-  const { student_id, program_id, session_date, clock_hours } = req.body ?? {};
-  if (!student_id || !program_id || !session_date) {
-    return res.status(400).json({ error: "student_id, program_id, session_date required" });
+router.get("/export/students", requireHQPermission("hq.education.student_records"), async (req, res) => {
+  res.json(await exportStudentsForRole(req.hqUser?.role ?? "client"));
+});
+
+router.post("/attendance", requireHQPermission("hq.education.faculty", "hq.education.student_records"), async (req, res) => {
+  try {
+    const { student_id, program_id, session_date, clock_hours } = req.body ?? {};
+    if (!student_id || !program_id || !session_date) {
+      return res.status(400).json({ error: "student_id, program_id, session_date required" });
+    }
+    res.status(201).json(await recordAttendance({
+      student_id: String(student_id),
+      program_id: String(program_id),
+      session_date: String(session_date),
+      clock_hours: Number(clock_hours) || 0,
+    }));
+  } catch (error) {
+    mapEducationError(res, error);
   }
-  res.status(201).json(await recordAttendance({
-    student_id: String(student_id),
-    program_id: String(program_id),
-    session_date: String(session_date),
-    clock_hours: Number(clock_hours) || 0,
-  }));
 });
 
-router.post("/exams", async (req, res) => {
-  const { student_id, program_id, title, score } = req.body ?? {};
-  if (!student_id || !program_id || !title) return res.status(400).json({ error: "student_id, program_id, title required" });
-  res.status(201).json(await recordExam({
-    student_id: String(student_id),
-    program_id: String(program_id),
-    title: String(title),
-    score: Number(score) || 0,
-  }));
+router.post("/exams", requireHQPermission("hq.education.faculty", "hq.education.student_records"), async (req, res) => {
+  try {
+    const { student_id, program_id, title, score } = req.body ?? {};
+    if (!student_id || !program_id || !title) return res.status(400).json({ error: "student_id, program_id, title required" });
+    res.status(201).json(await recordExam({
+      student_id: String(student_id),
+      program_id: String(program_id),
+      title: String(title),
+      score: Number(score) || 0,
+    }));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
 });
 
-router.post("/sis-notes", async (req, res) => {
-  const studentId = String(req.body?.student_id ?? "");
-  const note = String(req.body?.note ?? "").trim();
-  if (!studentId || !note) return res.status(400).json({ error: "student_id and note required" });
-  res.status(201).json(await addSisNote(studentId, note));
+router.post("/sis-notes", requireHQPermission("hq.education.student_records"), async (req, res) => {
+  try {
+    const studentId = String(req.body?.student_id ?? "");
+    const note = String(req.body?.note ?? "").trim();
+    if (!studentId || !note) return res.status(400).json({ error: "student_id and note required" });
+    res.status(201).json(await addSisNote(studentId, note));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
 });
 
-router.post("/lms-progress", async (req, res) => {
-  res.json(await lmsProgress(String(req.body?.student_id), String(req.body?.course_id), Number(req.body?.progress_pct) || 0));
+router.post("/lms-progress", requireHQPermission("hq.education.faculty"), async (req, res) => {
+  try {
+    res.json(await lmsProgress(String(req.body?.student_id), String(req.body?.course_id), Number(req.body?.progress_pct) || 0));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
 });
 
-router.post("/placements", async (req, res) => {
-  res.status(201).json(await addPlacement({
-    student_id: String(req.body?.student_id),
-    kind: String(req.body?.kind ?? "apprenticeship"),
-    employer_note: String(req.body?.employer_note ?? "Unknown"),
-  }));
+router.post("/placements", requireHQPermission("hq.education.admissions"), async (req, res) => {
+  try {
+    res.status(201).json(await addPlacement({
+      student_id: String(req.body?.student_id),
+      kind: String(req.body?.kind ?? "apprenticeship"),
+      employer_note: String(req.body?.employer_note ?? "Unknown"),
+    }));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
 });
 
 router.post("/public-enrollment", async (_req, res) => {
@@ -99,25 +141,25 @@ router.post("/public-enrollment", async (_req, res) => {
   res.status(409).json(result);
 });
 
-router.post("/tuition/collect", async (req, res) => {
+router.post("/tuition/collect", requireHQPermission("hq.education.finance"), async (req, res) => {
   const result = await attemptCollectTuition(String(req.body?.student_id ?? "SYN-000"), Number(req.body?.amount_cents) || 0);
   res.status(409).json(result);
 });
 
-router.post("/transcripts/official", async (req, res) => {
+router.post("/transcripts/official", requireHQPermission("hq.education.student_records"), async (req, res) => {
   const result = await attemptOfficialTranscript(String(req.body?.student_id ?? ""));
   res.status(409).json(result);
 });
 
-router.post("/credentials/issue", async (_req, res) => {
+router.post("/credentials/issue", requireHQPermission("hq.education.admin"), async (_req, res) => {
   res.status(409).json(await attemptIssueCredential());
 });
 
-router.post("/copy/state-approved", async (_req, res) => {
+router.post("/copy/state-approved", requireHQPermission("hq.education.compliance"), async (_req, res) => {
   res.status(409).json(await attemptStateApprovedCopy());
 });
 
-router.get("/grants", async (_req, res) => {
+router.get("/grants", requireHQPermission("hq.education.finance"), async (_req, res) => {
   res.json(await buildEducationFundingFramework());
 });
 
@@ -125,12 +167,34 @@ router.get("/aura", async (req, res) => {
   res.json(await buildEducationAuraIntelligence(String(req.query.q ?? "education")));
 });
 
+router.post("/approvals", requireHQPermission("hq.education.approve"), async (req, res) => {
+  const result = await authorizeProgramApproval({
+    school_id: String(req.body?.school_id ?? ""),
+    campus_id: String(req.body?.campus_id ?? ""),
+    program_id: String(req.body?.program_id ?? ""),
+    official_evidence: String(req.body?.official_evidence ?? ""),
+    verification_date: String(req.body?.verification_date ?? ""),
+    expiration_date: String(req.body?.expiration_date ?? ""),
+    role: req.hqUser?.role ?? "",
+  });
+  if (!result.ok) return res.status(403).json(result);
+  res.json(result);
+});
+
 router.post("/backup", requireHQPermission("hq.education.approve"), async (_req, res) => {
-  res.json(await isolatedBackup());
+  try {
+    res.json(await isolatedBackup());
+  } catch (error) {
+    mapEducationError(res, error);
+  }
 });
 
 router.post("/backup/restore", requireHQPermission("hq.education.approve"), async (req, res) => {
-  res.json(await isolatedRestore(String(req.body?.file ?? "")));
+  try {
+    res.json(await isolatedRestore(String(req.body?.file ?? req.body?.filename ?? "")));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
 });
 
 router.post("/flags/:key", requireHQPermission("hq.education.approve"), async (req, res) => {

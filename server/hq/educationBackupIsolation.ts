@@ -1,13 +1,17 @@
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import sqlite3 from "sqlite3";
+import { open, type Database } from "sqlite";
+import { getDbPath, getDataDir } from "../config/dataPaths";
 import { getDb } from "../db";
-import { getDataDir } from "../config/dataPaths";
 import { ensureEducationTables } from "./educationSchema";
 
-const TABLES = [
+export const EDUCATION_BACKUP_TABLES = [
   "hq_edu_schools",
   "hq_edu_campuses",
   "hq_edu_programs",
+  "hq_edu_program_approvals",
   "hq_edu_activation_flags",
   "hq_edu_students",
   "hq_edu_applications",
@@ -29,7 +33,10 @@ const TABLES = [
   "hq_edu_inventory",
   "hq_edu_placements",
   "hq_edu_audit",
-];
+] as const;
+
+const BACKUP_NAME = /^edu-\d{4}-\d{2}-\d{2}T[\d-]+Z\.json$/;
+const IDENT = /^[a-z][a-z0-9_]*$/i;
 
 export function educationBackupDir(): string {
   const dir = path.join(getDataDir(), "education-isolated-backups");
@@ -37,46 +44,154 @@ export function educationBackupDir(): string {
   return dir;
 }
 
-export async function exportEducationIsolatedBackup(): Promise<{ file: string; tables: number; rows: number }> {
+export function educationRecoveryDir(): string {
+  const dir = path.join(getDataDir(), "education-isolated-recovery");
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function assertInside(dir: string, candidate: string): string {
+  const root = fs.realpathSync(dir);
+  const resolved = path.resolve(candidate);
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+    throw new Error("Path is outside the approved education backup directory.");
+  }
+  return resolved;
+}
+
+export function resolveApprovedBackupFile(nameOrPath: string): string {
+  const base = path.basename(String(nameOrPath ?? ""));
+  if (!BACKUP_NAME.test(base)) {
+    throw new Error("Invalid education backup filename.");
+  }
+  const full = path.resolve(educationBackupDir(), base);
+  return assertInside(educationBackupDir(), full);
+}
+
+function safeIdent(name: string): string {
+  if (!IDENT.test(name) || !(EDUCATION_BACKUP_TABLES as readonly string[]).includes(name)) {
+    throw new Error("Unrestricted SQL identifier rejected.");
+  }
+  return name;
+}
+
+function sha256(payload: string): string {
+  return crypto.createHash("sha256").update(payload).digest("hex");
+}
+
+async function columnNames(db: Database, table: string): Promise<Set<string>> {
+  const info = (await db.all(`PRAGMA table_info(${safeIdent(table)})`)) as Array<{ name: string }>;
+  return new Set(info.map((c) => c.name).filter((n) => IDENT.test(n)));
+}
+
+export async function exportEducationIsolatedBackup(): Promise<{
+  file: string;
+  tables: number;
+  rows: number;
+  sha256: string;
+}> {
   await ensureEducationTables();
   const db = await getDb();
   const dump: Record<string, unknown[]> = {};
   let rows = 0;
-  for (const table of TABLES) {
-    const data = (await db.all(`SELECT * FROM ${table}`)) as unknown[];
+  for (const table of EDUCATION_BACKUP_TABLES) {
+    const data = (await db.all(`SELECT * FROM ${safeIdent(table)}`)) as unknown[];
     dump[table] = data;
     rows += data.length;
   }
-  const file = path.join(educationBackupDir(), `edu-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
-  fs.writeFileSync(file, JSON.stringify({ watermark: "PROPOSED — NOT APPROVED", dump }, null, 2));
-  return { file, tables: TABLES.length, rows };
+  const dumpJson = JSON.stringify(dump);
+  const digest = sha256(dumpJson);
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const file = path.join(educationBackupDir(), `edu-${stamp}.json`);
+  assertInside(educationBackupDir(), file);
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ watermark: "PROPOSED — NOT APPROVED", sha256: digest, dump }, null, 2),
+  );
+  return { file, tables: EDUCATION_BACKUP_TABLES.length, rows, sha256: digest };
 }
 
-export async function restoreEducationIsolatedBackup(filePath: string): Promise<{ restored: number }> {
-  if (!fs.existsSync(filePath)) throw new Error("Isolated education backup not found");
-  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as { dump: Record<string, Array<Record<string, unknown>>> };
-  await ensureEducationTables();
-  const db = await getDb();
+export type RestoredExact = {
+  students: Array<{ id: string; student_code: string; program_id: string | null }>;
+  enrollments: Array<{ student_id: string; program_id: string }>;
+  audit: Array<{ id: string; action: string; detail: string }>;
+  attendance: Array<{ student_id: string; program_id: string; session_date: string; clock_hours: number }>;
+};
+
+export async function restoreEducationIsolatedBackup(filePath: string): Promise<{
+  restored: number;
+  recoveryDb: string;
+  sha256: string;
+  productionDbUntouched: true;
+  exact: RestoredExact;
+}> {
+  const src = resolveApprovedBackupFile(filePath);
+  if (!fs.existsSync(src)) throw new Error("Isolated education backup not found");
+  const parsed = JSON.parse(fs.readFileSync(src, "utf8")) as {
+    dump?: Record<string, Array<Record<string, unknown>>>;
+    sha256?: string;
+  };
+  if (!parsed.dump || typeof parsed.dump !== "object") {
+    throw new Error("Backup schema invalid: missing dump.");
+  }
+  const dumpKeys = Object.keys(parsed.dump);
+  for (const key of dumpKeys) {
+    if (!(EDUCATION_BACKUP_TABLES as readonly string[]).includes(key)) {
+      throw new Error(`Backup schema invalid: unexpected table ${key}.`);
+    }
+  }
+  const dumpJson = JSON.stringify(parsed.dump);
+  const digest = sha256(dumpJson);
+  if (parsed.sha256 && parsed.sha256 !== digest) {
+    throw new Error("Backup checksum mismatch.");
+  }
+
+  const recoveryName = `recovery-${path.basename(src, ".json")}.sqlite`;
+  const recoveryDb = path.resolve(educationRecoveryDir(), recoveryName);
+  assertInside(educationRecoveryDir(), recoveryDb);
+  if (path.resolve(recoveryDb) === path.resolve(getDbPath())) {
+    throw new Error("Restore refused: recovery path matches production DB.");
+  }
+  if (fs.existsSync(recoveryDb)) fs.unlinkSync(recoveryDb);
+
+  const rec = await open({ filename: recoveryDb, driver: sqlite3.Database });
   let restored = 0;
-  await db.exec("BEGIN");
   try {
-    for (const table of TABLES) {
-      await db.exec(`DELETE FROM ${table}`);
+    await ensureEducationTables(rec);
+    for (const table of EDUCATION_BACKUP_TABLES) {
+      const allowed = await columnNames(rec, table);
       const records = parsed.dump[table] ?? [];
-      for (const rec of records) {
-        const cols = Object.keys(rec);
+      for (const recRow of records) {
+        const cols = Object.keys(recRow).filter((c) => allowed.has(c) && IDENT.test(c));
+        if (!cols.length) continue;
         const placeholders = cols.map(() => "?").join(",");
-        await db.run(
-          `INSERT INTO ${table} (${cols.join(",")}) VALUES (${placeholders})`,
-          ...cols.map((c) => rec[c]),
+        await rec.run(
+          `INSERT INTO ${safeIdent(table)} (${cols.join(",")}) VALUES (${placeholders})`,
+          ...cols.map((c) => recRow[c]),
         );
         restored += 1;
       }
     }
-    await db.exec("COMMIT");
-  } catch (err) {
-    await db.exec("ROLLBACK");
-    throw err;
+    const students = (await rec.all(
+      "SELECT id, student_code, program_id FROM hq_edu_students ORDER BY student_code",
+    )) as RestoredExact["students"];
+    const enrollments = (await rec.all(
+      "SELECT student_id, program_id FROM hq_edu_enrollments ORDER BY student_id, program_id",
+    )) as RestoredExact["enrollments"];
+    const audit = (await rec.all(
+      "SELECT id, action, detail FROM hq_edu_audit ORDER BY created_at, id",
+    )) as RestoredExact["audit"];
+    const attendance = (await rec.all(
+      "SELECT student_id, program_id, session_date, clock_hours FROM hq_edu_attendance ORDER BY session_date, student_id",
+    )) as RestoredExact["attendance"];
+    return {
+      restored,
+      recoveryDb,
+      sha256: digest,
+      productionDbUntouched: true,
+      exact: { students, enrollments, audit, attendance },
+    };
+  } finally {
+    await rec.close();
   }
-  return { restored };
 }

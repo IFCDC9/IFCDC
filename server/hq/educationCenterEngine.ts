@@ -23,28 +23,46 @@ import {
 import { buildEducationFundingFramework } from "./educationGrantFramework";
 import { buildEducationAuraIntelligence } from "./educationAuraIntelligence";
 import { exportEducationIsolatedBackup, restoreEducationIsolatedBackup } from "./educationBackupIsolation";
+import { approvalIsolationSnapshot } from "./educationApprovals";
+import {
+  assertValidSisWrite,
+  canExportStudentRecords,
+  canReadEducationCompliance,
+  canReadEducationFinance,
+  canReadStudentRecords,
+  canWriteFacultyRecords,
+} from "./educationSisSecurity";
 
-export async function educationDashboard() {
+export async function educationDashboard(role = "founder") {
   await ensureEducationTables();
   const db = await getDb();
   const schools = await db.all("SELECT * FROM hq_edu_schools");
   const campuses = await db.all("SELECT * FROM hq_edu_campuses");
   const programs = await db.all("SELECT * FROM hq_edu_programs");
-  const students = await db.all("SELECT * FROM hq_edu_students WHERE synthetic = 1");
-  const faculty = await db.all("SELECT * FROM hq_edu_faculty");
-  const compliance = await db.all("SELECT * FROM hq_edu_compliance_items");
+  const students = canReadStudentRecords(role)
+    ? await db.all("SELECT * FROM hq_edu_students WHERE synthetic = 1")
+    : [];
+  const faculty = canWriteFacultyRecords(role) || canReadStudentRecords(role)
+    ? await db.all("SELECT * FROM hq_edu_faculty")
+    : [];
+  const compliance = canReadEducationCompliance(role) ? await db.all("SELECT * FROM hq_edu_compliance_items") : [];
   const accreditation = await db.all("SELECT * FROM hq_edu_accreditation");
-  const attendance = await db.all("SELECT student_id, SUM(clock_hours) as hours FROM hq_edu_attendance GROUP BY student_id");
-  const exams = await db.all("SELECT * FROM hq_edu_exams");
-  const scholarships = await db.all("SELECT * FROM hq_edu_scholarships");
+  const attendance = canReadStudentRecords(role)
+    ? await db.all("SELECT student_id, SUM(clock_hours) as hours FROM hq_edu_attendance GROUP BY student_id")
+    : [];
+  const exams = canReadStudentRecords(role) ? await db.all("SELECT * FROM hq_edu_exams") : [];
+  const scholarships = canReadEducationFinance(role) ? await db.all("SELECT * FROM hq_edu_scholarships") : [];
   const inventory = await db.all("SELECT * FROM hq_edu_inventory");
   const placements = await db.all("SELECT * FROM hq_edu_placements");
   const lms = await db.all("SELECT * FROM hq_edu_lms_courses");
   const curriculum = await db.all("SELECT * FROM hq_edu_curriculum_units");
   const schedules = await db.all("SELECT * FROM hq_edu_schedules");
   const gates = await evaluateActivationGates();
-  const funding = await buildEducationFundingFramework();
+  const funding = canReadEducationFinance(role)
+    ? await buildEducationFundingFramework()
+    : { redacted: true, restrictedIsNotPayroll: "Restricted award funds are not unrestricted HQ payroll." };
   const aura = await buildEducationAuraIntelligence();
+  const approvals = await approvalIsolationSnapshot();
 
   return {
     ...educationCenterStatusPayload(),
@@ -73,6 +91,7 @@ export async function educationDashboard() {
     schedules,
     gates,
     funding,
+    approvals,
     aura,
     barbersReadOnly: BARBERS_APP_EDUCATIONAL_LABEL,
     modules: [
@@ -101,16 +120,24 @@ export async function educationDashboard() {
 
 export async function listStudentsForRole(role: string) {
   await ensureEducationTables();
-  if (role === "barber" || role === "client" || role === "donor" || role === "volunteer") {
-    return { students: [] as unknown[], leaked: false, reason: "RBAC: public Barbers/client roles cannot read SIS" };
+  if (!canReadStudentRecords(role)) {
+    return { students: [] as unknown[], leaked: false, reason: "RBAC: role cannot read student records" };
   }
   const db = await getDb();
-  const students = await db.all("SELECT * FROM hq_edu_students WHERE public_visible = 0");
+  const students = await db.all("SELECT * FROM hq_edu_students WHERE public_visible = 0 AND synthetic = 1");
   return { students, leaked: false, watermark: EDUCATION_WATERMARK };
+}
+
+export async function exportStudentsForRole(role: string) {
+  if (!canExportStudentRecords(role)) {
+    return { ok: false as const, students: [] as unknown[], leaked: false };
+  }
+  return { ok: true as const, ...(await listStudentsForRole(role)) };
 }
 
 export async function recordAttendance(input: { student_id: string; program_id: string; session_date: string; clock_hours: number }) {
   await ensureEducationTables();
+  await assertValidSisWrite({ ...input, kind: "attendance" });
   const db = await getDb();
   const id = educationId();
   await db.run(
@@ -128,6 +155,7 @@ export async function recordAttendance(input: { student_id: string; program_id: 
 
 export async function recordExam(input: { student_id: string; program_id: string; title: string; score: number }) {
   await ensureEducationTables();
+  await assertValidSisWrite({ ...input, kind: "exam" });
   const db = await getDb();
   const id = educationId();
   await db.run(
@@ -145,6 +173,7 @@ export async function recordExam(input: { student_id: string; program_id: string
 
 export async function addSisNote(studentId: string, note: string) {
   await ensureEducationTables();
+  await assertValidSisWrite({ student_id: studentId, program_id: "", kind: "note" });
   const db = await getDb();
   const id = educationId();
   await db.run(
@@ -160,6 +189,13 @@ export async function addSisNote(studentId: string, note: string) {
 export async function lmsProgress(studentId: string, courseId: string, progressPct: number) {
   await ensureEducationTables();
   const db = await getDb();
+  const course = await db.get<{ program_id: string }>("SELECT program_id FROM hq_edu_lms_courses WHERE id = ?", courseId);
+  await assertValidSisWrite({
+    student_id: studentId,
+    program_id: course?.program_id ?? "",
+    progress_pct: progressPct,
+    kind: "progress",
+  });
   const id = educationId();
   await db.run(
     `INSERT INTO hq_edu_lms_progress (id, student_id, course_id, progress_pct, updated_at) VALUES (?, ?, ?, ?, ?)`,
@@ -174,6 +210,7 @@ export async function lmsProgress(studentId: string, courseId: string, progressP
 
 export async function addPlacement(input: { student_id: string; kind: string; employer_note: string }) {
   await ensureEducationTables();
+  await assertValidSisWrite({ student_id: input.student_id, program_id: "", kind: "placement" });
   const db = await getDb();
   const id = educationId();
   await db.run(
@@ -257,7 +294,12 @@ export async function setEducationFlag(opts: {
     new Date().toISOString(),
     opts.flag,
   );
-  return { ok: true as const, flags: await evaluateActivationGates() };
+  return {
+    ok: true as const,
+    flags: await evaluateActivationGates(),
+    doesNotApproveSchools: true,
+    note: "Global activation flags do not approve Technology, Barbering, or Cosmetology. Approvals are school + campus + program only.",
+  };
 }
 
 export async function isolatedBackup() {

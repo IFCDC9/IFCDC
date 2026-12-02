@@ -1,4 +1,7 @@
 import { getDb } from "../db";
+import { isEducationCenterEnabled } from "./educationFlag";
+import { canReadStudentRecords } from "./educationSisSecurity";
+import { hasPermission } from "./enterpriseRoles";
 
 export interface HqSearchResult {
   module: string;
@@ -8,7 +11,53 @@ export interface HqSearchResult {
   path: string;
 }
 
-export async function searchHqModules(query: string, limit = 20): Promise<HqSearchResult[]> {
+export async function searchEducationForViewer(
+  db: { all: (sql: string, ...params: unknown[]) => Promise<unknown[]> },
+  like: string,
+  viewer?: { role?: string } | null,
+): Promise<HqSearchResult[]> {
+  const results: HqSearchResult[] = [];
+  const role = viewer?.role ?? "";
+  const maySeeEducation = isEducationCenterEnabled() && hasPermission(role, "hq.education");
+  if (maySeeEducation) {
+    const edu = (await db.all(
+      "SELECT id, name, slug FROM hq_edu_schools WHERE name LIKE ? OR slug LIKE ? LIMIT 4",
+      like,
+      like,
+    )) as Array<{ id: string; name: string; slug: string }>;
+    for (const s of edu) {
+      results.push({
+        module: "education",
+        id: s.id,
+        title: s.name,
+        subtitle: "PROPOSED — NOT APPROVED",
+        path: "/hq/education",
+      });
+    }
+  }
+  if (maySeeEducation && canReadStudentRecords(role)) {
+    const students = (await db.all(
+      "SELECT id, student_code FROM hq_edu_students WHERE synthetic = 1 AND student_code LIKE ? LIMIT 4",
+      like,
+    )) as Array<{ id: string; student_code: string }>;
+    for (const s of students) {
+      results.push({
+        module: "education_sis",
+        id: s.id,
+        title: s.student_code,
+        subtitle: "synthetic student record",
+        path: "/hq/education",
+      });
+    }
+  }
+  return results;
+}
+
+export async function searchHqModules(
+  query: string,
+  limit = 20,
+  viewer?: { role?: string } | null,
+): Promise<HqSearchResult[]> {
   const q = query.trim();
   if (!q || q.length < 2) return [];
 
@@ -53,20 +102,7 @@ export async function searchHqModules(query: string, limit = 20): Promise<HqSear
   }
 
   try {
-    const edu = await db.all(
-      "SELECT id, name, slug FROM hq_edu_schools WHERE name LIKE ? OR slug LIKE ? LIMIT 4",
-      like,
-      like,
-    );
-    for (const s of edu as { id: string; name: string; slug: string }[]) {
-      results.push({
-        module: "education",
-        id: s.id,
-        title: s.name,
-        subtitle: "PROPOSED — NOT APPROVED",
-        path: "/hq/education",
-      });
-    }
+    results.push(...(await searchEducationForViewer(db, like, viewer)));
   } catch {
     /* education tables optional until migration */
   }

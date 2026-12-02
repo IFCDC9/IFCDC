@@ -138,6 +138,8 @@ const EducationWorkforcePage: React.FC = () => {
                   <li>NJ Entity ID {String(identity.njEntityId ?? "0400724318")}</li>
                   <li>Formed {String(identity.formed ?? "2015-02-13")}</li>
                   <li>EIN {String(identity.ein ?? "47-3125994")}</li>
+                  <li>NJ 2027 annual report filed 2026-12-02 (Founder-verified)</li>
+                  <li>BRC: UNVERIFIED · standing certificate: UNVERIFIED · SAM: UNVERIFIED</li>
                   <li>Second corp/EIN: forbidden</li>
                 </ul>
               </HqPanel>

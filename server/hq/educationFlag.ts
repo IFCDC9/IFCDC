@@ -22,5 +22,10 @@ export function educationCenterStatusPayload() {
     ein: "47-3125994",
     secondCorporation: false,
     secondEin: false,
+    njAnnualReport2027Filed: true,
+    njAnnualReport2027FilingDate: "2026-12-02",
+    brc: "UNVERIFIED",
+    corporateStanding: "UNVERIFIED",
+    sam: "UNVERIFIED",
   };
 }
