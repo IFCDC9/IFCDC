@@ -95,6 +95,8 @@ export async function initializeHqModules(founder: FounderSeedConfig): Promise<v
   await ensureAutonomousOperationsTables();
   const { ensureAuraExecutiveTaskTables } = await import("../hq/auraExecutiveTaskSchema");
   await ensureAuraExecutiveTaskTables();
+  const { ensureEducationTables } = await import("../hq/educationSchema");
+  await ensureEducationTables();
   const { startAuraExecutiveTaskScheduler } = await import("../hq/auraExecutiveTaskScheduler");
   startAuraExecutiveTaskScheduler();
   const { maybeRepairEvidenceOnBoot } = await import("../hq/auraExecutiveTaskEvidenceRepair");

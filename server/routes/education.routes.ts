@@ -1,0 +1,233 @@
+import type { NextFunction, Request, Response } from "express";
+import { Router } from "express";
+import { hqAuthRequired, requireHQModule, requireHQPermission } from "../middleware/hqAuth";
+import {
+  educationCenterStatusPayload,
+  isEducationCenterEnabled,
+  isEducationFounderPreviewActor,
+} from "../hq/educationFlag";
+import {
+  addPlacement,
+  addSisNote,
+  attemptCollectTuition,
+  attemptIssueCredential,
+  attemptOfficialTranscript,
+  attemptPublicEnrollment,
+  attemptStateApprovedCopy,
+  educationDashboard,
+  exportStudentsForRole,
+  isolatedBackup,
+  isolatedRestore,
+  listStudentsForRole,
+  lmsProgress,
+  recordAttendance,
+  recordExam,
+  setEducationFlag,
+} from "../hq/educationCenterEngine";
+import { buildEducationFundingFramework } from "../hq/educationGrantFramework";
+import { buildEducationAuraIntelligence } from "../hq/educationAuraIntelligence";
+import { authorizeProgramApproval } from "../hq/educationApprovals";
+import type { EducationFlagKey } from "../hq/educationGates";
+import { EducationValidationError } from "../hq/educationSisSecurity";
+
+const router = Router();
+
+const FOUNDER_PREVIEW_GET_PATHS = new Set(["/dashboard", "/grants", "/aura"]);
+
+function requireEducationEnabled(req: Request, res: Response, next: NextFunction) {
+  if (isEducationCenterEnabled()) return next();
+  const founderPreviewGet =
+    isEducationFounderPreviewActor(req.hqUser?.role) &&
+    req.method === "GET" &&
+    FOUNDER_PREVIEW_GET_PATHS.has(req.path);
+  if (founderPreviewGet) return next();
+  return res.status(404).json({
+    error: "Not found",
+    code: "education_center_disabled",
+    flag: "IFCDC_EDUCATION_CENTER_ENABLED",
+  });
+}
+
+function mapEducationError(res: Response, error: unknown) {
+  if (error instanceof EducationValidationError) {
+    return res.status(error.status).json({ error: error.message, code: error.code });
+  }
+  const message = error instanceof Error ? error.message : "Education request failed";
+  if (/Invalid education backup|outside the approved|checksum|schema invalid|Unrestricted SQL|Restore refused/i.test(message)) {
+    return res.status(400).json({ error: message });
+  }
+  console.error("education route", error);
+  return res.status(500).json({ error: "Education request failed" });
+}
+
+router.get("/status", hqAuthRequired, async (_req, res) => {
+  res.json(educationCenterStatusPayload());
+});
+
+router.use(hqAuthRequired, requireHQModule("education"), requireEducationEnabled);
+
+router.get("/dashboard", async (req, res) => {
+  try {
+    res.json(await educationDashboard(req.hqUser?.role ?? "client"));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.get("/students", requireHQPermission("hq.education.student_records"), async (req, res) => {
+  res.json(await listStudentsForRole(req.hqUser?.role ?? "client"));
+});
+
+router.get("/export/students", requireHQPermission("hq.education.student_records"), async (req, res) => {
+  res.json(await exportStudentsForRole(req.hqUser?.role ?? "client"));
+});
+
+router.post("/attendance", requireHQPermission("hq.education.faculty", "hq.education.student_records"), async (req, res) => {
+  try {
+    const { student_id, program_id, session_date, clock_hours } = req.body ?? {};
+    if (!student_id || !program_id || !session_date) {
+      return res.status(400).json({ error: "student_id, program_id, session_date required" });
+    }
+    res.status(201).json(await recordAttendance({
+      student_id: String(student_id),
+      program_id: String(program_id),
+      session_date: String(session_date),
+      clock_hours: Number(clock_hours) || 0,
+    }));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.post("/exams", requireHQPermission("hq.education.faculty", "hq.education.student_records"), async (req, res) => {
+  try {
+    const { student_id, program_id, title, score } = req.body ?? {};
+    if (!student_id || !program_id || !title) return res.status(400).json({ error: "student_id, program_id, title required" });
+    res.status(201).json(await recordExam({
+      student_id: String(student_id),
+      program_id: String(program_id),
+      title: String(title),
+      score: Number(score) || 0,
+    }));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.post("/sis-notes", requireHQPermission("hq.education.student_records"), async (req, res) => {
+  try {
+    const studentId = String(req.body?.student_id ?? "");
+    const note = String(req.body?.note ?? "").trim();
+    if (!studentId || !note) return res.status(400).json({ error: "student_id and note required" });
+    res.status(201).json(await addSisNote(studentId, note));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.post("/lms-progress", requireHQPermission("hq.education.faculty"), async (req, res) => {
+  try {
+    res.json(await lmsProgress(String(req.body?.student_id), String(req.body?.course_id), Number(req.body?.progress_pct) || 0));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.post("/placements", requireHQPermission("hq.education.admissions"), async (req, res) => {
+  try {
+    res.status(201).json(await addPlacement({
+      student_id: String(req.body?.student_id),
+      kind: String(req.body?.kind ?? "apprenticeship"),
+      employer_note: String(req.body?.employer_note ?? "Unknown"),
+    }));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+function programScopeFrom(body: Record<string, unknown> | undefined) {
+  return {
+    school_id: String(body?.school_id ?? ""),
+    campus_id: String(body?.campus_id ?? ""),
+    program_id: String(body?.program_id ?? ""),
+  };
+}
+
+router.post("/public-enrollment", async (req, res) => {
+  const result = await attemptPublicEnrollment(programScopeFrom(req.body));
+  res.status(409).json(result);
+});
+
+router.post("/tuition/collect", requireHQPermission("hq.education.finance"), async (req, res) => {
+  const result = await attemptCollectTuition(
+    String(req.body?.student_id ?? "SYN-000"),
+    Number(req.body?.amount_cents) || 0,
+    programScopeFrom(req.body),
+  );
+  res.status(409).json(result);
+});
+
+router.post("/transcripts/official", requireHQPermission("hq.education.student_records"), async (req, res) => {
+  const result = await attemptOfficialTranscript(String(req.body?.student_id ?? ""), programScopeFrom(req.body));
+  res.status(409).json(result);
+});
+
+router.post("/credentials/issue", requireHQPermission("hq.education.admin"), async (req, res) => {
+  res.status(409).json(await attemptIssueCredential(programScopeFrom(req.body)));
+});
+
+router.post("/copy/state-approved", requireHQPermission("hq.education.compliance"), async (req, res) => {
+  res.status(409).json(await attemptStateApprovedCopy(programScopeFrom(req.body)));
+});
+
+router.get("/grants", requireHQPermission("hq.education.finance"), async (_req, res) => {
+  res.json(await buildEducationFundingFramework());
+});
+
+router.get("/aura", async (req, res) => {
+  res.json(await buildEducationAuraIntelligence(String(req.query.q ?? "education"), { role: req.hqUser?.role ?? "" }));
+});
+
+router.post("/approvals", requireHQPermission("hq.education.approve"), async (req, res) => {
+  const result = await authorizeProgramApproval({
+    school_id: String(req.body?.school_id ?? ""),
+    campus_id: String(req.body?.campus_id ?? ""),
+    program_id: String(req.body?.program_id ?? ""),
+    official_evidence: String(req.body?.official_evidence ?? ""),
+    issuing_authority: String(req.body?.issuing_authority ?? ""),
+    license_or_certificate_id: String(req.body?.license_or_certificate_id ?? ""),
+    verification_date: String(req.body?.verification_date ?? ""),
+    expiration_date: String(req.body?.expiration_date ?? ""),
+    role: req.hqUser?.role ?? "",
+  });
+  if (!result.ok) return res.status(403).json(result);
+  res.json(result);
+});
+
+router.post("/backup", requireHQPermission("hq.education.approve"), async (_req, res) => {
+  try {
+    res.json(await isolatedBackup());
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.post("/backup/restore", requireHQPermission("hq.education.approve"), async (req, res) => {
+  try {
+    res.json(await isolatedRestore(String(req.body?.file ?? req.body?.filename ?? "")));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.post("/flags/:key", requireHQPermission("hq.education.approve"), async (req, res) => {
+  const result = await setEducationFlag({
+    flag: String(req.params.key) as EducationFlagKey,
+    enabled: Boolean(req.body?.enabled),
+    role: req.hqUser?.role ?? "",
+  });
+  if (!result.ok) return res.status(403).json(result);
+  res.json(result);
+});
+
+export default router;

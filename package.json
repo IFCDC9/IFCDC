@@ -23,6 +23,7 @@
     "test:aura-music-live-readiness": "node --import tsx --test script/hq-aura-music-status-map.test.ts script/hq-aura-music-lab-mastery.test.ts",
     "test:hq-notification-test-center": "node --import tsx --test --test-concurrency=1 script/hq-notification-test-center.test.ts",
     "test:grant-center-cfnj-foundant": "node --import tsx --test --test-concurrency=1 script/hq-cfnj-private-foundation.test.ts",
+    "test:hq-education-workforce-center": "node --import tsx --test --test-concurrency=1 script/hq-education-workforce-center.test.ts",
     "test:aura-executive-tasks": "node --import tsx --test --test-concurrency=1 script/hq-aura-executive-task-engine.test.ts",
     "build:client": "vite build",
     "people:readiness": "node script/people-phase3-readiness.mjs",

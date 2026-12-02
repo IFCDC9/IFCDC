@@ -15,6 +15,14 @@ export type Permission =
   | "hq.analytics" | "hq.notifications" | "hq.settings" | "hq.settings.manage" | "hq.documents"
   | "hq.intake" | "hq.intake.department" | "hq.intake.clinical"   | "hq.intake.medical"
   | "hq.ip"
+  | "hq.education"
+  | "hq.education.admin"
+  | "hq.education.faculty"
+  | "hq.education.admissions"
+  | "hq.education.finance"
+  | "hq.education.compliance"
+  | "hq.education.student_records"
+  | "hq.education.approve"
   | "app.barbers" | "app.music" | "app.radio" | "app.tapis"
   | "app.inclusive" | "app.swiftware" | "app.cryptocoin";
 
@@ -58,6 +66,7 @@ export const ROUTE_PERMISSIONS: Record<string, Permission> = {
   "/hq/grants": "hq.grants",
   "/hq/intake": "hq.intake",
   "/hq/intellectual-property": "hq.ip",
+  "/hq/education": "hq.education",
   "/hq/donations": "hq.donations",
   "/hq/programs": "hq.programs",
   "/hq/clients": "hq.clients",
