@@ -8,7 +8,7 @@
 
 Aura is an **AI operator**, not Founder. From the executive workspace she can:
 
-1. Search official feeds (Grants.gov Search2; ProPublica 990 identities).
+1. Search official feeds (Grants.gov Search2; ProPublica 990 identities). CFNJ public Find Grants rows live on the same Grant Center store when the private-foundation adapter is enabled (flag default off).
 2. Store research in the **same** Grant Center (not a second browser store).
 3. Summarize NJ vs Detroit vs shared-org rows, deadlines, missing documents, HR coverage.
 4. Seed a budget narrative with Unknown line items and open proposal drafts in Grant Center.
