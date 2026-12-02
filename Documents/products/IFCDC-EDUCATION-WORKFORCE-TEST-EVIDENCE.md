@@ -39,7 +39,12 @@ Command: `node --import tsx --test --test-concurrency=1 script/hq-education-work
 - `Documents/products/ifcdc-school/review-screenshots/education-center-mobile.png`
 - `Documents/products/ifcdc-school/review-screenshots/education-center-mobile-schools.png`
 
-**16/16 tests passed.**
+**16/16 tests passed** on `cc997cf`.
+
+**CI (PR #94, `cc997cf`):**
+- build pass: https://github.com/IFCDC9/IFCDC/actions/runs/46978714020/job/143813413648
+- grants-qa pass: https://github.com/IFCDC9/IFCDC/actions/runs/46978714020/job/143814344284
+- run: https://github.com/IFCDC9/IFCDC/actions/runs/46978714020
 
 **Remaining UNVERIFIED:** BRC, certified corporate standing, SAM. Three schools **PROPOSED — NOT APPROVED**. No PCS, ETPL, or Board school license.
 

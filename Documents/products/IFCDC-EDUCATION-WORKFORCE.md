@@ -63,7 +63,7 @@ Startup lines are **categories**. Official amounts cited where the rule states t
 
 ## Tests
 
-`script/hq-education-workforce-center.test.ts` — **16/16 passed** (isolated `.edu-isolated-testdb`). Covers AURA education RBAC, authentic regulatory evidence (placeholder “approved” rejected), school+campus+program indicators vs global flags, isolated backup checksums/schema/exact IDs, Grant Center read, SIS validation, mobile wrapping CSS, Barbers booking untouched.
+`script/hq-education-workforce-center.test.ts` — **16/16 passed** on `cc997cf` (isolated `.edu-isolated-testdb`). Covers AURA education RBAC, authentic regulatory evidence (placeholder “approved” rejected), school+campus+program indicators vs global flags, isolated backup checksums/schema/exact IDs, Grant Center read, SIS validation, mobile wrapping CSS, Barbers booking untouched. CI: [build](https://github.com/IFCDC9/IFCDC/actions/runs/46978714020/job/143813413648) pass, [grants-qa](https://github.com/IFCDC9/IFCDC/actions/runs/46978714020/job/143814344284) pass.
 
 Evidence: `Documents/products/IFCDC-EDUCATION-WORKFORCE-TEST-EVIDENCE.md`. Isolated walkthroughs on port **15194**.
 
