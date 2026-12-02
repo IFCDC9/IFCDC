@@ -47,7 +47,7 @@ export const TASK_TRANSITIONS: Record<ExecutiveTaskState, ExecutiveTaskState[]> 
   awaiting_dependency: ["queued", "running", "blocked", "cancelled", "failed"],
   blocked: ["queued", "paused", "cancelled", "failed"],
   retry_scheduled: ["queued", "running", "failed", "cancelled"],
-  completed: [],
+  completed: ["blocked"],
   failed: ["queued"],
   cancelled: [],
 };

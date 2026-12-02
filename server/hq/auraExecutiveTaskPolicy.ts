@@ -19,6 +19,11 @@ export function isAuraExecutiveTasksEnabled(): boolean {
   return v === "1" || v === "true" || v === "yes";
 }
 
+export function isAuraExecutiveEvidenceRepairEnabled(): boolean {
+  const v = (process.env.AURA_EXECUTIVE_EVIDENCE_REPAIR || "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
+
 export function isExecMailbox(email: string | null | undefined): boolean {
   return String(email || "").trim().toLowerCase() === EXEC_MAILBOX;
 }

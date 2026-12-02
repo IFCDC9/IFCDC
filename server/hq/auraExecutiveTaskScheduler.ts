@@ -69,7 +69,7 @@ async function cooperativePrioritySwitch(): Promise<void> {
   const tasks = await listTasks({ limit: 50 });
   const running = tasks.filter((t) => t.state === "running");
   const queuedP0 = tasks.find((t) => t.state === "queued" && t.priority === 0);
-  if (!queuedP0 || running.length < PILOT_CONCURRENCY) return;
+  if (!queuedP0 || running.length === 0) return;
   const victim = running.sort((a, b) => b.priority - a.priority)[0];
   if (victim && victim.priority > 0) {
     await requestPause(victim.id, { email: "system-scheduler" });

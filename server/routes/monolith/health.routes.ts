@@ -14,6 +14,7 @@ import {
 import { openAiConfigStatus } from "../../lib/openaiConfig";
 import { getEmailDeliveryStatus, resolveResendFromEmail } from "../../lib/notifications";
 import { headquartersMailReadiness } from "../../lib/transactionalEmail";
+import { isAuraExecutiveTasksEnabled } from "../../hq/auraExecutiveTaskPolicy";
 
 export function registerHealthRoutes(app: Express): void {
   app.get("/api/health", async (_req, res) => {
@@ -98,6 +99,11 @@ export function registerHealthRoutes(app: Express): void {
       builtAt: build.builtAt,
       environment: process.env.NODE_ENV ?? "development",
       port: Number(process.env.PORT) || 5000,
+      auraExecutiveTasks: {
+        enabled: isAuraExecutiveTasksEnabled(),
+        productionReady: false,
+        flag: "AURA_EXECUTIVE_TASKS_ENABLED",
+      },
       grantCenterQa: {
         envReady: qaEnv.ready,
         missingEnv: qaEnv.missing,

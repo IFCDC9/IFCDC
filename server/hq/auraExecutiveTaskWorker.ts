@@ -23,6 +23,8 @@ import { checkpointCompletedBoundary, transitionTask } from "./auraExecutiveTask
 import { reserveBudget, reconcileBudget } from "./auraExecutiveTaskBudget";
 import { requestFounderApproval } from "./auraExecutiveTaskApprovals";
 import { enqueueFounderNotification, shouldDedupeNotify } from "./auraExecutiveTaskNotifications";
+import { hqStepExecutors, EXECUTIVE_AI_RESERVE_CENTS, isExecutiveTaskAiEnabled } from "./auraExecutiveTaskExecutors";
+import { stepResultLacksEvidence } from "./auraExecutiveTaskHqIntel";
 
 export type StepExecutor = (step: TaskStep) => Promise<{
   result: unknown;
@@ -30,56 +32,12 @@ export type StepExecutor = (step: TaskStep) => Promise<{
   milestone?: string;
 }>;
 
-const defaultExecutors: Record<string, StepExecutor> = {
-  research: async (step) => ({
-    result: { kind: "research", note: "internal research only", payload: step.payloadJson },
-    costCents: 0,
-    milestone: "research_complete",
-  }),
-  assess: async (step) => ({
-    result: { kind: "assess", unknownPreserved: true, payload: step.payloadJson },
-    costCents: 0,
-    milestone: "assessment_complete",
-  }),
-  draft: async (step) => ({
-    result: { kind: "draft", founderApprovalRequired: true, payload: step.payloadJson },
-    costCents: 0,
-    milestone: "draft_complete",
-  }),
-  checkpoint: async () => ({ result: { kind: "checkpoint" }, costCents: 0, milestone: "checkpoint" }),
-  notify_founder: async (step) => ({
-    result: { kind: "notify_founder", queued: true, payload: step.payloadJson },
-    costCents: 0,
-    milestone: "founder_notified",
-  }),
-  await_approval: async (step) => ({
-    result: { kind: "await_approval", payload: step.payloadJson },
-    costCents: 0,
-    milestone: "awaiting_founder",
-  }),
-  grant_discover: async (step) => ({
-    result: { kind: "grant_discover", invented: false, payload: step.payloadJson },
-    costCents: 0,
-    milestone: "grants_discovered",
-  }),
-  grant_verify: async (step) => ({
-    result: { kind: "grant_verify", unknownStaysUnknown: true, payload: step.payloadJson },
-    costCents: 0,
-    milestone: "grants_verified",
-  }),
-  grant_package: async (step) => ({
-    result: { kind: "grant_package", submitted: false, payload: step.payloadJson },
-    costCents: 0,
-    milestone: "package_ready",
-  }),
-  reconcile_provider: async (step) => ({
-    result: { kind: "reconcile_provider", payload: step.payloadJson },
-    costCents: 0,
-    milestone: "provider_reconciled",
-  }),
-};
+export { stepResultLacksEvidence };
+
+const defaultExecutors: Record<string, StepExecutor> = { ...hqStepExecutors };
 
 let executors: Record<string, StepExecutor> = { ...defaultExecutors };
+let costEstimates: Record<string, number> = {};
 
 export function setExecutiveStepExecutors(next: Partial<Record<string, StepExecutor>> | null): void {
   executors = { ...defaultExecutors };
@@ -87,6 +45,19 @@ export function setExecutiveStepExecutors(next: Partial<Record<string, StepExecu
   for (const [key, value] of Object.entries(next)) {
     if (value) executors[key] = value;
   }
+}
+
+export function setExecutiveCostEstimates(next: Record<string, number> | null): void {
+  costEstimates = next ? { ...next } : {};
+}
+
+function estimatedCostCents(kind: string): number {
+  if (costEstimates[kind] != null) return costEstimates[kind];
+  if (!isExecutiveTaskAiEnabled()) return 0;
+  if (kind === "research" || kind === "assess" || kind === "draft" || kind === "grant_package") {
+    return EXECUTIVE_AI_RESERVE_CENTS;
+  }
+  return 0;
 }
 
 function backoffMs(attempt: number, retryAfterMs?: number): number {
@@ -166,23 +137,25 @@ async function executeClaim(
     }
     const reservation = await reserveBudget({
       taskId,
-      cents: 0,
+      cents: estimatedCostCents(step.kind),
       note: `step:${step.kind}`,
     });
-    if (!reservation.ok && reservation.reason !== "unknown_price") {
-      await transitionTask({ taskId, to: "blocked" });
-      await updateStepState({ stepId: step.id, state: "blocked", result: { budget: reservation.reason } });
-      if (!shouldDedupeNotify(`budget:${taskId}`, 60 * 60_000)) {
-        await enqueueFounderNotification({
-          eventId: `budget-exhausted:${taskId}`,
-          taskId,
-          channel: "email",
-          body: "An executive assignment is blocked because the AURA usage budget is exhausted. Open Command Center.",
-          critical: true,
-        });
+    if (!reservation.ok) {
+      if (reservation.reason !== "unknown_price") {
+        await transitionTask({ taskId, to: "blocked" });
+        await updateStepState({ stepId: step.id, state: "blocked", result: { budget: reservation.reason } });
+        if (!shouldDedupeNotify(`budget:${taskId}`, 60 * 60_000)) {
+          await enqueueFounderNotification({
+            eventId: `budget-exhausted:${taskId}`,
+            taskId,
+            channel: "email",
+            body: "An executive assignment is blocked because the AURA usage budget is exhausted. Open Command Center.",
+            critical: true,
+          });
+        }
+        await releaseLease(leaseId, fencingToken);
+        return "blocked";
       }
-      await releaseLease(leaseId, fencingToken);
-      return "blocked";
     }
     const exec = executors[step.kind] || defaultExecutors.research;
     const output = await exec(step);
@@ -198,10 +171,28 @@ async function executeClaim(
       await releaseLease(leaseId, fencingToken);
       return "blocked";
     }
+    const mergedResult = { ...((output.result as object) || {}), milestone: output.milestone, costCents: output.costCents ?? 0 };
+    if (stepResultLacksEvidence(step.kind, mergedResult)) {
+      await updateStepState({
+        stepId: step.id,
+        state: "blocked",
+        result: { ...mergedResult, empty_evidence: true, blocked_reason: (mergedResult as { blocked_reason?: string }).blocked_reason || "evidence_insufficient" },
+      });
+      await transitionTask({ taskId, to: "blocked" });
+      await appendEvent(taskId, "evidence_insufficient", { stepId: step.id, kind: step.kind });
+      await enqueueFounderNotification({
+        eventId: `task-empty-evidence:${taskId}`,
+        taskId,
+        channel: "email",
+        body: "An AURA executive assignment is blocked without durable evidence. Open Command Center.",
+      });
+      await releaseLease(leaseId, fencingToken);
+      return "blocked";
+    }
     await updateStepState({
       stepId: step.id,
       state: "completed",
-      result: { ...((output.result as object) || {}), milestone: output.milestone },
+      result: mergedResult,
     });
     await checkpointCompletedBoundary({
       taskId,
@@ -221,13 +212,32 @@ async function executeClaim(
     const steps = await listSteps(taskId);
     const remaining = steps.filter((s) => s.state !== "completed" && s.state !== "cancelled");
     if (remaining.length === 0) {
-      await transitionTask({ taskId, to: "completed" });
-      await enqueueFounderNotification({
-        eventId: `task-complete:${taskId}`,
-        taskId,
-        channel: "email",
-        body: "An AURA executive assignment completed. Open Command Center for the report.",
+      const emptyEvidence = steps.some((s) => {
+        if (!s.resultJson) return stepResultLacksEvidence(s.kind, null);
+        try {
+          return stepResultLacksEvidence(s.kind, JSON.parse(s.resultJson));
+        } catch {
+          return true;
+        }
       });
+      if (emptyEvidence) {
+        await transitionTask({ taskId, to: "blocked" });
+        await appendEvent(taskId, "empty_evidence", { reason: "completed_steps_without_grant_center_or_research_evidence" });
+        await enqueueFounderNotification({
+          eventId: `task-empty-evidence:${taskId}`,
+          taskId,
+          channel: "email",
+          body: "An AURA executive assignment finished steps without durable evidence. It is blocked, not completed. Open Command Center.",
+        });
+      } else {
+        await transitionTask({ taskId, to: "completed" });
+        await enqueueFounderNotification({
+          eventId: `task-complete:${taskId}`,
+          taskId,
+          channel: "email",
+          body: "An AURA executive assignment completed. Open Command Center for the report.",
+        });
+      }
     }
     await releaseLease(leaseId, fencingToken);
     return "completed";

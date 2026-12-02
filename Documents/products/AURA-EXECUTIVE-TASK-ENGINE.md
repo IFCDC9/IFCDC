@@ -40,7 +40,17 @@ Illegal transitions are rejected. Persist before ACK.
 
 ## Grants first
 
-Discover/dedupe/verify from Grant Center records. Unknown stays Unknown. Restricted payroll ≠ unrestricted. **No SAM.gov auto probes, no key rotation, no throttle bypass. No autonomous submissions or funder contact.**
+Discover/dedupe/verify from Grant Center records on the same SQLite file as HQ (`IFCDC_DATA_DIR/ifcdc.db`, Render `/opt/render/project/src/data`). The Command Center SELECT is schema-aware (`pragma_table_info`) so invented column names cannot empty the board.
+
+**Not verified as Grant Center rows:** executive briefing `pipelineValue` is `SUM(grant_applications.amount_requested)` for draft/submitted/under_review. Brain v1 grants briefing also concatenates local **fixtures** (not live awards). Do not treat a $1.5M briefing figure as `grant_opportunities` evidence.
+
+Unknown stays Unknown. Restricted payroll ≠ unrestricted. **No SAM.gov auto probes, no key rotation, no throttle bypass. No autonomous submissions or funder contact.**
+
+Executors load **actual** `grant_opportunities` rows (pragma_table_info), Detroit `detroit_workspace_records`, Grant Writer sections, org memory, and labeled briefings. Missing/nonexistent IDs, empty Detroit tables, short drafts, `dev_seed` / Brain fixtures, and fabricated IDs **block** — they do not complete.
+
+Default path is deterministic DB work: `costCents: 0` with `unmetered: true` / `no_ai_call: true`. Optional AURA (`AURA_EXECUTIVE_TASK_AI=1`) reserves **before** the call ($2/day, $60/30d) and caps tokens. Isolated tests ≠ production operational readiness.
+
+Evidence repair (`AURA_EXECUTIVE_EVIDENCE_REPAIR=1` boot-once, or Founder `POST .../repair-evidence`) appends `evidence_insufficient` events and may mark **blocked**. It does not DELETE audit history or claim empty completions as success.
 
 ## Cost policy (pending Founder)
 

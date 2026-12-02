@@ -46,12 +46,19 @@ export async function budgetSnapshot(): Promise<{
   policy: BudgetPolicy;
   dailyUsedCents: number;
   windowUsedCents: number;
+  meterHonesty: string;
 }> {
   const policy = await getBudgetPolicy();
   const now = Date.now();
   const dailyUsedCents = await sumWindow(new Date(now - 24 * 60 * 60_000).toISOString());
   const windowUsedCents = await sumWindow(new Date(now - 30 * 24 * 60 * 60_000).toISOString());
-  return { policy, dailyUsedCents, windowUsedCents };
+  return {
+    policy,
+    dailyUsedCents,
+    windowUsedCents,
+    meterHonesty:
+      "Ledger increments only when reserveBudget writes aura_usage_ledger. Default step executors reconcile 0¢ and do not call live AI. Isolated tests use a temp IFCDC_DATA_DIR. Production meter is UNVERIFIED without Founder HQ sign-in.",
+  };
 }
 
 export async function reserveBudget(opts: {

@@ -20,8 +20,9 @@ import { recoverExecutiveTasks } from "../hq/auraExecutiveTaskRecovery";
 import { lastSchedulerTick } from "../hq/auraExecutiveTaskScheduler";
 import { workerStatus } from "../hq/auraExecutiveTaskStore";
 import { listOutbox } from "../hq/auraExecutiveTaskNotifications";
-import { discoverGrantAssessments } from "../hq/auraExecutiveTaskGrants";
+import { discoverGrantCenterForCommandCenter } from "../hq/auraExecutiveTaskGrants";
 import { runWorkerTick } from "../hq/auraExecutiveTaskWorker";
+import { repairInsufficientCompletedEvidence } from "../hq/auraExecutiveTaskEvidenceRepair";
 import type { TaskPriority } from "../hq/auraExecutiveTaskTypes";
 
 const router = Router();
@@ -69,6 +70,12 @@ router.post("/recover", async (req, res) => {
   res.json(await recoverExecutiveTasks());
 });
 
+router.post("/repair-evidence", async (req, res) => {
+  const actor = founder(req);
+  if (!actor) return res.status(403).json({ error: "Founder authentication required" });
+  res.json(await repairInsufficientCompletedEvidence({ actor }));
+});
+
 router.post("/tick", async (req, res) => {
   const actor = founder(req);
   if (!actor) return res.status(403).json({ error: "Founder authentication required" });
@@ -81,10 +88,10 @@ router.post("/tick", async (req, res) => {
 router.get("/", async (_req, res) => {
   await ensureAuraExecutiveTaskTables();
   const snapshot = await commandCenterSnapshot();
-  const [approvals, budget, grants, outbox] = await Promise.all([
+  const [approvals, budget, grantCenter, outbox] = await Promise.all([
     listPendingApprovals(),
     budgetSnapshot(),
-    discoverGrantAssessments(),
+    discoverGrantCenterForCommandCenter(),
     listOutbox(20),
   ]);
   res.json({
@@ -93,7 +100,24 @@ router.get("/", async (_req, res) => {
     ...snapshot,
     approvals,
     budget,
-    grantAssessments: grants,
+    grantAssessments: grantCenter.assessments,
+    grantCenter: {
+      source: grantCenter.source,
+      database: grantCenter.database,
+      tablePresent: grantCenter.tablePresent,
+      columnsUsed: grantCenter.columnsUsed,
+      queryError: grantCenter.queryError,
+      rowCount: grantCenter.assessments.length,
+      briefingPipeline:
+        "not verified as Grant Center opportunity rows — briefing uses grant_applications.amount_requested SUM and may include Brain v1 fixtures; never treat as verified available funding (including $1.5M figures)",
+      labels: {
+        liveOpportunities: "grant_opportunities live rows (dev_seed / Brain fixtures excluded)",
+        applicationAmounts: "grant_applications.amount_requested — not available funding",
+        submitted: "submitted/under_review applications",
+        awarded: "grant_awards — awarded, not open listings",
+        developmentFixtures: "dev_seed / Brain v1 / QA fixtures — not live opportunities",
+      },
+    },
     outbox,
     workers: await workerStatus(),
     lastTick: lastSchedulerTick(),
