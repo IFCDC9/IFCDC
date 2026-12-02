@@ -125,21 +125,82 @@ export async function produceHourlyCycleAssignments(cycleId: string): Promise<{
   return { created, assessments, skippedDuplicate: false };
 }
 
-export async function discoverGrantAssessments(): Promise<GrantAssessment[]> {
+/** Columns that exist on Grant Center `grant_opportunities` after HQ migrations. Never SELECT invented names. */
+export const GRANT_CENTER_ASSESS_COLUMNS = [
+  "id",
+  "title",
+  "funder",
+  "geography",
+  "description",
+  "deadline",
+  "amount_max",
+  "amount_min",
+  "award_ceiling",
+  "estimated_funding",
+  "eligibility",
+  "eligibility_result",
+  "eligibility_evidence",
+  "match_requirements",
+  "cost_share_required",
+  "allowable_costs",
+  "source_type",
+  "updated_at",
+] as const;
+
+export type GrantCenterDiscoverMeta = {
+  assessments: GrantAssessment[];
+  tablePresent: boolean;
+  columnsUsed: string[];
+  queryError: string | null;
+  source: "grant_opportunities";
+  database: "IFCDC_DATA_DIR/ifcdc.db";
+};
+
+export async function discoverGrantCenterForCommandCenter(): Promise<GrantCenterDiscoverMeta> {
   const db = await getDb();
   try {
-    const rows = (await db.all(
-      `SELECT id, title, funder, geography, description, deadline, amount_max, amount, award_ceiling,
-              eligibility, eligibility_result, eligibility_evidence, match_requirement, cost_share,
-              indirect_rate, gos_notes, matching, reimbursement, payment_type, allowable_costs, budget_notes
-       FROM grant_opportunities
-       WHERE COALESCE(source_type, '') != 'dev_seed'
-       ORDER BY updated_at DESC LIMIT 25`
-    )) as Record<string, unknown>[];
-    return rows.map(assessGrantRow);
-  } catch {
-    return [];
+    const info = (await db.all("SELECT name FROM pragma_table_info('grant_opportunities')")) as { name?: string }[];
+    const names = new Set(info.map((row) => String(row.name ?? "")).filter(Boolean));
+    if (!names.has("id")) {
+      return {
+        assessments: [],
+        tablePresent: false,
+        columnsUsed: [],
+        queryError: "grant_opportunities table is not available in this database",
+        source: "grant_opportunities",
+        database: "IFCDC_DATA_DIR/ifcdc.db",
+      };
+    }
+    const columns = GRANT_CENTER_ASSESS_COLUMNS.filter((column) => names.has(column));
+    const sourceFilter = names.has("source_type") ? "WHERE COALESCE(source_type, '') != 'dev_seed'" : "";
+    const order = names.has("updated_at") ? "ORDER BY updated_at DESC" : "";
+    const sql = `SELECT ${columns.join(", ")} FROM grant_opportunities ${sourceFilter} ${order} LIMIT 25`.replace(/\s+/g, " ").trim();
+    const rows = (await db.all(sql)) as Record<string, unknown>[];
+    return {
+      assessments: rows.map(assessGrantRow),
+      tablePresent: true,
+      columnsUsed: columns,
+      queryError: null,
+      source: "grant_opportunities",
+      database: "IFCDC_DATA_DIR/ifcdc.db",
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn("[aura-exec] Grant Center read failed:", message);
+    return {
+      assessments: [],
+      tablePresent: true,
+      columnsUsed: [],
+      queryError: message,
+      source: "grant_opportunities",
+      database: "IFCDC_DATA_DIR/ifcdc.db",
+    };
   }
+}
+
+export async function discoverGrantAssessments(): Promise<GrantAssessment[]> {
+  const discovered = await discoverGrantCenterForCommandCenter();
+  return discovered.assessments;
 }
 
 export async function prepareFounderGrantPackage(opts: {

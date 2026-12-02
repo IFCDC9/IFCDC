@@ -39,6 +39,14 @@ type Snapshot = {
   approvals: Array<{ id: string; taskId: string; actionType: string; destination: string; payloadHash: string }>;
   budget: { policy: { dailyBudgetCents: number }; dailyUsedCents: number; windowUsedCents: number };
   grantAssessments: Array<{ title: string; deadline: string; eligibility: string; classification: string }>;
+  grantCenter?: {
+    source: string;
+    database: string;
+    tablePresent: boolean;
+    queryError: string | null;
+    rowCount: number;
+    briefingPipeline: string;
+  };
   workers: { leases: Array<{ workerId: string; heartbeatAt: string; expiresAt: string }>; running: number; queued: number };
   lastTick: { at: string; claimed: number } | null;
 };
@@ -216,8 +224,17 @@ const AuraExecutiveTasksPage: React.FC = () => {
             </ul>
           )}
         </HqPanel>
-        <HqPanel title="Grant pipeline (read-only assess)" subtitle="Unknown stays Unknown · no auto submit · no SAM auto probe">
-          {(data?.grantAssessments || []).length === 0 ? <p className="hq-muted-text">No Grant Center rows in this database.</p> : (
+        <HqPanel title="Grant pipeline (read-only assess)" subtitle="Unknown stays Unknown · no auto submit · no SAM auto probe · same ifcdc.db as Grant Center">
+          <p className="hq-muted-text">{data?.grantCenter?.briefingPipeline || "Executive briefing pipeline amounts are not verified Grant Center opportunity rows."}</p>
+          {(data?.grantAssessments || []).length === 0 ? (
+            <p className="hq-muted-text">
+              {data?.grantCenter?.queryError
+                ? `Grant Center query failed: ${data.grantCenter.queryError}`
+                : data?.grantCenter?.tablePresent === false
+                  ? "grant_opportunities table is not in this database."
+                  : "No Grant Center rows in this database."}
+            </p>
+          ) : (
             <ul className="hq-list">
               {data!.grantAssessments.slice(0, 12).map((g) => (
                 <li key={g.title + g.deadline}>{g.classification}: {g.title} · deadline {g.deadline} · eligibility {g.eligibility}</li>
@@ -230,6 +247,7 @@ const AuraExecutiveTasksPage: React.FC = () => {
             <Wallet size={14} /> Daily {data?.budget?.dailyUsedCents ?? 0}¢ / {data?.budget?.policy.dailyBudgetCents ?? 200}¢
             · 30-day {data?.budget?.windowUsedCents ?? 0}¢
           </p>
+          <p className="hq-muted-text">Default executors record 0¢ (no live AI). Production ledger UNVERIFIED without Founder sign-in.</p>
         </HqPanel>
         <HqPanel title="Evidence" subtitle={inspectId || "Select inspect"}>
           {inspect.isLoading && <HqLoading label="Loading evidence…" />}

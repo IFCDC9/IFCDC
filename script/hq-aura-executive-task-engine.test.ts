@@ -45,7 +45,7 @@ const { claimNextStep, expireLeases, listSteps, resetAuraExecutiveTaskStoreForTe
   await import("../server/hq/auraExecutiveTaskStore");
 const { recoverExecutiveTasks, reconcileProviderBeforeRetry, timeoutStopsWaitingOnly } =
   await import("../server/hq/auraExecutiveTaskRecovery");
-const { runWorkerTick, setExecutiveStepExecutors } = await import("../server/hq/auraExecutiveTaskWorker");
+const { runWorkerTick, setExecutiveStepExecutors, stepResultLacksEvidence } = await import("../server/hq/auraExecutiveTaskWorker");
 const { requestFounderApproval, decideApproval, consumeApproval } =
   await import("../server/hq/auraExecutiveTaskApprovals");
 const { writeTaskMemory, formatMemoryForPrompt } = await import("../server/hq/auraExecutiveTaskMemory");
@@ -57,6 +57,7 @@ const {
   produceHourlyCycleAssignments,
   resetGrantProducerDedupeForTests,
   prepareFounderGrantPackage,
+  discoverGrantCenterForCommandCenter,
 } = await import("../server/hq/auraExecutiveTaskGrants");
 const {
   enqueueFounderNotification,
@@ -463,6 +464,53 @@ test("AT-29 voice/app disconnect does not cancel server work", async () => {
   const resumed = await resumeTask(task.id, founder);
   assert.ok(resumed.state === "queued" || resumed.state === "running");
   assert.equal(timeoutStopsWaitingOnly(), true);
+});
+
+test("Grant Center assess uses existing columns so missing invented names cannot empty the board", async () => {
+  const db = await getDb();
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS grant_opportunities (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      funder TEXT NOT NULL,
+      description TEXT,
+      amount_max REAL,
+      status TEXT DEFAULT 'open',
+      deadline TEXT,
+      created_at TEXT,
+      updated_at TEXT
+    );
+  `);
+  await db.run(
+    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, created_at, updated_at)
+     VALUES ('live-detroit-row', 'Detroit land bank research', 'City of Detroit', 'Michigan', 50000, 'open', '2027-06-01', ?, ?)`,
+    new Date().toISOString(),
+    new Date().toISOString()
+  );
+  const discovered = await discoverGrantCenterForCommandCenter();
+  assert.equal(discovered.queryError, null);
+  assert.equal(discovered.source, "grant_opportunities");
+  assert.ok(discovered.assessments.some((row) => row.opportunityId === "live-detroit-row"));
+  assert.equal(discovered.columnsUsed.includes("amount"), false);
+  assert.equal(discovered.columnsUsed.includes("gos_notes"), false);
+});
+
+test("empty stub research cannot mark the assignment completed", async () => {
+  await resetEngine();
+  assert.equal(stepResultLacksEvidence("research", { empty_evidence: true }), true);
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "empty-detroit",
+    creator: founder,
+    department: "executive",
+    objective: "Detroit assignment without Grant Center payload",
+    steps: [{ kind: "research" }, { kind: "checkpoint" }],
+  });
+  await runWorkerTick({ maxConcurrent: 2, workerId: "empty-ev" });
+  await runWorkerTick({ maxConcurrent: 2, workerId: "empty-ev-2" });
+  const detail = await inspectTask(task.id);
+  assert.ok(detail);
+  assert.equal(detail!.task.state, "blocked");
+  assert.notEqual(detail!.task.state, "completed");
 });
 
 test("AT-09b hourly producer dedupes", async () => {

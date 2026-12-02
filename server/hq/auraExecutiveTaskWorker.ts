@@ -30,19 +30,58 @@ export type StepExecutor = (step: TaskStep) => Promise<{
   milestone?: string;
 }>;
 
+function payloadObject(step: TaskStep): Record<string, unknown> {
+  if (!step.payloadJson) return {};
+  try {
+    const parsed = JSON.parse(step.payloadJson);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function grantCenterEvidenceFromPayload(step: TaskStep): {
+  opportunityId: string;
+  grantCenterRow: boolean;
+  empty_evidence: boolean;
+} {
+  const payload = payloadObject(step);
+  const opportunityId = String(payload.opportunityId || payload.id || "").trim();
+  const grantCenterRow = Boolean(opportunityId && opportunityId !== "Unknown");
+  return {
+    opportunityId: grantCenterRow ? opportunityId : "Unknown",
+    grantCenterRow,
+    empty_evidence: !grantCenterRow,
+  };
+}
+
+export function stepResultLacksEvidence(kind: string, result: unknown): boolean {
+  if (kind === "checkpoint" || kind === "notify_founder" || kind === "await_approval" || kind === "reconcile_provider") {
+    return false;
+  }
+  if (!result || typeof result !== "object") return true;
+  return (result as { empty_evidence?: boolean }).empty_evidence === true;
+}
+
 const defaultExecutors: Record<string, StepExecutor> = {
-  research: async (step) => ({
-    result: { kind: "research", note: "internal research only", payload: step.payloadJson },
-    costCents: 0,
-    milestone: "research_complete",
-  }),
-  assess: async (step) => ({
-    result: { kind: "assess", unknownPreserved: true, payload: step.payloadJson },
-    costCents: 0,
-    milestone: "assessment_complete",
-  }),
+  research: async (step) => {
+    const evidence = grantCenterEvidenceFromPayload(step);
+    return {
+      result: { kind: "research", note: "stub executor — no live research retrieval", payload: step.payloadJson, ...evidence },
+      costCents: 0,
+      milestone: evidence.empty_evidence ? "empty_evidence" : "research_complete",
+    };
+  },
+  assess: async (step) => {
+    const evidence = grantCenterEvidenceFromPayload(step);
+    return {
+      result: { kind: "assess", unknownPreserved: true, payload: step.payloadJson, ...evidence },
+      costCents: 0,
+      milestone: evidence.empty_evidence ? "empty_evidence" : "assessment_complete",
+    };
+  },
   draft: async (step) => ({
-    result: { kind: "draft", founderApprovalRequired: true, payload: step.payloadJson },
+    result: { kind: "draft", founderApprovalRequired: true, payload: step.payloadJson, empty_evidence: false },
     costCents: 0,
     milestone: "draft_complete",
   }),
@@ -57,18 +96,24 @@ const defaultExecutors: Record<string, StepExecutor> = {
     costCents: 0,
     milestone: "awaiting_founder",
   }),
-  grant_discover: async (step) => ({
-    result: { kind: "grant_discover", invented: false, payload: step.payloadJson },
-    costCents: 0,
-    milestone: "grants_discovered",
-  }),
-  grant_verify: async (step) => ({
-    result: { kind: "grant_verify", unknownStaysUnknown: true, payload: step.payloadJson },
-    costCents: 0,
-    milestone: "grants_verified",
-  }),
+  grant_discover: async (step) => {
+    const evidence = grantCenterEvidenceFromPayload(step);
+    return {
+      result: { kind: "grant_discover", invented: false, payload: step.payloadJson, ...evidence },
+      costCents: 0,
+      milestone: evidence.empty_evidence ? "empty_evidence" : "grants_discovered",
+    };
+  },
+  grant_verify: async (step) => {
+    const evidence = grantCenterEvidenceFromPayload(step);
+    return {
+      result: { kind: "grant_verify", unknownStaysUnknown: true, payload: step.payloadJson, ...evidence },
+      costCents: 0,
+      milestone: evidence.empty_evidence ? "empty_evidence" : "grants_verified",
+    };
+  },
   grant_package: async (step) => ({
-    result: { kind: "grant_package", submitted: false, payload: step.payloadJson },
+    result: { kind: "grant_package", submitted: false, payload: step.payloadJson, empty_evidence: false },
     costCents: 0,
     milestone: "package_ready",
   }),
@@ -221,13 +266,32 @@ async function executeClaim(
     const steps = await listSteps(taskId);
     const remaining = steps.filter((s) => s.state !== "completed" && s.state !== "cancelled");
     if (remaining.length === 0) {
-      await transitionTask({ taskId, to: "completed" });
-      await enqueueFounderNotification({
-        eventId: `task-complete:${taskId}`,
-        taskId,
-        channel: "email",
-        body: "An AURA executive assignment completed. Open Command Center for the report.",
+      const emptyEvidence = steps.some((s) => {
+        if (!s.resultJson) return stepResultLacksEvidence(s.kind, null);
+        try {
+          return stepResultLacksEvidence(s.kind, JSON.parse(s.resultJson));
+        } catch {
+          return true;
+        }
       });
+      if (emptyEvidence) {
+        await transitionTask({ taskId, to: "blocked" });
+        await appendEvent(taskId, "empty_evidence", { reason: "completed_steps_without_grant_center_or_research_evidence" });
+        await enqueueFounderNotification({
+          eventId: `task-empty-evidence:${taskId}`,
+          taskId,
+          channel: "email",
+          body: "An AURA executive assignment finished steps without durable evidence. It is blocked, not completed. Open Command Center.",
+        });
+      } else {
+        await transitionTask({ taskId, to: "completed" });
+        await enqueueFounderNotification({
+          eventId: `task-complete:${taskId}`,
+          taskId,
+          channel: "email",
+          body: "An AURA executive assignment completed. Open Command Center for the report.",
+        });
+      }
     }
     await releaseLease(leaseId, fencingToken);
     return "completed";
