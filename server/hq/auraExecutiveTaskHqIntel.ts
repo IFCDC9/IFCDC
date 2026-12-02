@@ -48,7 +48,7 @@ export type InspectableResult = {
   empty_evidence: boolean;
   grant_record_class?: GrantRecordClass;
   briefing_label?: string;
-  costCents: number;
+  costCents: number | null;
   unmetered?: boolean;
   no_ai_call?: boolean;
   blocked_reason?: string;
@@ -207,7 +207,7 @@ export async function loadGrantCenterInventory(): Promise<{
     };
   }
   const columns: string[] = GRANT_CENTER_ASSESS_COLUMNS.filter((column) => names.has(column));
-  for (const extra of ["status", "source_type", "import_status", "is_live"] as const) {
+  for (const extra of ["status", "source_type", "import_status", "is_live", "url"] as const) {
     if (names.has(extra) && !columns.includes(extra)) columns.push(extra);
   }
   const rows = ((await db.all(`SELECT ${columns.join(", ")} FROM grant_opportunities LIMIT 100`)) ||
@@ -308,14 +308,13 @@ export async function loadGrantWriterDrafts(applicationId?: string): Promise<{
     return { tablePresent: false, sections: [], bodyChars: 0 };
   }
   const db = await getDb();
-  const rows = applicationId
-    ? ((await db.all(
-        `SELECT section_key, section_label, content, word_count FROM grant_writer_sections WHERE application_id = ? ORDER BY section_key`,
-        applicationId
-      )) as Record<string, unknown>[])
-    : ((await db.all(
-        `SELECT section_key, section_label, content, word_count FROM grant_writer_sections LIMIT 20`
-      )) as Record<string, unknown>[]);
+  if (!applicationId) {
+    return { tablePresent: true, sections: [], bodyChars: 0 };
+  }
+  const rows = ((await db.all(
+    `SELECT section_key, section_label, content, word_count FROM grant_writer_sections WHERE application_id = ? ORDER BY section_key`,
+    applicationId
+  )) as Record<string, unknown>[]);
   const sections = (rows || []).map((row) => ({
     key: String(row.section_key ?? ""),
     label: String(row.section_label ?? row.section_key ?? ""),
@@ -398,20 +397,140 @@ export async function loadLabeledBriefing(): Promise<{
   }
 }
 
+const PERSONNEL_KEYWORD_RE = /payroll|personnel|salary|fringe|\bhr\b|human resources/;
+const GOS_INDIRECT_RE = /\bgos\b|general operating|unrestricted operating|indirect/;
+
+/** Keyword hits anywhere (title included). Not the same as verified allowable expenses. */
+export function keywordHrPayrollRelevance(row: Record<string, unknown>, assessment?: GrantAssessment): boolean {
+  const blob = `${row.title || ""} ${row.funder || ""} ${row.description || ""} ${row.allowable_costs || ""} ${row.eligibility || ""} ${assessment?.gosPersonnelIndirect || ""}`.toLowerCase();
+  return PERSONNEL_KEYWORD_RE.test(blob) || GOS_INDIRECT_RE.test(blob);
+}
+
+/**
+ * Verified only when cost/eligibility fields actually state personnel, GOS, or indirect.
+ * Title-only "HR" keywords stay Unknown.
+ */
+export function verifiedAllowablePersonnelExpenses(
+  row: Record<string, unknown>,
+  assessment?: GrantAssessment
+): { status: "verified" | "Unknown"; basis: string | null } {
+  const costFields = `${row.allowable_costs || ""} ${row.budget_notes || ""} ${row.gos_notes || ""} ${row.indirect_rate || ""} ${assessment?.gosPersonnelIndirect || ""}`.trim();
+  const eligibility = String(row.eligibility || "");
+  const evidence = `${costFields} ${eligibility}`.toLowerCase();
+  if (!costFields && !eligibility) {
+    return { status: "Unknown", basis: null };
+  }
+  if (PERSONNEL_KEYWORD_RE.test(evidence) || GOS_INDIRECT_RE.test(evidence)) {
+    return { status: "verified", basis: costFields || eligibility };
+  }
+  return { status: "Unknown", basis: null };
+}
+
+export function scoreHrPayrollGosSupport(
+  row: Record<string, unknown>,
+  assessment: GrantAssessment
+): {
+  score: number | null;
+  band: string;
+  unknown: boolean;
+  keywords: string[];
+  keywordHrPayrollRelevance: boolean;
+  verifiedAllowablePersonnel: "verified" | "Unknown";
+} {
+  const keyword = keywordHrPayrollRelevance(row, assessment);
+  const verified = verifiedAllowablePersonnelExpenses(row, assessment);
+  const blob = `${row.allowable_costs || ""} ${row.description || ""} ${row.title || ""} ${row.eligibility || ""} ${assessment.gosPersonnelIndirect} ${assessment.restrictedPayroll}`.toLowerCase();
+  const keywords: string[] = [];
+  let score = 0;
+  if (PERSONNEL_KEYWORD_RE.test(blob)) {
+    keywords.push("hr_payroll");
+    score += 3;
+  }
+  if (GOS_INDIRECT_RE.test(blob)) {
+    keywords.push("gos");
+    score += 3;
+  }
+  if (/program cost|allowable program|program support/.test(blob)) {
+    keywords.push("programs");
+    score += 2;
+  }
+  if (!keywords.length) {
+    return {
+      score: null,
+      band: "Unknown",
+      unknown: true,
+      keywords,
+      keywordHrPayrollRelevance: keyword,
+      verifiedAllowablePersonnel: verified.status,
+    };
+  }
+  return {
+    score,
+    band: score >= 6 ? "high" : score >= 3 ? "medium" : "low",
+    unknown: verified.status !== "verified",
+    keywords,
+    keywordHrPayrollRelevance: keyword,
+    verifiedAllowablePersonnel: verified.status,
+  };
+}
+
+export async function loadGrantApplicationRow(applicationId: string): Promise<{
+  found: boolean;
+  row: Record<string, unknown> | null;
+  blockedReason: string | null;
+}> {
+  const id = applicationId.trim();
+  if (!id) return { found: false, row: null, blockedReason: "application_id_missing" };
+  const names = await tableColumnSet("grant_applications");
+  if (!names.has("id")) {
+    return { found: false, row: null, blockedReason: "grant_applications_table_missing" };
+  }
+  const db = await getDb();
+  const columns = ["id", "opportunity_id", "title", "status", "amount_requested"].filter((c) => names.has(c));
+  const row = (await db.get(
+    `SELECT ${columns.join(", ")} FROM grant_applications WHERE id = ? LIMIT 1`,
+    id
+  )) as Record<string, unknown> | undefined;
+  if (!row) return { found: false, row: null, blockedReason: "application_id_not_found" };
+  return { found: true, row, blockedReason: null };
+}
+
+export function isGenericDraftPlaceholder(body: string): boolean {
+  const text = body.toLowerCase();
+  return (
+    /unspecified opportunity/.test(text) ||
+    /activities remain unknown until program staff/.test(text) ||
+    /lorem ipsum/.test(text) ||
+    /generic placeholder/.test(text)
+  );
+}
+
 export function hrPayrollGosPriorityNotes(row: Record<string, unknown>, assessment: GrantAssessment): string[] {
-  const blob = `${row.allowable_costs || ""} ${row.description || ""} ${row.title || ""} ${assessment.gosPersonnelIndirect}`.toLowerCase();
+  const keyword = keywordHrPayrollRelevance(row, assessment);
+  const verified = verifiedAllowablePersonnelExpenses(row, assessment);
   const notes: string[] = [];
-  if (/payroll|personnel|salary|fringe|hr\b/.test(blob)) {
+  notes.push(
+    keyword
+      ? "Keyword HR/payroll relevance: yes (title or text keywords — not a cost verification)"
+      : "Keyword HR/payroll relevance: no"
+  );
+  notes.push(
+    verified.status === "verified"
+      ? `Verified allowable personnel/GOS/indirect: verified (${verified.basis})`
+      : "Verified allowable personnel expenses: Unknown — opportunity cost fields do not state personnel/GOS/indirect"
+  );
+  if (verified.status === "verified") {
     notes.push(`Payroll/HR cost treatment: ${assessment.restrictedPayroll} (Unknown if evidence is insufficient)`);
   } else {
     notes.push("Payroll/HR cost treatment: Unknown — opportunity text does not evidence allowable personnel costs");
   }
-  if (/\bgos\b|general operating|unrestricted|indirect/.test(blob)) {
+  if (verified.status === "verified" && GOS_INDIRECT_RE.test(`${row.allowable_costs || ""} ${assessment.gosPersonnelIndirect}`.toLowerCase())) {
     notes.push(`GOS / indirect: ${assessment.gosPersonnelIndirect}`);
   } else {
     notes.push("GOS / indirect: Unknown — not evidenced on this row");
   }
-  if (/program cost|allowable/.test(blob)) {
+  const programBlob = `${row.allowable_costs || ""} ${row.description || ""} ${row.title || ""}`.toLowerCase();
+  if (/program cost|allowable/.test(programBlob)) {
     notes.push(`Allowable program costs: ${assessment.costMatch}`);
   } else {
     notes.push("Allowable program costs: Unknown until funder guidance is on the Grant Center row");
@@ -433,7 +552,7 @@ export function inspectableSkeleton(kind: string, extras: Partial<InspectableRes
     empty_evidence: extras.empty_evidence ?? false,
     grant_record_class: extras.grant_record_class,
     briefing_label: extras.briefing_label,
-    costCents: extras.costCents ?? 0,
+    costCents: extras.costCents !== undefined ? extras.costCents : 0,
     unmetered: extras.unmetered ?? true,
     no_ai_call: extras.no_ai_call ?? true,
     blocked_reason: extras.blocked_reason,

@@ -16,6 +16,8 @@ import {
   type WorkerLease,
   DEFAULT_AUTH_POLICY,
   DEFAULT_RETRY_POLICY,
+  PILOT_CONCURRENCY,
+  type TaskPauseReason,
 } from "./auraExecutiveTaskTypes";
 
 let writeChain: Promise<unknown> = Promise.resolve();
@@ -56,6 +58,7 @@ function parseTask(row: Record<string, unknown>): ExecutiveTask {
     version: Number(row.version ?? 1),
     grantQualified: Number(row.grant_qualified) === 1,
     kind: String(row.kind || "generic") as ExecutiveTaskKind,
+    pauseReason: row.pause_reason ? (String(row.pause_reason) as ExecutiveTask["pauseReason"]) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -240,6 +243,7 @@ export async function updateTaskState(opts: {
   cursor?: string | null;
   checkpointId?: string | null;
   actor?: { id?: string; email?: string };
+  pauseReason?: TaskPauseReason | null;
 }): Promise<ExecutiveTask> {
   return serializeSqliteWrite(async () => {
     const db = await getDb();
@@ -258,14 +262,21 @@ export async function updateTaskState(opts: {
       if (opts.expectedVersion != null && current.version !== opts.expectedVersion) {
         throw Object.assign(new Error("Version conflict"), { code: "conflict" });
       }
+      const pauseReason =
+        opts.to === "pause_requested" || opts.to === "paused"
+          ? (opts.pauseReason ?? current.pauseReason)
+          : opts.to === "queued" || opts.to === "running"
+            ? null
+            : (opts.pauseReason === undefined ? current.pauseReason : opts.pauseReason);
       await db.run(
         `UPDATE aura_executive_tasks
          SET state = ?, execution_cursor = COALESCE(?, execution_cursor), checkpoint_id = COALESCE(?, checkpoint_id),
-             version = version + 1, updated_at = ?
+             pause_reason = ?, version = version + 1, updated_at = ?
          WHERE id = ?`,
         opts.to,
         opts.cursor ?? null,
         opts.checkpointId ?? null,
+        pauseReason,
         now,
         opts.taskId
       );
@@ -276,7 +287,7 @@ export async function updateTaskState(opts: {
         opts.taskId,
         opts.actor?.id ?? null,
         opts.actor?.email ?? null,
-        JSON.stringify({ from: current.state, to: opts.to }),
+        JSON.stringify({ from: current.state, to: opts.to, pauseReason }),
         now
       );
       await db.exec("COMMIT");
@@ -299,10 +310,23 @@ export async function updateStepState(opts: {
   retryCount?: number;
   nextRetryAt?: string | null;
   providerReconcile?: unknown;
-}): Promise<void> {
-  await serializeSqliteWrite(async () => {
+  fencingToken?: number;
+  requireLiveLease?: boolean;
+}): Promise<boolean> {
+  return serializeSqliteWrite(async () => {
     const db = await getDb();
-    await db.run(
+    if (opts.requireLiveLease || opts.fencingToken != null) {
+      const nowIso = new Date().toISOString();
+      const lease = await db.get<{ id: string }>(
+        `SELECT id FROM aura_worker_leases
+         WHERE step_id = ? AND fencing_token = ? AND expires_at > ?`,
+        opts.stepId,
+        opts.fencingToken ?? -1,
+        nowIso
+      );
+      if (!lease) return false;
+    }
+    const result = await db.run(
       `UPDATE aura_task_steps SET state = ?, result_json = COALESCE(?, result_json),
         retry_count = COALESCE(?, retry_count), next_retry_at = ?,
         provider_reconcile_json = COALESCE(?, provider_reconcile_json)
@@ -314,6 +338,10 @@ export async function updateStepState(opts: {
       opts.providerReconcile != null ? JSON.stringify(opts.providerReconcile) : null,
       opts.stepId
     );
+    if (opts.requireLiveLease || opts.fencingToken != null) {
+      return Number(result.changes ?? 0) === 1;
+    }
+    return true;
   });
 }
 
@@ -395,10 +423,16 @@ export async function claimNextStep(opts: {
     const nowIso = now.toISOString();
     await db.exec("BEGIN IMMEDIATE");
     try {
-      const running = await db.get<{ c: number }>(
-        "SELECT COUNT(*) as c FROM aura_executive_tasks WHERE state = 'running'"
+      const occupied = await db.get<{ c: number }>(
+        `SELECT COUNT(*) as c FROM (
+           SELECT id AS task_id FROM aura_executive_tasks WHERE state = 'running'
+           UNION
+           SELECT task_id FROM aura_worker_leases WHERE expires_at > ?
+         )`,
+        nowIso
       );
-      const runningCount = Number(running?.c ?? 0);
+      const runningCount = Number(occupied?.c ?? 0);
+      const globalMax = PILOT_CONCURRENCY;
       const grantRunning = await db.get<{ c: number }>(
         "SELECT COUNT(*) as c FROM aura_executive_tasks WHERE state = 'running' AND grant_qualified = 1"
       );
@@ -432,6 +466,11 @@ export async function claimNextStep(opts: {
         await db.exec("COMMIT");
         return null;
       }
+      const taskAlreadyRunning = String(stepRow.task_state || "") === "running";
+      if (!taskAlreadyRunning && runningCount >= globalMax) {
+        await db.exec("COMMIT");
+        return null;
+      }
       const existingLease = await db.get(
         "SELECT id FROM aura_worker_leases WHERE step_id = ? AND expires_at > ?",
         String(stepRow.id),
@@ -448,7 +487,7 @@ export async function claimNextStep(opts: {
       );
       const task = parseTask(taskRow!);
       const tokenRow = await db.get<{ m: number }>(
-        "SELECT COALESCE(MAX(fencing_token), 0) as m FROM aura_worker_leases WHERE step_id = ?",
+        "SELECT COALESCE(MAX(fencing_token), 0) as m FROM aura_task_steps WHERE id = ?",
         step.id
       );
       const fencingToken = Number(tokenRow?.m ?? 0) + 1;
@@ -466,12 +505,22 @@ export async function claimNextStep(opts: {
         expiresAt,
         nowIso
       );
-      await db.run("UPDATE aura_task_steps SET state = 'running' WHERE id = ?", step.id);
+      await db.run("UPDATE aura_task_steps SET state = 'running', fencing_token = ? WHERE id = ?", fencingToken, step.id);
       await db.run(
         "UPDATE aura_executive_tasks SET state = 'running', execution_cursor = ?, version = version + 1, updated_at = ? WHERE id = ?",
         `step:${step.seq}`,
         nowIso,
         task.id
+      );
+      await db.run(
+        `INSERT INTO aura_task_events (id, task_id, event_type, actor_id, actor_email, payload_json, created_at)
+         VALUES (?, ?, 'state', ?, ?, ?, ?)`,
+        crypto.randomUUID(),
+        task.id,
+        null,
+        opts.workerId,
+        JSON.stringify({ from: task.state, to: "running", stepId: step.id }),
+        nowIso
       );
       await db.exec("COMMIT");
       const lease: WorkerLease = {
@@ -547,6 +596,20 @@ export async function expireLeases(now = new Date()): Promise<number> {
         "UPDATE aura_task_steps SET state = 'queued' WHERE id = ? AND state = 'running'",
         row.step_id
       );
+      const task = await db.get<{ state: string }>("SELECT state FROM aura_executive_tasks WHERE id = ?", row.task_id);
+      if (task?.state === "running") {
+        await db.run(
+          "UPDATE aura_executive_tasks SET state = 'queued', version = version + 1, updated_at = ? WHERE id = ? AND state = 'running'",
+          iso,
+          row.task_id
+        );
+      } else if (task?.state === "pause_requested") {
+        await db.run(
+          "UPDATE aura_executive_tasks SET state = 'paused', version = version + 1, updated_at = ? WHERE id = ? AND state = 'pause_requested'",
+          iso,
+          row.task_id
+        );
+      }
       await db.run(
         `INSERT INTO aura_task_events (id, task_id, event_type, payload_json, created_at)
          VALUES (?, ?, 'lease_expired', ?, ?)`,
@@ -605,17 +668,34 @@ export async function workerStatus(): Promise<{
     "SELECT * FROM aura_worker_leases ORDER BY heartbeat_at DESC"
   )) as unknown as Record<string, unknown>[];
   const counts = await countByState();
+  const mapped = leases.map((row) => ({
+    id: String(row.id),
+    workerId: String(row.worker_id),
+    taskId: String(row.task_id),
+    stepId: String(row.step_id),
+    fencingToken: Number(row.fencing_token),
+    expiresAt: String(row.expires_at),
+    heartbeatAt: String(row.heartbeat_at),
+  }));
+  const liveLeaseTasks = new Set(
+    mapped.filter((l) => new Date(l.expiresAt).getTime() > Date.now()).map((l) => l.taskId)
+  );
   return {
-    leases: leases.map((row) => ({
-      id: String(row.id),
-      workerId: String(row.worker_id),
-      taskId: String(row.task_id),
-      stepId: String(row.step_id),
-      fencingToken: Number(row.fencing_token),
-      expiresAt: String(row.expires_at),
-      heartbeatAt: String(row.heartbeat_at),
-    })),
-    running: counts.running || 0,
+    leases: mapped,
+    running: Math.max(counts.running || 0, liveLeaseTasks.size),
     queued: counts.queued || 0,
   };
+}
+
+export async function queuedHigherPriorityThan(taskId: string): Promise<boolean> {
+  await ensureAuraExecutiveTaskTables();
+  const db = await getDb();
+  const task = await db.get<{ priority: number }>("SELECT priority FROM aura_executive_tasks WHERE id = ?", taskId);
+  if (!task) return false;
+  const row = await db.get<{ c: number }>(
+    "SELECT COUNT(*) as c FROM aura_executive_tasks WHERE state = 'queued' AND id != ? AND priority < ?",
+    taskId,
+    Number(task.priority)
+  );
+  return Number(row?.c ?? 0) > 0;
 }
