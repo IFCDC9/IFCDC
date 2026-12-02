@@ -491,12 +491,16 @@ export async function deliverVoiceJobResult(
     try {
       const { sendFounderSecurityEmail } = await import("../lib/notifications");
       const { getFounderEmail } = await import("./auraFounderTrustEngine");
-      await sendFounderSecurityEmail({
+      const sent = await sendFounderSecurityEmail({
         to: getFounderEmail(),
         subject: `AURA Voice Report — ${job.commandType}`,
         body,
       });
-      delivered.push("email");
+      if (sent.success && sent.messageId) {
+        job.providerErrors.push(`email_accepted:${sent.provider}:${sent.messageId}`);
+      } else {
+        job.providerErrors.push(`email: ${sent.error || "provider did not accept; not marked delivered"}`);
+      }
     } catch (e) {
       job.providerErrors.push(`email: ${e instanceof Error ? e.message : "failed"}`);
     }
@@ -505,11 +509,20 @@ export async function deliverVoiceJobResult(
   if (channels.includes("sms") && job.callerPhone) {
     try {
       const { sendFounderSecuritySms } = await import("../lib/notifications");
-      await sendFounderSecuritySms({
+      const sent = await sendFounderSecuritySms({
         to: job.callerPhone,
-        body: `AURA: ${job.result.reply.replace(/\s+/g, " ").slice(0, 320)}`,
+        body: `AURA: ${job.result.reply.replace(/\s+/g, " ").slice(0, 160)} Open HQ for details.`,
       });
-      delivered.push("sms");
+      if (sent.success && sent.messageId) {
+        const status = String(sent.providerStatus || "").toLowerCase();
+        if (status === "delivered") {
+          delivered.push("sms");
+        } else {
+          job.providerErrors.push(`sms_accepted:${sent.messageId}:status=${sent.providerStatus || "unknown"}`);
+        }
+      } else {
+        job.providerErrors.push(`sms: ${sent.error || "provider did not accept; not marked delivered"}`);
+      }
     } catch (e) {
       job.providerErrors.push(`sms: ${e instanceof Error ? e.message : "failed"}`);
     }

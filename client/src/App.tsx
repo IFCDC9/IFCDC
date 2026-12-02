@@ -41,6 +41,10 @@ const AuraExecutiveIntelligencePage = lazyWithRetry(
   () => import("./pages/hq/AuraExecutiveIntelligencePage"),
   "AuraExecutiveIntelligencePage"
 );
+const AuraExecutiveTasksPage = lazyWithRetry(
+  () => import("./pages/hq/AuraExecutiveTasksPage"),
+  "AuraExecutiveTasksPage"
+);
 const EnterpriseBrainDashboardPage = lazyWithRetry(
   () => import("./pages/hq/EnterpriseBrainDashboardPage"),
   "EnterpriseBrainDashboardPage"
@@ -192,6 +196,7 @@ const App: React.FC = () => (
           <Route path="/hq/aura-serato" element={<Navigate to="/hq/aura-music?tab=serato" replace />} />
           <Route path="/hq/aura-brain" element={<HqRoute path="/hq/aura-brain"><AuraEnterpriseBrainV1Page /></HqRoute>} />
           <Route path="/hq/aura-executive" element={<HqRoute path="/hq/aura-executive"><AuraExecutiveIntelligencePage /></HqRoute>} />
+          <Route path="/hq/aura/executive-tasks" element={<HqRoute path="/hq/aura/executive-tasks"><AuraExecutiveTasksPage /></HqRoute>} />
           <Route path="/hq/executive-brain" element={<HqRoute path="/hq/executive-brain"><EnterpriseBrainDashboardPage /></HqRoute>} />
           <Route path="/hq/enterprise-os" element={<HqRoute path="/hq/enterprise-os"><EnterpriseOsMissionControlPage /></HqRoute>} />
           <Route path="/hq/enterprise-ops" element={<HqRoute path="/hq/enterprise-ops"><EnterpriseOps5Page /></HqRoute>} />

@@ -93,6 +93,10 @@ export async function initializeHqModules(founder: FounderSeedConfig): Promise<v
   await ensureEnterpriseReadinessCertificationTables();
   const { ensureAutonomousOperationsTables } = await import("../hq/auraAutonomousOperations");
   await ensureAutonomousOperationsTables();
+  const { ensureAuraExecutiveTaskTables } = await import("../hq/auraExecutiveTaskSchema");
+  await ensureAuraExecutiveTaskTables();
+  const { startAuraExecutiveTaskScheduler } = await import("../hq/auraExecutiveTaskScheduler");
+  startAuraExecutiveTaskScheduler();
   const { ensureIntellectualPropertyTables, startIntellectualPropertyScheduler } = await import("../hq/intellectualPropertyEngine");
   await ensureIntellectualPropertyTables();
   startIntellectualPropertyScheduler();

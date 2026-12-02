@@ -1013,12 +1013,19 @@ async function executeScheduledJob(
     }
     case "aura_autonomous_ops": {
       const { runAutonomousOperationsCycle } = await import("./auraAutonomousOperations");
-      await runAutonomousOperationsCycle({
+      const cycle = await runAutonomousOperationsCycle({
         actorEmail: actorEmail ?? "system-scheduler",
         notifyFounderChannels: false,
         prepareCadences: true,
         includeFundingAlerts: opts?.catchUp !== true,
       });
+      const { isAuraExecutiveTasksEnabled } = await import("./auraExecutiveTaskPolicy");
+      if (isAuraExecutiveTasksEnabled()) {
+        const { produceFromHourlyCycle } = await import("./auraExecutiveTaskScheduler");
+        await produceFromHourlyCycle(cycle.id).catch((err) => {
+          console.warn("[aura-exec] hourly producer skipped:", err instanceof Error ? err.message : err);
+        });
+      }
       break;
     }
     case "onboarding_check":
