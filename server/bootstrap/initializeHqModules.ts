@@ -154,6 +154,11 @@ export async function initializeHqModules(founder: FounderSeedConfig): Promise<v
       });
     })
     .catch((e) => console.warn("Funding scheduler skipped:", e?.message));
+  import("../hq/privateFoundationIntegration")
+    .then(({ scheduleCfnjPublicDiscovery, isCfnjPublicSyncEnabled }) => {
+      if (isCfnjPublicSyncEnabled()) scheduleCfnjPublicDiscovery();
+    })
+    .catch((e) => console.warn("CFNJ public discovery scheduler skipped:", (e as Error)?.message));
   if (process.env.NODE_ENV === "production") {
     import("../hq/twilioIntegrationEngine")
       .then(({ syncTwilioWebhooksIfNeeded }) => syncTwilioWebhooksIfNeeded())

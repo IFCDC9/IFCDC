@@ -2,6 +2,7 @@ import { ensureGrantTables } from "./grantsSchema";
 import { ensureFinanceTables } from "./financeSchema";
 import { ensureGrantCenterTables } from "./grantCenterEngine";
 import { ensureFunderCrmTables } from "./grantFunderCrm";
+import { ensurePrivateFoundationTables } from "./privateFoundationIntegration";
 
 let readyPromise: Promise<void> | null = null;
 
@@ -13,6 +14,7 @@ export function ensureGrantModulesReady(): Promise<void> {
       await ensureFinanceTables();
       await ensureGrantCenterTables();
       await ensureFunderCrmTables();
+      await ensurePrivateFoundationTables();
     })().catch((err) => {
       readyPromise = null;
       throw err;

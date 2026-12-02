@@ -176,6 +176,12 @@ import { classifyFundingInitiative } from "../../shared/grantInitiativeScope";
 import { previewRegionalDiscovery, walkthroughFundingLifecycle, catalogFeedCapabilities } from "../hq/grantRegionalDiscoveryEngine";
 import { runGrantCenterExecutiveDesk, buildGrantCenterDeskSnapshot } from "../hq/auraGrantCenterExecutiveEngine";
 import { buildHrStaffFundingPipeline } from "../hq/grantHrStaffFundingPipeline";
+import {
+  buildCfnjGrantCenterPanel,
+  markFoundationAccountRegistered,
+  syncCfnjPublicDiscovery,
+  CFNJ_FOUNDATION_ID,
+} from "../hq/privateFoundationIntegration";
 const router = Router();
 
 /** Production Founder Mode — only verified Founder/owner may approve grants for submission. */
@@ -493,6 +499,36 @@ router.post("/feeds/sync", async (req, res) => {
   const providers = req.body?.providers;
   const results = await syncGrantFeeds(Array.isArray(providers) ? { providers } : undefined);
   res.json({ results, integrations: await getGrantFeedIntegrationStatus() });
+});
+
+router.get("/private-foundations/cfnj", async (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json(await buildCfnjGrantCenterPanel());
+});
+
+router.post("/private-foundations/cfnj/sync", async (_req, res) => {
+  const result = await syncCfnjPublicDiscovery({ force: false });
+  res.set("Cache-Control", "no-store");
+  res.json({ ...result, autoSubmit: false, storesPortalPassword: false });
+});
+
+router.post("/private-foundations/cfnj/account-registered", async (req, res) => {
+  if (!requireFounderMode(req, res)) return;
+  const registered = req.body?.registered !== false;
+  const result = await markFoundationAccountRegistered({
+    foundationId: CFNJ_FOUNDATION_ID,
+    founder: true,
+    actorEmail: req.hqUser?.email,
+    registered,
+  });
+  res.status(result.status).json(result);
+});
+
+router.post("/private-foundations/cfnj/authenticated-sync", (_req, res) => {
+  res.status(403).json({
+    error: "Staff and Founder cannot mark Authenticated Synchronization Verified without an official applicant API HTTP 200. No public Foundant applicant API was found.",
+    code: "applicant_api_unverified",
+  });
 });
 
 // ——— Grant Intelligence Engine ———
