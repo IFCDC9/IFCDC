@@ -1,24 +1,27 @@
 /**
  * Pilot scheduler: 15s idle poll, 2 concurrent, grant slot reservation, starvation protection.
+ * Ticks are mutexed so overlapping ticks cannot exceed maxConcurrent=2.
  * Voice/app close must not cancel server work. Flag default-off.
  */
 import { isAuraExecutiveTasksEnabled } from "./auraExecutiveTaskPolicy";
 import { IDLE_POLL_MS, PILOT_CONCURRENCY, type TaskPriority } from "./auraExecutiveTaskTypes";
 import { recoverExecutiveTasks } from "./auraExecutiveTaskRecovery";
 import { runWorkerTick } from "./auraExecutiveTaskWorker";
-import { getTask, listTasks, updateTaskPriority } from "./auraExecutiveTaskStore";
-import { requestPause, resumeTask } from "./auraExecutiveTaskEngine";
+import { getTask, listTasks, updateTaskPriority, workerStatus } from "./auraExecutiveTaskStore";
+import { isSchedulerPauseReason, requestPause, resumeTask } from "./auraExecutiveTaskEngine";
 import { produceHourlyCycleAssignments } from "./auraExecutiveTaskGrants";
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let started = false;
-let lastTick: { at: string; claimed: number } | null = null;
+let lastTick: { at: string; claimed: number; skippedOverlap?: boolean } | null = null;
+let tickChain: Promise<unknown> = Promise.resolve();
+let tickActive = false;
 
 export function isExecutiveSchedulerStarted(): boolean {
   return started;
 }
 
-export function lastSchedulerTick(): { at: string; claimed: number } | null {
+export function lastSchedulerTick(): { at: string; claimed: number; skippedOverlap?: boolean } | null {
   return lastTick;
 }
 
@@ -45,12 +48,33 @@ export function stopAuraExecutiveTaskScheduler(): void {
   started = false;
 }
 
-export async function runSchedulerTick(): Promise<void> {
-  await recoverExecutiveTasks();
-  await protectStarvation();
-  await cooperativePrioritySwitch();
-  const result = await runWorkerTick({ maxConcurrent: PILOT_CONCURRENCY, preferGrantSlot: true });
-  lastTick = { at: new Date().toISOString(), claimed: result.claimed };
+export async function runSchedulerTick(): Promise<{ claimed: number; skippedOverlap?: boolean }> {
+  const run = tickChain.then(() => executeSchedulerTick(), () => executeSchedulerTick());
+  tickChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+async function executeSchedulerTick(): Promise<{ claimed: number; skippedOverlap?: boolean }> {
+  if (tickActive) {
+    lastTick = { at: new Date().toISOString(), claimed: 0, skippedOverlap: true };
+    return lastTick;
+  }
+  tickActive = true;
+  try {
+    await recoverExecutiveTasks();
+    await protectStarvation();
+    await cooperativePrioritySwitch();
+    await resumePreemptedIfSlotFree();
+    const result = await runWorkerTick({ maxConcurrent: PILOT_CONCURRENCY, preferGrantSlot: true });
+    lastTick = { at: new Date().toISOString(), claimed: result.claimed };
+    await resumePreemptedIfSlotFree();
+    return lastTick;
+  } finally {
+    tickActive = false;
+  }
 }
 
 async function protectStarvation(): Promise<void> {
@@ -72,8 +96,25 @@ async function cooperativePrioritySwitch(): Promise<void> {
   if (!queuedP0 || running.length === 0) return;
   const victim = running.sort((a, b) => b.priority - a.priority)[0];
   if (victim && victim.priority > 0) {
-    await requestPause(victim.id, { email: "system-scheduler" });
+    await requestPause(victim.id, { email: "system-scheduler" }, { reason: "scheduler_preempt" });
   }
+}
+
+export async function resumePreemptedIfSlotFree(): Promise<number> {
+  const status = await workerStatus();
+  const liveLeases = status.leases.filter((l) => new Date(l.expiresAt).getTime() > Date.now()).length;
+  const busy = Math.max(status.running, liveLeases);
+  const slots = Math.max(0, PILOT_CONCURRENCY - busy);
+  if (slots <= 0) return 0;
+  const tasks = await listTasks({ limit: 80 });
+  const preempted = tasks.filter((t) => t.state === "paused" && isSchedulerPauseReason(t.pauseReason));
+  let resumed = 0;
+  for (const task of preempted) {
+    if (resumed >= slots) break;
+    const next = await resumeTask(task.id, { email: "system-scheduler" });
+    if (next.state === "queued") resumed += 1;
+  }
+  return resumed;
 }
 
 export async function produceFromHourlyCycle(cycleId: string): Promise<void> {
@@ -91,4 +132,12 @@ export async function safeCancelDoesNotDiscard(taskId: string): Promise<{ preser
 export async function disconnectDoesNotCancel(taskId: string): Promise<boolean> {
   const before = await getTask(taskId);
   return Boolean(before) && before!.state !== "cancelled";
+}
+
+/** Isolated stand-in for iPhone / Safari disconnect. Live iPhone is UNVERIFIED. */
+export async function iphoneDisconnectDoesNotCancel(taskId: string): Promise<{
+  preserved: boolean;
+  liveIphone: "UNVERIFIED";
+}> {
+  return { preserved: await disconnectDoesNotCancel(taskId), liveIphone: "UNVERIFIED" };
 }

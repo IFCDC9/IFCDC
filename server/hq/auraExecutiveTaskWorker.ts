@@ -19,11 +19,12 @@ import {
   updateStepState,
   workerStatus,
 } from "./auraExecutiveTaskStore";
-import { checkpointCompletedBoundary, transitionTask } from "./auraExecutiveTaskEngine";
+import { checkpointCompletedBoundary, getTask, transitionTask } from "./auraExecutiveTaskEngine";
 import { reserveBudget, reconcileBudget } from "./auraExecutiveTaskBudget";
 import { requestFounderApproval } from "./auraExecutiveTaskApprovals";
 import { enqueueFounderNotification, shouldDedupeNotify } from "./auraExecutiveTaskNotifications";
-import { hqStepExecutors, EXECUTIVE_AI_RESERVE_CENTS, isExecutiveTaskAiEnabled } from "./auraExecutiveTaskExecutors";
+import { hqStepExecutors, isExecutiveTaskAiEnabled } from "./auraExecutiveTaskExecutors";
+import { haltMeteredAi, isMeteredAiHalted } from "./auraExecutiveTaskAiMeter";
 import { stepResultLacksEvidence } from "./auraExecutiveTaskHqIntel";
 
 export type StepExecutor = (step: TaskStep) => Promise<{
@@ -51,13 +52,10 @@ export function setExecutiveCostEstimates(next: Record<string, number> | null): 
   costEstimates = next ? { ...next } : {};
 }
 
-function estimatedCostCents(kind: string): number {
+function estimatedCostCents(kind: string): number | null {
   if (costEstimates[kind] != null) return costEstimates[kind];
-  if (!isExecutiveTaskAiEnabled()) return 0;
-  if (kind === "research" || kind === "assess" || kind === "draft" || kind === "grant_package") {
-    return EXECUTIVE_AI_RESERVE_CENTS;
-  }
-  return 0;
+  if (!isExecutiveTaskAiEnabled() || isMeteredAiHalted()) return 0;
+  return null;
 }
 
 function backoffMs(attempt: number, retryAfterMs?: number): number {
@@ -79,25 +77,35 @@ export async function runWorkerTick(opts?: {
   const workerId = opts?.workerId || `aura-exec-${crypto.randomUUID().slice(0, 8)}`;
   const maxConcurrent = opts?.maxConcurrent ?? PILOT_CONCURRENCY;
   const status = await workerStatus();
-  const slots = Math.max(0, maxConcurrent - status.leases.filter((l) => new Date(l.expiresAt).getTime() > Date.now()).length);
-  let claimed = 0;
-  let completed = 0;
-  let blocked = 0;
+  const liveLeases = status.leases.filter((l) => new Date(l.expiresAt).getTime() > Date.now()).length;
+  const globalBusy = Math.max(status.running, liveLeases);
+  const slots = Math.max(0, Math.min(maxConcurrent, PILOT_CONCURRENCY - globalBusy));
+  const claims: Array<{ taskId: string; step: TaskStep; leaseId: string; fencingToken: number }> = [];
   for (let i = 0; i < slots; i++) {
-    const grantSlotNeeded =
-      opts?.preferGrantSlot !== false && status.leases.every((l) => true) && i === slots - 1;
+    const grantSlotNeeded = opts?.preferGrantSlot !== false && i === slots - 1;
     const claim = await claimNextStep({
       workerId,
       leaseMs: opts?.leaseMs ?? LEASE_MS,
-      preferGrantSlot: grantSlotNeeded && claimed > 0,
+      preferGrantSlot: grantSlotNeeded && claims.length > 0,
     });
     if (!claim) break;
-    claimed += 1;
-    const outcome = await executeClaim(claim.task.id, claim.step, claim.lease.id, claim.lease.fencingToken, opts?.leaseMs ?? LEASE_MS);
-    if (outcome === "completed") completed += 1;
-    if (outcome === "blocked") blocked += 1;
+    claims.push({
+      taskId: claim.task.id,
+      step: claim.step,
+      leaseId: claim.lease.id,
+      fencingToken: claim.lease.fencingToken,
+    });
   }
-  return { claimed, completed, blocked };
+  const outcomes = await Promise.all(
+    claims.map((claim) =>
+      executeClaim(claim.taskId, claim.step, claim.leaseId, claim.fencingToken, opts?.leaseMs ?? LEASE_MS)
+    )
+  );
+  return {
+    claimed: claims.length,
+    completed: outcomes.filter((o) => o === "completed").length,
+    blocked: outcomes.filter((o) => o === "blocked").length,
+  };
 }
 
 async function executeClaim(
@@ -123,6 +131,17 @@ async function executeClaim(
     if (!live) {
       await appendEvent(taskId, "fenced_out", { stepId: step.id, fencingToken });
       return "blocked";
+    }
+    const pauseCheck = await getTask(taskId);
+    if (pauseCheck?.state === "pause_requested") {
+      await transitionTask({
+        taskId,
+        to: "paused",
+        actor: { email: "system-scheduler" },
+        pauseReason: pauseCheck.pauseReason,
+      }).catch(() => undefined);
+      await releaseLease(leaseId, fencingToken);
+      return "paused";
     }
     if (step.kind === "await_approval") {
       await requestFounderApproval({
@@ -160,18 +179,34 @@ async function executeClaim(
     const exec = executors[step.kind] || defaultExecutors.research;
     const output = await exec(step);
     if (reservation.ok) {
-      await reconcileBudget(reservation.reservationId, output.costCents ?? 0);
-    } else if (output.costCents == null) {
+      if (output.costCents == null) {
+        haltMeteredAi("missing_provider_usage");
+        await updateStepState({
+          stepId: step.id,
+          state: "blocked",
+          result: { error: "unverified_cost", preserved: true, costCents: null },
+        });
+        await transitionTask({ taskId, to: "blocked" });
+        await releaseLease(leaseId, fencingToken);
+        return "blocked";
+      }
+      await reconcileBudget(reservation.reservationId, output.costCents);
+    } else if (output.costCents == null && (isExecutiveTaskAiEnabled() || reservation.reason === "unknown_price")) {
+      haltMeteredAi(reservation.reason || "unverified_cost");
       await updateStepState({
         stepId: step.id,
         state: "blocked",
-        result: { error: "unknown_price", preserved: true },
+        result: { error: "unverified_cost", preserved: true, costCents: null },
       });
       await transitionTask({ taskId, to: "blocked" });
       await releaseLease(leaseId, fencingToken);
       return "blocked";
     }
-    const mergedResult = { ...((output.result as object) || {}), milestone: output.milestone, costCents: output.costCents ?? 0 };
+    const mergedResult = {
+      ...((output.result as object) || {}),
+      milestone: output.milestone,
+      costCents: output.costCents ?? 0,
+    };
     if (stepResultLacksEvidence(step.kind, mergedResult)) {
       await updateStepState({
         stepId: step.id,
@@ -211,6 +246,17 @@ async function executeClaim(
     const { listSteps } = await import("./auraExecutiveTaskStore");
     const steps = await listSteps(taskId);
     const remaining = steps.filter((s) => s.state !== "completed" && s.state !== "cancelled");
+    const after = await getTask(taskId);
+    if (after?.state === "pause_requested" && remaining.length > 0) {
+      await transitionTask({
+        taskId,
+        to: "paused",
+        pauseReason: after.pauseReason,
+        actor: { email: "system-scheduler" },
+      }).catch(() => undefined);
+      await releaseLease(leaseId, fencingToken);
+      return "paused";
+    }
     if (remaining.length === 0) {
       const emptyEvidence = steps.some((s) => {
         if (!s.resultJson) return stepResultLacksEvidence(s.kind, null);

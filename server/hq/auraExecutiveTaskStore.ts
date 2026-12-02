@@ -16,6 +16,8 @@ import {
   type WorkerLease,
   DEFAULT_AUTH_POLICY,
   DEFAULT_RETRY_POLICY,
+  PILOT_CONCURRENCY,
+  type TaskPauseReason,
 } from "./auraExecutiveTaskTypes";
 
 let writeChain: Promise<unknown> = Promise.resolve();
@@ -56,6 +58,7 @@ function parseTask(row: Record<string, unknown>): ExecutiveTask {
     version: Number(row.version ?? 1),
     grantQualified: Number(row.grant_qualified) === 1,
     kind: String(row.kind || "generic") as ExecutiveTaskKind,
+    pauseReason: row.pause_reason ? (String(row.pause_reason) as ExecutiveTask["pauseReason"]) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -240,6 +243,7 @@ export async function updateTaskState(opts: {
   cursor?: string | null;
   checkpointId?: string | null;
   actor?: { id?: string; email?: string };
+  pauseReason?: TaskPauseReason | null;
 }): Promise<ExecutiveTask> {
   return serializeSqliteWrite(async () => {
     const db = await getDb();
@@ -258,14 +262,21 @@ export async function updateTaskState(opts: {
       if (opts.expectedVersion != null && current.version !== opts.expectedVersion) {
         throw Object.assign(new Error("Version conflict"), { code: "conflict" });
       }
+      const pauseReason =
+        opts.to === "pause_requested" || opts.to === "paused"
+          ? (opts.pauseReason ?? current.pauseReason)
+          : opts.to === "queued" || opts.to === "running"
+            ? null
+            : (opts.pauseReason === undefined ? current.pauseReason : opts.pauseReason);
       await db.run(
         `UPDATE aura_executive_tasks
          SET state = ?, execution_cursor = COALESCE(?, execution_cursor), checkpoint_id = COALESCE(?, checkpoint_id),
-             version = version + 1, updated_at = ?
+             pause_reason = ?, version = version + 1, updated_at = ?
          WHERE id = ?`,
         opts.to,
         opts.cursor ?? null,
         opts.checkpointId ?? null,
+        pauseReason,
         now,
         opts.taskId
       );
@@ -276,7 +287,7 @@ export async function updateTaskState(opts: {
         opts.taskId,
         opts.actor?.id ?? null,
         opts.actor?.email ?? null,
-        JSON.stringify({ from: current.state, to: opts.to }),
+        JSON.stringify({ from: current.state, to: opts.to, pauseReason }),
         now
       );
       await db.exec("COMMIT");
@@ -399,6 +410,7 @@ export async function claimNextStep(opts: {
         "SELECT COUNT(*) as c FROM aura_executive_tasks WHERE state = 'running'"
       );
       const runningCount = Number(running?.c ?? 0);
+      const globalMax = PILOT_CONCURRENCY;
       const grantRunning = await db.get<{ c: number }>(
         "SELECT COUNT(*) as c FROM aura_executive_tasks WHERE state = 'running' AND grant_qualified = 1"
       );
@@ -429,6 +441,11 @@ export async function claimNextStep(opts: {
       }
       const stepRow = await db.get<Record<string, unknown>>(`${sql} LIMIT 1`, nowIso, nowIso);
       if (!stepRow) {
+        await db.exec("COMMIT");
+        return null;
+      }
+      const taskAlreadyRunning = String(stepRow.task_state || "") === "running";
+      if (!taskAlreadyRunning && runningCount >= globalMax) {
         await db.exec("COMMIT");
         return null;
       }

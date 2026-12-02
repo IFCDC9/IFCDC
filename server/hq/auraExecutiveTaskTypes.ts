@@ -135,9 +135,13 @@ export type ExecutiveTask = {
   version: number;
   grantQualified: boolean;
   kind: ExecutiveTaskKind;
+  /** scheduler_preempt / pause_requested_by_scheduler auto-resume; founder does not. */
+  pauseReason: TaskPauseReason | null;
   createdAt: string;
   updatedAt: string;
 };
+
+export type TaskPauseReason = "scheduler_preempt" | "pause_requested_by_scheduler" | "founder";
 
 export type RetryPolicy = {
   maxRetries: number;

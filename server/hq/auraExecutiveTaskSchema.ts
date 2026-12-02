@@ -159,6 +159,12 @@ export const EXECUTIVE_TASK_MIGRATIONS: Array<{ name: string; sql: string }> = [
       );
     `,
   },
+  {
+    name: "003_aura_executive_pause_reason",
+    sql: `
+      ALTER TABLE aura_executive_tasks ADD COLUMN pause_reason TEXT;
+    `,
+  },
 ];
 
 let migrated = false;

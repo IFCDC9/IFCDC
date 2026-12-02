@@ -19,7 +19,9 @@ import {
   draftBodyTooShort,
   hrPayrollGosPriorityNotes,
   inspectableSkeleton,
+  isGenericDraftPlaceholder,
   loadDetroitWorkspaceSnapshot,
+  loadGrantApplicationRow,
   loadGrantCenterInventory,
   loadGrantOpportunityRow,
   loadGrantWriterDrafts,
@@ -27,8 +29,14 @@ import {
   loadOrgMemoryFacts,
   payloadObject,
   resultLacksRequiredResearchFields,
+  scoreHrPayrollGosSupport,
   type InspectableResult,
 } from "./auraExecutiveTaskHqIntel";
+import { costCentsFromProviderUsage, haltMeteredAi, isMeteredAiHalted } from "./auraExecutiveTaskAiMeter";
+import {
+  prioritizeDiscoveredOpportunities,
+  runApprovedGrantDiscovery,
+} from "./auraExecutiveTaskGrantDiscovery";
 
 export const EXECUTIVE_AI_MAX_TOKENS = 400;
 export const EXECUTIVE_AI_RESERVE_CENTS = 5;
@@ -51,37 +59,75 @@ function wantsDetroit(step: TaskStep): boolean {
 
 async function optionalMeteredSummary(prompt: string): Promise<{
   text: string | null;
-  costCents: number;
+  costCents: number | null;
   unmetered: boolean;
   no_ai_call: boolean;
+  unverified_cost?: boolean;
+  usage?: unknown;
   error?: string;
 }> {
-  if (!isExecutiveTaskAiEnabled()) {
+  if (!isExecutiveTaskAiEnabled() || isMeteredAiHalted()) {
     return { text: null, costCents: 0, unmetered: true, no_ai_call: true };
   }
   const creds = resolveOpenAiCredentials();
   if (!creds) {
-    return { text: null, costCents: 0, unmetered: true, no_ai_call: true, error: "aura_credentials_absent" };
+    haltMeteredAi("aura_credentials_absent");
+    return {
+      text: null,
+      costCents: null,
+      unmetered: false,
+      no_ai_call: true,
+      unverified_cost: true,
+      error: "aura_credentials_absent",
+    };
   }
   try {
     const opts = openAiClientOptions(creds);
+    const model = process.env.AURA_MODEL || "gpt-4o-mini";
+    const systemPrompt =
+      "You are IFCDC AURA. Summarize only the provided HQ evidence. Never invent amounts, deadlines, awards, or eligibility. Unknown stays Unknown. Never present briefing pipeline SUM as verified available funding.";
     const aura = createAuraAI({
       apiKey: opts.apiKey,
       baseURL: opts.baseURL,
       organization: opts.organization,
       project: opts.project,
-      model: process.env.AURA_MODEL || "gpt-4o-mini",
-      systemPrompt:
-        "You are IFCDC AURA. Summarize only the provided HQ evidence. Never invent amounts, deadlines, awards, or eligibility. Unknown stays Unknown. Never present briefing pipeline SUM as verified available funding.",
+      model,
+      systemPrompt,
     });
-    const text = await aura.chat([{ role: "user", content: prompt.slice(0, 4000) }], {
+    const response = await aura.client.chat.completions.create({
+      model,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: prompt.slice(0, 4000) },
+      ],
       temperature: 0.2,
-      maxTokens: EXECUTIVE_AI_MAX_TOKENS,
+      max_tokens: EXECUTIVE_AI_MAX_TOKENS,
     });
-    return { text: text.trim() || null, costCents: EXECUTIVE_AI_RESERVE_CENTS, unmetered: false, no_ai_call: false };
+    const text = (response.choices[0]?.message?.content ?? "").trim() || null;
+    const metered = costCentsFromProviderUsage(response, model);
+    if (metered.unverified) {
+      haltMeteredAi(metered.reason);
+      return {
+        text,
+        costCents: null,
+        unmetered: false,
+        no_ai_call: false,
+        unverified_cost: true,
+        usage: metered.usage,
+        error: metered.reason,
+      };
+    }
+    return {
+      text,
+      costCents: metered.costCents,
+      unmetered: false,
+      no_ai_call: false,
+      usage: metered.usage,
+    };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { text: null, costCents: 0, unmetered: true, no_ai_call: true, error: message };
+    haltMeteredAi(message);
+    return { text: null, costCents: null, unmetered: false, no_ai_call: true, unverified_cost: true, error: message };
   }
 }
 
@@ -95,7 +141,7 @@ function blockedResult(kind: string, reason: string, extras: Partial<Inspectable
     next_actions: extras.next_actions ?? ["Founder: supply a live Grant Center or Detroit source, or inspect HQ records"],
     empty_evidence: true,
     blocked_reason: reason,
-    costCents: extras.costCents ?? 0,
+    costCents: extras.costCents !== undefined ? extras.costCents : 0,
     unmetered: extras.unmetered ?? true,
     no_ai_call: extras.no_ai_call ?? true,
     grant_record_class: extras.grant_record_class,
@@ -105,7 +151,7 @@ function blockedResult(kind: string, reason: string, extras: Partial<Inspectable
 
 async function executeGrantOrResearch(step: TaskStep, kind: string): Promise<{
   result: InspectableResult;
-  costCents: number;
+  costCents: number | null;
   blocked: boolean;
   milestone: string;
 }> {
@@ -150,6 +196,21 @@ async function executeGrantOrResearch(step: TaskStep, kind: string): Promise<{
         : "Detroit workspace not in scope for this step.",
     ];
     const ai = await optionalMeteredSummary(findings.join("\n"));
+    if (ai.unverified_cost) {
+      return {
+        result: blockedResult(kind, "unverified_cost", {
+          findings: [...findings, "Metered AURA usage could not be reconciled to HQ cents (no invented charge)."],
+          evidence: { usage: ai.usage, error: ai.error, samAutoProbe: false },
+          briefing_label: briefing.pipelineLabel,
+          costCents: null,
+          unmetered: false,
+          no_ai_call: ai.no_ai_call,
+        }),
+        costCents: null,
+        blocked: true,
+        milestone: "unverified_cost",
+      };
+    }
     const result = inspectableSkeleton(kind, {
       findings: ai.text ? [...findings, `AURA summary (capped ${EXECUTIVE_AI_MAX_TOKENS} tokens): ${ai.text.slice(0, 800)}`] : findings,
       source_refs: [
@@ -251,34 +312,79 @@ async function executeGrantOrResearch(step: TaskStep, kind: string): Promise<{
     return { result, costCents: 0, blocked: false, milestone: "detroit_report" };
   }
 
-  if (kind === "grant_discover" && inventory.liveOpportunities.length > 0) {
+  if (kind === "grant_discover") {
+    const discovery = await runApprovedGrantDiscovery();
+    const ranked = await prioritizeDiscoveredOpportunities(12);
+    const live = inventory.liveOpportunities;
+    if (live.length === 0 && ranked.length === 0 && !discovery.attempted && !discovery.throttled) {
+      return {
+        result: blockedResult(kind, "empty_evidence", {
+          briefing_label: briefing.pipelineLabel,
+          findings: ["No Grant Center rows and discovery returned nothing."],
+          evidence: { inventory, briefing, discovery },
+        }),
+        costCents: 0,
+        blocked: true,
+        milestone: "evidence_insufficient",
+      };
+    }
+    const scoredLive = live.map((g) => {
+      const hit = ranked.find((r) => r.opportunityId === g.opportunityId);
+      return { ...g, hrPayrollGos: hit || scoreHrPayrollGosSupport({ title: g.title }, g) };
+    });
+    scoredLive.sort((a, b) => {
+      const as = "score" in a.hrPayrollGos ? a.hrPayrollGos.score : null;
+      const bs = "score" in b.hrPayrollGos ? b.hrPayrollGos.score : null;
+      return (bs ?? -1) - (as ?? -1);
+    });
     const findings = [
-      `Grant Center live opportunities (not fixtures): ${inventory.liveOpportunities.length}.`,
-      ...inventory.liveOpportunities.slice(0, 5).map((g) => `${g.title} deadline=${g.deadline} amount=${g.amount} eligibility=${g.eligibility}`),
+      discovery.throttled
+        ? `Grants.gov discovery throttled (last sync ${discovery.lastSyncAt}).`
+        : `Approved discovery providers: ${discovery.providers.join(", ")} (SAM auto-probe forbidden).`,
+      `Grant Center live opportunities (not fixtures): ${live.length}.`,
+      ...scoredLive.slice(0, 5).map((g) => {
+        const s = g.hrPayrollGos as { score: number | null; band: string; unknown: boolean };
+        return `${g.title} deadline=${g.deadline} amount=${g.amount} eligibility=${g.eligibility} hr_payroll_gos=${s.unknown ? "Unknown" : s.band}`;
+      }),
       `Application amounts: ${inventory.applicationAmounts.label} (count ${inventory.applicationAmounts.count}, sum $${inventory.applicationAmounts.sumRequested}).`,
-      `Submitted: ${inventory.submitted.count}. Awarded: ${inventory.awarded.count} (${inventory.awarded.label}). Fixtures excluded: ${inventory.developmentFixtures}.`,
+      `UNVERIFIED gaps: ${discovery.unverifiedGaps.join("; ")}`,
       `Briefing: ${briefing.pipelineLabel}.`,
     ];
     const result = inspectableSkeleton(kind, {
       findings,
-      source_refs: inventory.liveOpportunities.slice(0, 8).map((g) => ({
-        table: "grant_opportunities",
-        id: g.opportunityId,
-        label: g.title,
-        verified: true,
-      })),
-      evidence: { inventory, briefing, orgMemoryFacts: memory.facts, samAutoProbe: false, submission: "not_authorized" },
-      milestones: ["grant_center_inventory"],
-      blockers: inventory.liveOpportunities.every((g) => g.eligibility === "Unknown") ? ["eligibility_unknown_for_listed_rows"] : [],
+      source_refs: [
+        ...live.slice(0, 8).map((g) => ({
+          table: "grant_opportunities",
+          id: g.opportunityId,
+          label: g.title,
+          verified: true,
+        })),
+        { table: "grant_feed_sync", id: "grants_gov", label: discovery.provenance.import_status, verified: discovery.attempted },
+      ],
+      evidence: {
+        inventory,
+        briefing,
+        discovery,
+        ranked,
+        samAutoProbe: false,
+        submission: "not_authorized",
+      },
+      milestones: ["grant_center_inventory", "approved_external_discovery"],
+      blockers: live.every((g) => g.eligibility === "Unknown") ? ["eligibility_unknown_for_listed_rows"] : [],
       next_actions: ["Prioritize HR/payroll/GOS/allowable program costs; Founder approval before any package release"],
-      empty_evidence: false,
-      grant_record_class: "live_opportunity",
+      empty_evidence: live.length === 0 && ranked.length === 0,
+      grant_record_class: live.length ? "live_opportunity" : "unknown",
       briefing_label: briefing.pipelineLabel,
       costCents: 0,
       unmetered: true,
       no_ai_call: true,
     });
-    return { result, costCents: 0, blocked: false, milestone: "grants_discovered" };
+    return {
+      result,
+      costCents: 0,
+      blocked: Boolean(result.empty_evidence),
+      milestone: "grants_discovered",
+    };
   }
 
   return {
@@ -298,7 +404,7 @@ async function executeGrantOrResearch(step: TaskStep, kind: string): Promise<{
 
 async function executeDraft(step: TaskStep): Promise<{
   result: InspectableResult;
-  costCents: number;
+  costCents: number | null;
   blocked: boolean;
   milestone: string;
 }> {
@@ -306,42 +412,109 @@ async function executeDraft(step: TaskStep): Promise<{
   const opportunityId = opportunityIdFrom(step);
   const applicationId = String(payload.applicationId || "").trim();
   const supplied = String(payload.draftBody || payload.body || "").trim();
-  const writer = await loadGrantWriterDrafts(applicationId || undefined);
-  const composedFromWriter = writer.sections.map((s) => `## ${s.label}\n${s.content}`).join("\n\n");
-  const loaded = opportunityId ? await loadGrantOpportunityRow(opportunityId) : null;
-  const org = IFCDC_ORG_PROFILE;
-  const generated = [
-    `## Executive Summary`,
-    `Internal Founder draft for ${loaded?.assessment?.title || "unspecified opportunity"} at ${org.legalName}.`,
-    `Location: ${org.location}. Mission (org profile): ${org.mission}`,
-    `This package is not a submission. Eligibility: ${loaded?.assessment?.eligibility || "Unknown"}. Amount on Grant Center row: ${loaded?.assessment?.amount || "Unknown"}. Deadline: ${loaded?.assessment?.deadline || "Unknown"}.`,
-    `## Statement of Need`,
-    `Need statement uses only HQ-persisted facts. Missing community statistics remain Unknown.`,
-    `## Project Description`,
-    `Activities remain Unknown until program staff confirm scope. No funder contact is authorized.`,
-    `## Budget Narrative`,
-    `HR/payroll/GOS: ${loaded?.assessment?.restrictedPayroll || "Unknown"}. Do not invent line items. Application SUM is not verified available funding.`,
-    supplied ? `## Operator-supplied draft\n${supplied}` : "",
-    composedFromWriter ? `## Grant Writer Studio sections\n${composedFromWriter}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-  const body = generated;
-  if (draftBodyTooShort(body) || (!supplied && writer.bodyChars === 0 && !loaded?.found)) {
+  if (!opportunityId && !applicationId) {
     return {
-      result: blockedResult("draft", "empty_or_short_draft", {
-        evidence: { bodyChars: body.length, min: MIN_DRAFT_BODY_CHARS, writer, loaded },
-        findings: ["Draft body below required length or missing Grant Center/Writer source"],
+      result: blockedResult("draft", "unbound_draft", {
+        findings: ["Grant drafts must bind to a specific grant_applications or grant_opportunities row."],
+        evidence: { opportunityId, applicationId },
       }),
       costCents: 0,
       blocked: true,
       milestone: "evidence_insufficient",
     };
   }
-  if (opportunityId && loaded && (!loaded.found || loaded.blockedReason)) {
+  const application = applicationId ? await loadGrantApplicationRow(applicationId) : null;
+  if (applicationId && (!application?.found || application.blockedReason)) {
+    return {
+      result: blockedResult("draft", application?.blockedReason || "application_id_not_found", {
+        evidence: { application },
+      }),
+      costCents: 0,
+      blocked: true,
+      milestone: "evidence_insufficient",
+    };
+  }
+  const boundOpportunityId = opportunityId || String(application?.row?.opportunity_id || "").trim();
+  if (applicationId && opportunityId && application?.row?.opportunity_id && String(application.row.opportunity_id) !== opportunityId) {
+    return {
+      result: blockedResult("draft", "application_opportunity_mismatch", {
+        findings: ["grant_applications.opportunity_id does not match the bound opportunityId."],
+        evidence: { application, opportunityId },
+      }),
+      costCents: 0,
+      blocked: true,
+      milestone: "evidence_insufficient",
+    };
+  }
+  const writer = await loadGrantWriterDrafts(applicationId || undefined);
+  if (!applicationId && writer.sections.length > 0) {
+    return {
+      result: blockedResult("draft", "unrelated_grant_writer_sections", {
+        findings: ["Unrelated Grant Writer sections without a specific application_id are blocked, not completed."],
+        evidence: { writerPresent: writer.tablePresent, sectionCount: writer.sections.length },
+      }),
+      costCents: 0,
+      blocked: true,
+      milestone: "evidence_insufficient",
+    };
+  }
+  const composedFromWriter = writer.sections.map((s) => `## ${s.label}\n${s.content}`).join("\n\n");
+  const loaded = boundOpportunityId ? await loadGrantOpportunityRow(boundOpportunityId) : null;
+  if (boundOpportunityId && loaded && (!loaded.found || loaded.blockedReason)) {
     return {
       result: blockedResult("draft", loaded.blockedReason || "opportunity_id_not_found", {
         evidence: { loaded },
+      }),
+      costCents: 0,
+      blocked: true,
+      milestone: "evidence_insufficient",
+    };
+  }
+  if (!loaded?.found && !application?.found) {
+    return {
+      result: blockedResult("draft", "unbound_draft", {
+        findings: ["No matching grant_applications or grant_opportunities row."],
+      }),
+      costCents: 0,
+      blocked: true,
+      milestone: "evidence_insufficient",
+    };
+  }
+  const org = IFCDC_ORG_PROFILE;
+  const generated = [
+    `## Executive Summary`,
+    `Internal Founder draft for ${loaded?.assessment?.title || String(application?.row?.title || "")} at ${org.legalName}.`,
+    `Location: ${org.location}. Mission (org profile): ${org.mission}`,
+    `Bound application: ${applicationId || "none"}. Bound opportunity: ${boundOpportunityId || "none"}.`,
+    `This package is not a submission. Eligibility: ${loaded?.assessment?.eligibility || "Unknown"}. Amount on Grant Center row: ${loaded?.assessment?.amount || "Unknown"}. Deadline: ${loaded?.assessment?.deadline || "Unknown"}.`,
+    `## Statement of Need`,
+    `Need statement uses only HQ-persisted facts. Missing community statistics remain Unknown.`,
+    `## Project Description`,
+    `Scope is taken only from the bound Grant Center / application row. No funder contact is authorized.`,
+    `## Budget Narrative`,
+    `HR/payroll/GOS: ${loaded?.assessment?.restrictedPayroll || "Unknown"}. Do not invent line items. Application SUM is not verified available funding.`,
+    supplied ? `## Operator-supplied draft\n${supplied}` : "",
+    composedFromWriter ? `## Grant Writer Studio sections (application ${applicationId})\n${composedFromWriter}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  const body = generated;
+  if (isGenericDraftPlaceholder(body) && !applicationId && !supplied) {
+    return {
+      result: blockedResult("draft", "generic_placeholder_blocked", {
+        evidence: { bodyChars: body.length },
+        findings: ["Generic placeholder draft is blocked, not completed."],
+      }),
+      costCents: 0,
+      blocked: true,
+      milestone: "evidence_insufficient",
+    };
+  }
+  if (draftBodyTooShort(body) || (!supplied && writer.bodyChars === 0 && !loaded?.found)) {
+    return {
+      result: blockedResult("draft", "empty_or_short_draft", {
+        evidence: { bodyChars: body.length, min: MIN_DRAFT_BODY_CHARS, writer, loaded },
+        findings: ["Draft body below required length or missing Grant Center/Writer source"],
       }),
       costCents: 0,
       blocked: true,
@@ -357,7 +530,7 @@ async function executeDraft(step: TaskStep): Promise<{
     findings: [`Draft assembled from HQ sources (${body.length} chars). Founder approval required. Not submitted.`],
     source_refs: [
       ...(loaded?.found
-        ? [{ table: "grant_opportunities", id: opportunityId, label: loaded.assessment?.title || opportunityId, verified: true }]
+        ? [{ table: "grant_opportunities", id: boundOpportunityId, label: loaded.assessment?.title || boundOpportunityId, verified: true }]
         : []),
       { table: "grant_writer_sections", id: applicationId || null, label: "Grant Writer Studio", verified: writer.bodyChars > 0 },
     ],
@@ -378,7 +551,7 @@ async function executeDraft(step: TaskStep): Promise<{
 
 async function executeGrantPackage(step: TaskStep): Promise<{
   result: InspectableResult;
-  costCents: number;
+  costCents: number | null;
   blocked: boolean;
   milestone: string;
 }> {
@@ -422,7 +595,7 @@ async function executeGrantPackage(step: TaskStep): Promise<{
 }
 
 function wrap(
-  run: (step: TaskStep) => Promise<{ result: InspectableResult; costCents: number; blocked: boolean; milestone: string }>
+  run: (step: TaskStep) => Promise<{ result: InspectableResult; costCents: number | null; blocked: boolean; milestone: string }>
 ): StepExecutor {
   return async (step) => {
     try {

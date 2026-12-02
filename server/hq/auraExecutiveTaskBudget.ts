@@ -57,7 +57,7 @@ export async function budgetSnapshot(): Promise<{
     dailyUsedCents,
     windowUsedCents,
     meterHonesty:
-      "Ledger increments only when reserveBudget writes aura_usage_ledger. Default step executors reconcile 0¢ and do not call live AI. Isolated tests use a temp IFCDC_DATA_DIR. Production meter is UNVERIFIED without Founder HQ sign-in.",
+      "Ledger increments only when reserveBudget writes aura_usage_ledger. Actual cents require provider usage JSON plus an HQ price table (absent — UNVERIFIED). Do not treat reserved ceilings as charges. AURA_EXECUTIVE_TASK_AI default off. Isolated tests use a temp IFCDC_DATA_DIR.",
   };
 }
 

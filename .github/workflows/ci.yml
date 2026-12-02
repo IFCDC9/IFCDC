@@ -52,6 +52,9 @@ jobs:
       - name: HQ notification test center
         run: node --import tsx --test --test-concurrency=1 script/hq-notification-test-center.test.ts
 
+      - name: AURA executive task engine (isolated)
+        run: npm run test:aura-executive-tasks
+
       - name: Run Tests
         run: npm test
 

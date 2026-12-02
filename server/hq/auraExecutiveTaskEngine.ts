@@ -14,6 +14,7 @@ import {
   type ExecutiveTaskState,
   type RetryPolicy,
   type StepKind,
+  type TaskPauseReason,
   type TaskPriority,
 } from "./auraExecutiveTaskTypes";
 import { assertStepKindAllowed, isAuthenticatedFounder } from "./auraExecutiveTaskPolicy";
@@ -90,6 +91,7 @@ export async function transitionTask(opts: {
   actor?: { id?: string; email?: string; role?: string };
   cursor?: string | null;
   checkpointId?: string | null;
+  pauseReason?: TaskPauseReason | null;
 }): Promise<ExecutiveTask> {
   const task = await getTask(opts.taskId);
   if (!task) throw Object.assign(new Error("Task not found"), { code: "not_found" });
@@ -104,23 +106,49 @@ export async function transitionTask(opts: {
     cursor: opts.cursor,
     checkpointId: opts.checkpointId,
     actor: opts.actor,
+    pauseReason: opts.pauseReason,
   });
   return persisted;
 }
 
-export async function requestPause(taskId: string, actor?: { id?: string; email?: string }): Promise<ExecutiveTask> {
+function inferPauseReason(actor?: { id?: string; email?: string }, explicit?: TaskPauseReason): TaskPauseReason {
+  if (explicit) return explicit;
+  const email = String(actor?.email || "");
+  if (email === "system-scheduler" || email === "system-scheduler@ifcdc.org") return "scheduler_preempt";
+  return "founder";
+}
+
+export function isSchedulerPauseReason(reason: string | null | undefined): boolean {
+  return reason === "scheduler_preempt" || reason === "pause_requested_by_scheduler";
+}
+
+export async function requestPause(
+  taskId: string,
+  actor?: { id?: string; email?: string },
+  opts?: { reason?: TaskPauseReason }
+): Promise<ExecutiveTask> {
   const task = await getTask(taskId);
   if (!task) throw Object.assign(new Error("Task not found"), { code: "not_found" });
-  if (task.state === "running") return transitionTask({ taskId, to: "pause_requested", actor });
-  if (task.state === "queued") return transitionTask({ taskId, to: "paused", actor });
+  const pauseReason = inferPauseReason(actor, opts?.reason);
+  if (task.state === "running") return transitionTask({ taskId, to: "pause_requested", actor, pauseReason });
+  if (task.state === "queued") return transitionTask({ taskId, to: "paused", actor, pauseReason });
   return task;
 }
 
-export async function resumeTask(taskId: string, actor?: { id?: string; email?: string }): Promise<ExecutiveTask> {
+export async function resumeTask(
+  taskId: string,
+  actor?: { id?: string; email?: string },
+  opts?: { allowFounderPause?: boolean }
+): Promise<ExecutiveTask> {
   const task = await getTask(taskId);
   if (!task) throw Object.assign(new Error("Task not found"), { code: "not_found" });
+  const schedulerActor =
+    actor?.email === "system-scheduler" || actor?.email === "system-scheduler@ifcdc.org";
+  if (schedulerActor && task.pauseReason === "founder" && opts?.allowFounderPause !== true) {
+    return task;
+  }
   if (task.state === "paused" || task.state === "pause_requested") {
-    return transitionTask({ taskId, to: "queued", actor });
+    return transitionTask({ taskId, to: "queued", actor, pauseReason: null });
   }
   return task;
 }

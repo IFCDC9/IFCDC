@@ -82,6 +82,9 @@ services:
       # AURA Executive Task Engine 2.0 — Founder review only. Default disabled. Do not enable without review.
       - key: AURA_EXECUTIVE_TASKS_ENABLED
         value: "false"
+      # Metered executive AURA — Founder only. Must stay off until authorized.
+      - key: AURA_EXECUTIVE_TASK_AI
+        value: "false"
       - key: HQ_TAPIS_LAUNCH_URL
         sync: false
       - key: HQ_INCLUSIVE_LAUNCH_URL

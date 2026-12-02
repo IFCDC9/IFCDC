@@ -48,7 +48,7 @@ export type InspectableResult = {
   empty_evidence: boolean;
   grant_record_class?: GrantRecordClass;
   briefing_label?: string;
-  costCents: number;
+  costCents: number | null;
   unmetered?: boolean;
   no_ai_call?: boolean;
   blocked_reason?: string;
@@ -308,14 +308,13 @@ export async function loadGrantWriterDrafts(applicationId?: string): Promise<{
     return { tablePresent: false, sections: [], bodyChars: 0 };
   }
   const db = await getDb();
-  const rows = applicationId
-    ? ((await db.all(
-        `SELECT section_key, section_label, content, word_count FROM grant_writer_sections WHERE application_id = ? ORDER BY section_key`,
-        applicationId
-      )) as Record<string, unknown>[])
-    : ((await db.all(
-        `SELECT section_key, section_label, content, word_count FROM grant_writer_sections LIMIT 20`
-      )) as Record<string, unknown>[]);
+  if (!applicationId) {
+    return { tablePresent: true, sections: [], bodyChars: 0 };
+  }
+  const rows = ((await db.all(
+    `SELECT section_key, section_label, content, word_count FROM grant_writer_sections WHERE application_id = ? ORDER BY section_key`,
+    applicationId
+  )) as Record<string, unknown>[]);
   const sections = (rows || []).map((row) => ({
     key: String(row.section_key ?? ""),
     label: String(row.section_label ?? row.section_key ?? ""),
@@ -398,6 +397,67 @@ export async function loadLabeledBriefing(): Promise<{
   }
 }
 
+export function scoreHrPayrollGosSupport(
+  row: Record<string, unknown>,
+  assessment: GrantAssessment
+): { score: number | null; band: string; unknown: boolean; keywords: string[] } {
+  const blob = `${row.allowable_costs || ""} ${row.description || ""} ${row.title || ""} ${row.eligibility || ""} ${assessment.gosPersonnelIndirect} ${assessment.restrictedPayroll}`.toLowerCase();
+  const keywords: string[] = [];
+  let score = 0;
+  if (/payroll|personnel|salary|fringe|\bhr\b/.test(blob)) {
+    keywords.push("hr_payroll");
+    score += 3;
+  }
+  if (/\bgos\b|general operating|unrestricted operating/.test(blob)) {
+    keywords.push("gos");
+    score += 3;
+  }
+  if (/program cost|allowable program|program support/.test(blob)) {
+    keywords.push("programs");
+    score += 2;
+  }
+  if (!keywords.length) {
+    return { score: null, band: "Unknown", unknown: true, keywords };
+  }
+  return {
+    score,
+    band: score >= 6 ? "high" : score >= 3 ? "medium" : "low",
+    unknown: false,
+    keywords,
+  };
+}
+
+export async function loadGrantApplicationRow(applicationId: string): Promise<{
+  found: boolean;
+  row: Record<string, unknown> | null;
+  blockedReason: string | null;
+}> {
+  const id = applicationId.trim();
+  if (!id) return { found: false, row: null, blockedReason: "application_id_missing" };
+  const names = await tableColumnSet("grant_applications");
+  if (!names.has("id")) {
+    return { found: false, row: null, blockedReason: "grant_applications_table_missing" };
+  }
+  const db = await getDb();
+  const columns = ["id", "opportunity_id", "title", "status", "amount_requested"].filter((c) => names.has(c));
+  const row = (await db.get(
+    `SELECT ${columns.join(", ")} FROM grant_applications WHERE id = ? LIMIT 1`,
+    id
+  )) as Record<string, unknown> | undefined;
+  if (!row) return { found: false, row: null, blockedReason: "application_id_not_found" };
+  return { found: true, row, blockedReason: null };
+}
+
+export function isGenericDraftPlaceholder(body: string): boolean {
+  const text = body.toLowerCase();
+  return (
+    /unspecified opportunity/.test(text) ||
+    /activities remain unknown until program staff/.test(text) ||
+    /lorem ipsum/.test(text) ||
+    /generic placeholder/.test(text)
+  );
+}
+
 export function hrPayrollGosPriorityNotes(row: Record<string, unknown>, assessment: GrantAssessment): string[] {
   const blob = `${row.allowable_costs || ""} ${row.description || ""} ${row.title || ""} ${assessment.gosPersonnelIndirect}`.toLowerCase();
   const notes: string[] = [];
@@ -433,7 +493,7 @@ export function inspectableSkeleton(kind: string, extras: Partial<InspectableRes
     empty_evidence: extras.empty_evidence ?? false,
     grant_record_class: extras.grant_record_class,
     briefing_label: extras.briefing_label,
-    costCents: extras.costCents ?? 0,
+    costCents: extras.costCents !== undefined ? extras.costCents : 0,
     unmetered: extras.unmetered ?? true,
     no_ai_call: extras.no_ai_call ?? true,
     blocked_reason: extras.blocked_reason,
