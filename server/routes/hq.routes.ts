@@ -43,6 +43,7 @@ import enterpriseReadinessRouter from "./enterpriseReadiness.routes";
 import enterpriseHealthRouter from "./enterpriseHealth.routes";
 import autonomousOpsRouter from "./auraAutonomousOps.routes";
 import auraExecutiveTasksRouter from "./auraExecutiveTasks.routes";
+import educationRouter from "./education.routes";
 import auraMusicNodeRouter from "./auraMusicNode.routes";
 import auraOpsVerifyRouter from "./auraOpsVerify.routes";
 import {
@@ -121,6 +122,7 @@ router.use("/enterprise-readiness", enterpriseReadinessRouter);
 router.use("/enterprise-health", enterpriseHealthRouter);
 router.use("/aura/autonomous", autonomousOpsRouter);
 router.use("/aura/executive-tasks", auraExecutiveTasksRouter);
+router.use("/education", educationRouter);
 router.use("/aura/ops", auraOpsVerifyRouter);
 router.use("/aura/music", auraMusicNodeRouter);
 
@@ -844,7 +846,7 @@ router.get("/aura/status", hqAuthRequired, async (_req, res) => {
 router.post("/aura/search", hqAuthRequired, requireHQModule("aura"), async (req, res) => {
   const query = String(req.body?.query ?? "").trim();
   if (query.length < 2) return res.status(400).json({ error: "Query must be at least 2 characters" });
-  res.json({ results: await searchHqModules(query), query });
+  res.json({ results: await searchHqModules(query, 20, req.hqUser), query });
 });
 
 router.get("/aura/departments", hqAuthRequired, requireHQModule("aura"), async (_req, res) => {

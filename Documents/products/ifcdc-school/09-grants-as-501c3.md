@@ -1,0 +1,73 @@
+# Grants IFCDC can pursue **now** as a 501(c)(3) (not as an approved school)
+
+**PROPOSED — NOT APPROVED as a school.** Education feature freeze at PR **#94** SHA **`95ff14f`**. Flag **false**. **Do not merge/deploy/activate/spend.** See `Documents/products/IFCDC-EDUCATION-ACTIVATION-BLOCKERS.md`.
+
+**Operational priority:** eligible notices for **existing** IFCDC **HR, payroll, GOS, and programs** — not School of Technology / Board school startup. IFCDC **is** a 501(c)(3) public charity on Letter 947 **2025-11-06**, effective **2025-10-21**, EIN **47-3125994**, 509(a)(2). **Continuous exemption since 2015 is not claimed.**
+
+**Refresh:** official pages fetched **2026-12-02** (AmeriCorps funding list, VISTA RFCP, ASN competition page, simpler.grants.gov ASN + NSF 26-503 + HUD Community Compass, NJDOL `grants.shtml`). **Never invented amounts or eligibility.** Restricted ≠ payroll. **WIOA ITA / ETPL not claimed.** HQ **never auto-submits.** Production Grant Center DB **not queried**.
+
+This section lists **types** of funding a New Jersey 501(c)(3) **might** pursue **without** claiming PCS/ETPL approval, then **actual open notices**.
+
+## Cannot claim now
+
+| Type | Why blocked |
+|---|---|
+| WIOA Individual Training Accounts / ETPL tuition | NJDOL: ETPL listing after a **qualified government agency** school approval. PCS initial **includes** ETPL. IFCDC **not** ETPL. My Career NJ quotes C:34:15C-10.2: providers **not** on ETPL shall not receive federal or State **job training funds**. |
+| NJDOL “state training grant opportunities administered by NJDOL” tied to ETPL | Same providers page. **After PCS/ETPL.** |
+| Advertising as an approved training provider on Training Explorer | Requires ETPL. |
+
+## Opportunity **types** (official classes — not a determination that IFCDC wins)
+
+| Need | Type (class of program) | Official / HQ note |
+|---|---|---|
+| General operating (GOS) | Unrestricted philanthropy; some federal **indirect** only if an **award exists** and NICRA or de minimis is allowed | NICRA **none located**. Charitable registration / Short Form Standing **not found** — many **NJ** solicitations require it. **Unknown** which GOS funders are open today (Grant Center live DB **not queried**). |
+| Equipment | Federal/state/foundation NOFOs that **allow equipment** for a **nonprofit** applicant whose **project** matches — **school equipment is not a PCS substitute** | Division slug `technology_infrastructure` exists in HQ profile. **No school equipment award on file.** |
+| Workforce **without** being a listed ITA provider | Grants to CBOs for career services, incumbent/customized/OJT (WIOA ETPL **exemptions** in 20 CFR § 680.530) — **these do not exempt occupational skills training to the public from NJ PCS law** | NJDOL providers page. IFCDC must **not** use a workforce grant to run an unapproved PCS. |
+| Youth / adult **education** (non-PCS) | Mentoring, literacy partners, commemorative/civic, after-school — **if** the NOFO does not require being a licensed school | Distinct from occupational PCS. Do not relabel School of Technology as these. |
+| Federal competitive grants to nonprofits | Grants.gov applicant type **nonprofit** (2 CFR 200) | Eligibility is **NOFO-specific**. Keyword match is not a gate pass (`GRANT-NOFO-ELIGIBILITY.md`). |
+| Local government / CDBG subrecipient | Municipality or county as applicant | **Unknown** open RFPs this session. |
+
+## Existing Grant Center / product **rows** (documentation only — live DB not queried)
+
+| Record | HQ already says | School of Technology? | Amounts |
+|---|---|---|---|
+| **EPA-OW-OWM-26-03** | `GRANT-FOUNDER-CONVERSION.md`: Founder GO **to build, not submit**; package close **2026-10-15**; `ready_to_submit = 0`; **not submitted** | Water workforce Area 3, **not** IT PCS. Deadline **past** as of 2026-12-02. | Draft request figures for **that NOFO only**. **Not** an award. **Not** school startup. |
+| Monmouth **CC-13-2027** mentoring | `FUNDING-OPERATIONAL-DASHBOARD-2026-10-11.md`: **NO-GO** | Not PCS | Published category **$100,000** is **not** a request and **not** guaranteed. Deadline in that dashboard was 2026-10-27. |
+| Stone / Mary Owen Borden / Grunin | Governance **drafts not submitted** | Not PCS | **Unknown / not awards.** Borden published averages in HQ notes are **not** guaranteed. |
+| MLK 2027 mini-grant drafts | Drafts / send-not-transmitted files in governance-drafts | Civic/mentoring, not PCS | Draft local request **$1,000** appears in founder-approval screen notes — **not treated as submitted or awarded here.** |
+| Form 990-N | $0 receipts 2023–2025 | Weakens capacity narratives | **$0** as recorded |
+| Live Grant Center queue | Engines exist; **this session did not query production DB** | — | **Unknown** current open list |
+
+**Current open opportunities that pay School of Technology payroll/GOS/equipment: none verified.** School remains unapproved. Priority is **existing nonprofit operations**, not PCS/Board payroll.
+
+## Actual notices (official URLs; eligibility **as stated**; as of 2026-12-02 evening ET)
+
+Published **program envelopes** on NJDOL `grants.shtml` (e.g. SYWEP **$9,000,000**, NJBUILD WMVIC **$1,500,000**, GAINS R1 **$6,000,000.00**) are **competition totals**, **not** IFCDC requests or awards. NSF 26-503 listing expected project funding / award min–max are **program figures**, **not** IFCDC amounts.
+
+| Opportunity | Official URL | Deadline **as stated** | Eligibility **as stated** | Allowable HR / payroll / GOS / program **as stated** | Apply now as 501(c)(3)? |
+|---|---|---|---|---|---|
+| **FY 2027 AmeriCorps VISTA** concept papers | [VISTA RFCP](https://www.americorps.gov/funding-opportunity/fy-2027-americorps-vista-request-concept-papers); [funding list](https://www.americorps.gov/partner/funding-opportunities) (Status: **Open**, Cycle 1 deadline shown **January 7, 2027**); [FY27 guidance PDF](https://www.americorps.gov/sites/default/files/document/2026-10/FY27_AmeriCorps_VISTA_Annual_Program_Guidance.pdf) | Cycle 1 **January 7, 2027**; Cycle 2 **March 4, 2027**. Live webinar listed **Dec 3, 2026**. | Public or private **nonprofit** or public agency (page cites 45 CFR § 2556.100). **Active SAM + UEI** required. Anti-poverty **capacity building** (Economic Opportunity, Education, etc.). | **Volunteers / capacity building.** Living allowance **≠** salary. Support-grant budget instructions exist; **Unknown** whether IFCDC would receive grant funds until invited application rules. **Not unrestricted HQ payroll / GOS.** | **Class: nonprofit.** SAM Active: **UNVERIFIED**. Fit: **Unknown**. **Do not contact** MidAtlantic from this file. |
+| **FY 2027 AmeriCorps State and National Competitive** (`AC-08-28-26`) | [AmeriCorps ASN page](https://www.americorps.gov/funding-opportunity/fy-2027-americorps-state-national-grants); [simpler.grants.gov](https://simpler.grants.gov/opportunity/a608fb60-115f-4dbe-9b10-4b5efb6e8f5c) (**Open**, closing **January 13, 2027**); [NOFO PDF](https://www.americorps.gov/sites/default/files/document/2026-08/FY27_ASNCompetitiveNotice_Final.508.pdf) | **January 13, 2027**, 5:00 p.m. ET. **Single-state** applicants must use the NJ commission, which **may** set an **earlier** deadline — **Unknown** this session. | Listing includes **nonprofits with and without 501(c)(3)**. SAM Active + UEI. | Cost-reimbursement applications include **staff salaries/fringe** as **budget categories** in published application instructions (restricted to the **awarded project**). AmeriCorps Volunteer **living allowance is not a salary**. Cost-reimbursement **match 24%** first three-year period **as previously cited in NOFO**; listing marks **cost sharing: Yes**. Fixed-amount: **no match as stated in prior NOFO read**. **Restricted ≠ HQ payroll.** **Not GOS.** | **Class: yes.** NJ commission date / member minimums / match source given 990-N **$0**: **Unknown**. |
+| **NJDOL FY2027 SYWEP** | [grants.shtml](https://www.nj.gov/labor/research-info/grants.shtml); [NGO PDF](https://www.nj.gov/labor/assets/PDFs/Grants/FY27/11-5-26%20Revised%20FY27_02_SYWEP_NGO.pdf) | LOI **Dec 7, 2026** noon; **mandatory** TA **Dec 8, 2026** 10:00 a.m.; application **Dec 21, 2026** noon via **IGX**. **Unchanged** vs listing fetch. | Listing funds WDBs/youth worksites; **lead-applicant class in the NGO PDF** (prior packet): **only** local WDBs, NJ municipalities, and **agencies that previously received SYWEP awards**. Listing page this fetch did **not** reprint that sentence — treat lead class as **NGO PDF**, not guessed from HQ. | NGO (prior packet): **personnel (salaries + fringe)**; admin **≤10%**; direct services; participant stipends **$3,400** × enrollment; max **$4,160** cost/participant **as stated**. Listing program envelope **$9,000,000** is **not** an IFCDC award. **Restricted ≠ HQ payroll.** | **Not eligible as lead** unless prior SYWEP awardee (**Unknown / not found** in HQ). Partner/worksite is **not** unrestricted payroll. **Do not email** YouthPrograms from this file. |
+| **NJDOL STEP-UP** (DVRS Pre-ETS NCO) | [grants.shtml](https://www.nj.gov/labor/research-info/grants.shtml); [NCO PDF](https://www.nj.gov/labor/assets/PDFs/Grants/FY27/2027%20Step-Up%20NCO%20Final.pdf) | LOI **Nov 23, 2026** (**past**); application **Dec 4, 2026** 3 p.m. to DVRSContracts. **Still listed.** | Private/public **nonprofits**, ILCs, FBOs, CRPs with capacity to serve students with disabilities. | Prior NCO read: Schedule A **personnel + fringe**; indirect **≤15%**; Pre-ETS / STEP-UP services. **Not GOS.** Base award language in prior packet is the NCO’s **established base for the one contract**, **not** an IFCDC award. | **Class: nonprofit.** LOI **past**. Late application accepted: **Unknown**. **Do not email** DVRSContracts. **Not** a PCS substitute. |
+| **NJBUILD FY27 WMVIC** | [grants.shtml](https://www.nj.gov/labor/research-info/grants.shtml) | LOI **Dec 2, 2026** noon — **PAST** as of this refresh (after 12:00 p.m. ET). Application **Dec 9, 2026** noon. | Includes **public or private non-profit organizations (including CBOs)**; also ETPL entities. Open to orgs that **did not** receive FY2026 WMIC Round 2 **and** new applicants **as stated**. | Construction-trades **training, placement, supportive services** **as stated**. Listing envelope **$1,500,000** is **not** an IFCDC award. **Not** IT PCS / School of Technology payroll. **Not GOS.** | **Class: nonprofit** if LOI still accepted — **Unknown** after noon. Occupational scope is **construction**. Founder-only. **Do not contact** NJBuildPrograms from this file. |
+| **NJDOL VRF** (SCI/BI) | [grants.shtml](https://www.nj.gov/labor/research-info/grants.shtml) | LOI **Dec 1, 2026** noon (**past**); mandatory TA **Dec 2, 2026** 11 a.m. (**past** as of this evening refresh); application **Dec 11, 2026** 3 p.m. | Private or public **non-profits**, ILCs, FBOs, CRPs, hospitals/medical facilities. | Vocational resource facilitation **as stated**. Line-item payroll: **Unknown** until Founder reads the NCO PDF. **Not GOS.** Specialized **SCI/BI medical-rehab**. | **Class: nonprofit.** LOI/TA **past**. **Do not email** from this file. |
+| **NJDOL GAINS FY27 R1** | [grants.shtml](https://www.nj.gov/labor/research-info/grants.shtml) | LOI **Nov 27, 2026** noon (**past**); application **Dec 4, 2026** noon. | Includes **public or private non-profit organizations** / CBOs **who are developing new or building upon existing Registered Apprenticeship**. | RAP development **as stated**. Listing envelope **$6,000,000.00** is **not** an IFCDC award. | IFCDC RAP: **Unknown**. **Not** apply-now GOS. |
+| **NJDOL IRFP FY27** | [grants.shtml](https://www.nj.gov/labor/research-info/grants.shtml) | Application **Feb 1, 2027** noon. | **Science and technology companies** (large >25 employees; small 2–24). | Fellowships with those companies **as stated**. | **Not** a CDC applicant class **as stated**. |
+| **NSF 26-503 CyberAI SFS** Innovation Track | [simpler.grants.gov](https://simpler.grants.gov/opportunity/c3b72a13-83cd-4e74-83d4-a8f130d8cc1b) (**Open**, Innovation Track closing **April 5, 2027**; last updated **Oct 7, 2026**) | Innovation Track **April 5, 2027**. Scholarship Track not treated as IFCDC-eligible. | Innovation Track: **IHEs** and “Non-profit, **non-academic** organizations: independent museums, observatories, research laboratories, professional societies, and **similar organizations** … directly associated with educational or research activities.” Scholarship Track: **IHEs only**. PI appointment rules **as stated**. | NSF education/workforce **as stated**. Listing expected awards / min–max are **program figures**, **not** IFCDC amounts. Documents: “No documents are currently available” on fetch. | **Unknown** whether a CDC is a “similar organization.” **Do not claim IHE eligibility.** Not school approval. |
+| **HUD Community Compass** | [simpler.grants.gov forecast](https://simpler.grants.gov/opportunity/650db304-f89d-4324-9ba8-db86a08c6801) | **Forecasted** (not posted) as of this fetch despite forecasted post date **Nov 5, 2026**. Forecast due **Feb 3, 2027**. | Forecast lists nonprofits among eligible classes. | TA/capacity **as stated on forecast**. | **Not open.** Do not treat as posted. |
+| **EPA-OW-OWM-26-03** | HQ `GRANT-FOUNDER-CONVERSION.md` | Application **Oct 15, 2026** — **past**. | Nonprofits **as stated** in that NOFO. | Water workforce — **not** IT PCS. | **Closed.** Not submitted. |
+
+### Themes with **none verified open** (refresh 2026-12-02)
+
+| Theme | Result |
+|---|---|
+| Unrestricted **general operating** (GOS) federal/state NOFO | **None verified open** |
+| **Equipment-only** NOFO for a nonprofit IT lab | **None verified open** |
+| **ED adult education / AEFLA** competitive notice | **None verified open** |
+| **DOL ETA** general competitive workforce | **ETA-TEGL-02-26** remains **named-entity** path in prior packet — IFCDC named: **Unknown / not verified**. **Not** a general nonprofit apply-now. |
+| Digital Literacy NGO | Deadline **July 2, 2026** — **past** (listing still archives the notice) |
+
+**Highest-priority class matches for existing-ops HR/program (not a GO, not school):** AmeriCorps ASN (staff budget categories **if** cost-reimbursement — still **restricted** + **match Unknown** + **SAM UNVERIFIED**); STEP-UP personnel schedule (LOI past; application **Dec 4**); SYWEP personnel **only if** lead class is met (**likely no**); VISTA (**capacity / not salary**). **None** is unrestricted payroll or GOS.
+
+**Policy reminder:** personnel is allowable **only** if the **awarded** NOFO allows personnel **and** time is allocable. Restricted awards are not HQ payroll.

@@ -52,6 +52,9 @@ jobs:
       - name: HQ notification test center
         run: node --import tsx --test --test-concurrency=1 script/hq-notification-test-center.test.ts
 
+      - name: HQ Education & Workforce Center
+        run: node --import tsx --test --test-concurrency=1 script/hq-education-workforce-center.test.ts
+
       - name: Run Tests
         run: npm test
 
