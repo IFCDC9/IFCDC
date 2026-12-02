@@ -423,10 +423,15 @@ export async function claimNextStep(opts: {
     const nowIso = now.toISOString();
     await db.exec("BEGIN IMMEDIATE");
     try {
-      const running = await db.get<{ c: number }>(
-        "SELECT COUNT(*) as c FROM aura_executive_tasks WHERE state = 'running'"
+      const occupied = await db.get<{ c: number }>(
+        `SELECT COUNT(*) as c FROM (
+           SELECT id AS task_id FROM aura_executive_tasks WHERE state = 'running'
+           UNION
+           SELECT task_id FROM aura_worker_leases WHERE expires_at > ?
+         )`,
+        nowIso
       );
-      const runningCount = Number(running?.c ?? 0);
+      const runningCount = Number(occupied?.c ?? 0);
       const globalMax = PILOT_CONCURRENCY;
       const grantRunning = await db.get<{ c: number }>(
         "SELECT COUNT(*) as c FROM aura_executive_tasks WHERE state = 'running' AND grant_qualified = 1"
@@ -507,6 +512,16 @@ export async function claimNextStep(opts: {
         nowIso,
         task.id
       );
+      await db.run(
+        `INSERT INTO aura_task_events (id, task_id, event_type, actor_id, actor_email, payload_json, created_at)
+         VALUES (?, ?, 'state', ?, ?, ?, ?)`,
+        crypto.randomUUID(),
+        task.id,
+        null,
+        opts.workerId,
+        JSON.stringify({ from: task.state, to: "running", stepId: step.id }),
+        nowIso
+      );
       await db.exec("COMMIT");
       const lease: WorkerLease = {
         id: leaseId,
@@ -581,6 +596,20 @@ export async function expireLeases(now = new Date()): Promise<number> {
         "UPDATE aura_task_steps SET state = 'queued' WHERE id = ? AND state = 'running'",
         row.step_id
       );
+      const task = await db.get<{ state: string }>("SELECT state FROM aura_executive_tasks WHERE id = ?", row.task_id);
+      if (task?.state === "running") {
+        await db.run(
+          "UPDATE aura_executive_tasks SET state = 'queued', version = version + 1, updated_at = ? WHERE id = ? AND state = 'running'",
+          iso,
+          row.task_id
+        );
+      } else if (task?.state === "pause_requested") {
+        await db.run(
+          "UPDATE aura_executive_tasks SET state = 'paused', version = version + 1, updated_at = ? WHERE id = ? AND state = 'pause_requested'",
+          iso,
+          row.task_id
+        );
+      }
       await db.run(
         `INSERT INTO aura_task_events (id, task_id, event_type, payload_json, created_at)
          VALUES (?, ?, 'lease_expired', ?, ?)`,
@@ -639,17 +668,34 @@ export async function workerStatus(): Promise<{
     "SELECT * FROM aura_worker_leases ORDER BY heartbeat_at DESC"
   )) as unknown as Record<string, unknown>[];
   const counts = await countByState();
+  const mapped = leases.map((row) => ({
+    id: String(row.id),
+    workerId: String(row.worker_id),
+    taskId: String(row.task_id),
+    stepId: String(row.step_id),
+    fencingToken: Number(row.fencing_token),
+    expiresAt: String(row.expires_at),
+    heartbeatAt: String(row.heartbeat_at),
+  }));
+  const liveLeaseTasks = new Set(
+    mapped.filter((l) => new Date(l.expiresAt).getTime() > Date.now()).map((l) => l.taskId)
+  );
   return {
-    leases: leases.map((row) => ({
-      id: String(row.id),
-      workerId: String(row.worker_id),
-      taskId: String(row.task_id),
-      stepId: String(row.step_id),
-      fencingToken: Number(row.fencing_token),
-      expiresAt: String(row.expires_at),
-      heartbeatAt: String(row.heartbeat_at),
-    })),
-    running: counts.running || 0,
+    leases: mapped,
+    running: Math.max(counts.running || 0, liveLeaseTasks.size),
     queued: counts.queued || 0,
   };
+}
+
+export async function queuedHigherPriorityThan(taskId: string): Promise<boolean> {
+  await ensureAuraExecutiveTaskTables();
+  const db = await getDb();
+  const task = await db.get<{ priority: number }>("SELECT priority FROM aura_executive_tasks WHERE id = ?", taskId);
+  if (!task) return false;
+  const row = await db.get<{ c: number }>(
+    "SELECT COUNT(*) as c FROM aura_executive_tasks WHERE state = 'queued' AND id != ? AND priority < ?",
+    taskId,
+    Number(task.priority)
+  );
+  return Number(row?.c ?? 0) > 0;
 }

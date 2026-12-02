@@ -29,6 +29,7 @@ import {
   listTasks,
   updateTaskPriority,
   updateTaskState,
+  workerStatus,
 } from "./auraExecutiveTaskStore";
 import { ensureAuraExecutiveTaskTables } from "./auraExecutiveTaskSchema";
 
@@ -130,8 +131,24 @@ export async function requestPause(
   const task = await getTask(taskId);
   if (!task) throw Object.assign(new Error("Task not found"), { code: "not_found" });
   const pauseReason = inferPauseReason(actor, opts?.reason);
-  if (task.state === "running") return transitionTask({ taskId, to: "pause_requested", actor, pauseReason });
+  if (task.state === "running") {
+    const status = await workerStatus();
+    const liveLease = status.leases.some(
+      (l) => l.taskId === taskId && new Date(l.expiresAt).getTime() > Date.now()
+    );
+    if (!liveLease) {
+      return transitionTask({ taskId, to: "paused", actor, pauseReason });
+    }
+    return transitionTask({ taskId, to: "pause_requested", actor, pauseReason });
+  }
   if (task.state === "queued") return transitionTask({ taskId, to: "paused", actor, pauseReason });
+  if (task.state === "pause_requested") {
+    const status = await workerStatus();
+    const liveLease = status.leases.some(
+      (l) => l.taskId === taskId && new Date(l.expiresAt).getTime() > Date.now()
+    );
+    if (!liveLease) return transitionTask({ taskId, to: "paused", actor, pauseReason });
+  }
   return task;
 }
 

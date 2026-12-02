@@ -3,9 +3,9 @@
  * Timeout only stops waiting — it does not cancel durable work.
  */
 import { getDb } from "../db";
-import { expireLeases, getTask, latestCheckpoint, listSteps, updateStepState } from "./auraExecutiveTaskStore";
+import { expireLeases, getTask, latestCheckpoint, listSteps, updateStepState, updateTaskState } from "./auraExecutiveTaskStore";
 import { ensureAuraExecutiveTaskTables } from "./auraExecutiveTaskSchema";
-import { resolveDependencies } from "./auraExecutiveTaskEngine";
+import { resolveDependencies, transitionTask } from "./auraExecutiveTaskEngine";
 
 export type RecoveryReport = {
   expiredLeases: number;
@@ -14,10 +14,20 @@ export type RecoveryReport = {
   retryScheduled: number;
 };
 
-export async function recoverExecutiveTasks(now = new Date()): Promise<RecoveryReport> {
+export async function recoverExecutiveTasks(
+  now = new Date(),
+  opts?: { processRestart?: boolean }
+): Promise<RecoveryReport> {
   await ensureAuraExecutiveTaskTables();
-  const expiredLeases = await expireLeases(now);
   const db = await getDb();
+  if (opts?.processRestart) {
+    await db.run(
+      "UPDATE aura_worker_leases SET expires_at = ? WHERE expires_at > ?",
+      new Date(now.getTime() - 1000).toISOString(),
+      now.toISOString()
+    );
+  }
+  const expiredLeases = await expireLeases(now);
   const waiting = (await db.all(
     "SELECT id FROM aura_executive_tasks WHERE state = 'awaiting_dependency'"
   )) as { id: string }[];
@@ -27,16 +37,40 @@ export async function recoverExecutiveTasks(now = new Date()): Promise<RecoveryR
     if (next.state === "queued") dependenciesReleased += 1;
   }
 
-  const running = (await db.all(
-    "SELECT id FROM aura_executive_tasks WHERE state = 'running'"
-  )) as { id: string }[];
+  const stranded = (await db.all(
+    "SELECT id, state FROM aura_executive_tasks WHERE state IN ('running', 'pause_requested')"
+  )) as { id: string; state: string }[];
   let restoredFromCheckpoint = 0;
-  for (const row of running) {
-    const lease = await db.get("SELECT id FROM aura_worker_leases WHERE task_id = ?", row.id);
+  for (const row of stranded) {
+    const lease = await db.get<{ id: string }>(
+      "SELECT id FROM aura_worker_leases WHERE task_id = ? AND expires_at > ?",
+      row.id,
+      now.toISOString()
+    );
     if (lease) continue;
     const ck = await latestCheckpoint(row.id);
+    const steps = await listSteps(row.id);
+    for (const step of steps) {
+      if (step.state === "running") {
+        await updateStepState({ stepId: step.id, state: "queued" });
+      }
+    }
     if (ck) {
+      const current = await getTask(row.id);
+      if (current) {
+        await updateTaskState({
+          taskId: row.id,
+          from: current.state,
+          to: current.state === "pause_requested" ? "paused" : "queued",
+          cursor: ck.cursor,
+          checkpointId: ck.id,
+        }).catch(() => undefined);
+      }
       restoredFromCheckpoint += 1;
+    } else if (row.state === "running") {
+      await transitionTask({ taskId: row.id, to: "queued" }).catch(() => undefined);
+    } else if (row.state === "pause_requested") {
+      await transitionTask({ taskId: row.id, to: "paused" }).catch(() => undefined);
     }
   }
 
@@ -57,9 +91,22 @@ export async function recoverExecutiveTasks(now = new Date()): Promise<RecoveryR
 }
 
 export async function restoreTaskFromCheckpoint(taskId: string) {
-  const task = await getTask(taskId);
   const checkpoint = await latestCheckpoint(taskId);
   const steps = await listSteps(taskId);
+  const current = await getTask(taskId);
+  if (current && checkpoint && (current.state === "running" || current.state === "pause_requested" || current.state === "paused")) {
+    const to = current.state === "pause_requested" ? "paused" : current.state === "running" ? "queued" : current.state;
+    if (to !== current.state) {
+      await updateTaskState({
+        taskId,
+        from: current.state,
+        to,
+        cursor: checkpoint.cursor,
+        checkpointId: checkpoint.id,
+      }).catch(() => undefined);
+    }
+  }
+  const task = await getTask(taskId);
   return { task, checkpoint, steps };
 }
 

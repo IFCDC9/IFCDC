@@ -15,6 +15,7 @@ import {
   appendEvent,
   claimNextStep,
   heartbeatLease,
+  queuedHigherPriorityThan,
   releaseLease,
   updateStepState,
   workerStatus,
@@ -269,16 +270,28 @@ async function executeClaim(
     const { listSteps } = await import("./auraExecutiveTaskStore");
     const steps = await listSteps(taskId);
     const remaining = steps.filter((s) => s.state !== "completed" && s.state !== "cancelled");
-    const after = await getTask(taskId);
-    if (after?.state === "pause_requested" && remaining.length > 0) {
-      await transitionTask({
-        taskId,
-        to: "paused",
-        pauseReason: after.pauseReason,
-        actor: { email: "system-scheduler" },
-      }).catch(() => undefined);
+    if (remaining.length > 0) {
+      const live = await getTask(taskId);
+      const yieldForP0 = await queuedHigherPriorityThan(taskId);
+      if (live?.state === "pause_requested" || yieldForP0) {
+        await transitionTask({
+          taskId,
+          to: "paused",
+          pauseReason: live?.pauseReason || "scheduler_preempt",
+          actor: { email: "system-scheduler" },
+        }).catch(() => undefined);
+        await releaseLease(leaseId, fencingToken);
+        return "paused";
+      }
+      if (live?.state === "running") {
+        await transitionTask({
+          taskId,
+          to: "queued",
+          actor: { email: "system-scheduler" },
+        }).catch(() => undefined);
+      }
       await releaseLease(leaseId, fencingToken);
-      return "paused";
+      return "completed";
     }
     if (remaining.length === 0) {
       const emptyEvidence = steps.some((s) => {

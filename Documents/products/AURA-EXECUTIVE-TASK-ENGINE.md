@@ -87,7 +87,9 @@ Pilot: 2 concurrent, $2/day, $60/30d, per-task caps. Atomic reservation before m
 ## Tests
 
 `npm run test:aura-executive-tasks`  
-AT-30 72h soak: **real wall-clock 72 hours** on isolated temp `IFCDC_DATA_DIR` only. Short smoke is labeled **not AT-30** and is **not** a 72h pass. Do not simulate elapsed time. Until a 72h run actually finishes: **IN PROGRESS or NOT RUN — not PASSED**. **Do not certify / do not merge until AT-30 actually completes 72h.**  
+AT-30 72h soak: **real wall-clock 72 hours** on isolated temp `IFCDC_DATA_DIR` only. Short smoke is labeled **not AT-30** and is **not** a 72h pass. Do not simulate elapsed time. Until a 72h run actually finishes: **IN PROGRESS or NOT RUN — not PASSED**. **Do not certify / do not merge until AT-30 actually completes 72h.**
+
+Harness (corrective): overlapping `running` windows from state events (not both-completed), `maxConcurrent` never 3, P0 yield at step boundaries with `latestCheckpoint`, auto-continue after scheduler preempt, **process kill + restart** of the engine host (not SQLite close/reopen alone), backup copy with checkpoint rows, org memory across restart, budget halt with zero metered AI calls, outbox no live send. Failed 72h intervals **log and continue**. Preliminary 60-minute run is fail-closed and is not AT-30. Failed evidence from SHA `25eeb67` is preserved under `Documents/products/at30-soak-25eeb67/`.  
 AT-27 backup recoverability: copy isolated DB, reopen, confirm tasks / checkpoints / approvals.
 
 Compilation and isolated tests ≠ production ready. Do not classify AURA certified.

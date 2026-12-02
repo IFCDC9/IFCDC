@@ -64,6 +64,7 @@ export async function runSchedulerTick(): Promise<{ claimed: number; skippedOver
   tickActive = true;
   try {
     await recoverExecutiveTasks();
+    await finalizeIdlePauseRequests();
     await protectStarvation();
     await cooperativePrioritySwitch();
     await resumePreemptedIfSlotFree();
@@ -88,6 +89,19 @@ async function protectStarvation(): Promise<void> {
   }
 }
 
+async function finalizeIdlePauseRequests(): Promise<void> {
+  const tasks = await listTasks({ limit: 80 });
+  const status = await workerStatus();
+  const live = new Set(
+    status.leases.filter((l) => new Date(l.expiresAt).getTime() > Date.now()).map((l) => l.taskId)
+  );
+  for (const task of tasks) {
+    if (task.state === "pause_requested" && !live.has(task.id)) {
+      await requestPause(task.id, { email: "system-scheduler" }, { reason: task.pauseReason || "scheduler_preempt" });
+    }
+  }
+}
+
 async function cooperativePrioritySwitch(): Promise<void> {
   const tasks = await listTasks({ limit: 50 });
   const running = tasks.filter((t) => t.state === "running");
@@ -101,17 +115,25 @@ async function cooperativePrioritySwitch(): Promise<void> {
 
 export async function resumePreemptedIfSlotFree(): Promise<number> {
   const status = await workerStatus();
-  const liveLeases = status.leases.filter((l) => new Date(l.expiresAt).getTime() > Date.now()).length;
-  const busy = Math.max(status.running, liveLeases);
+  const liveLeaseRows = status.leases.filter((l) => new Date(l.expiresAt).getTime() > Date.now());
+  const liveTaskIds = new Set(liveLeaseRows.map((l) => l.taskId));
+  const busy = Math.max(status.running, liveLeaseRows.length);
   const slots = Math.max(0, PILOT_CONCURRENCY - busy);
   if (slots <= 0) return 0;
   const tasks = await listTasks({ limit: 80 });
-  const preempted = tasks.filter((t) => t.state === "paused" && isSchedulerPauseReason(t.pauseReason));
+  const higherWaiting = tasks.some((t) => t.state === "queued" && t.priority === 0);
+  if (higherWaiting) return 0;
+  const preempted = tasks.filter(
+    (t) =>
+      (t.state === "paused" || t.state === "pause_requested") &&
+      isSchedulerPauseReason(t.pauseReason) &&
+      !liveTaskIds.has(t.id)
+  );
   let resumed = 0;
   for (const task of preempted) {
     if (resumed >= slots) break;
-    const next = await resumeTask(task.id, { email: "system-scheduler" });
-    if (next.state === "queued") resumed += 1;
+    const next = await resumeTask(task.id, { email: "system-scheduler" }).catch(() => null);
+    if (next?.state === "queued") resumed += 1;
   }
   return resumed;
 }

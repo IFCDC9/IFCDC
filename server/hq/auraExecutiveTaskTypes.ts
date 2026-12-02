@@ -31,6 +31,7 @@ export const TERMINAL_TASK_STATES: ReadonlySet<ExecutiveTaskState> = new Set([
 export const TASK_TRANSITIONS: Record<ExecutiveTaskState, ExecutiveTaskState[]> = {
   queued: ["running", "awaiting_dependency", "awaiting_approval", "paused", "cancelled", "blocked"],
   running: [
+    "queued",
     "pause_requested",
     "paused",
     "awaiting_approval",
@@ -41,7 +42,7 @@ export const TASK_TRANSITIONS: Record<ExecutiveTaskState, ExecutiveTaskState[]> 
     "failed",
     "cancelled",
   ],
-  pause_requested: ["paused", "running", "cancelled", "failed"],
+  pause_requested: ["paused", "queued", "running", "cancelled", "failed"],
   paused: ["queued", "running", "cancelled"],
   awaiting_approval: ["queued", "running", "paused", "cancelled", "blocked", "failed"],
   awaiting_dependency: ["queued", "running", "blocked", "cancelled", "failed"],
