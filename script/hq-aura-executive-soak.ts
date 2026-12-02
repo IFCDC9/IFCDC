@@ -235,8 +235,9 @@ async function proveProcessKillRecovery(eng: EngineMods, founder: { id: string; 
   });
   const dataDir = process.env.IFCDC_DATA_DIR || "";
   assertIsolatedNonProductionDir(dataDir);
-  const ready = path.join(dataDir, "engine-host-ready.json");
-  const done = path.join(dataDir, "engine-host-done.json");
+  const hostStamp = `${Date.now()}-${process.pid}`;
+  const ready = path.join(dataDir, `engine-host-ready-${hostStamp}.json`);
+  const done = path.join(dataDir, `engine-host-done-${hostStamp}.json`);
   const src = eng.getDbPath();
   await eng.closeDbForTests();
   const self = fileURLToPath(import.meta.url);
@@ -277,7 +278,14 @@ async function proveProcessKillRecovery(eng: EngineMods, founder: { id: string; 
   });
   const recoverDeadline = Date.now() + 20_000;
   while (Date.now() < recoverDeadline && !existsSync(done)) await sleep(50);
-  if (recoverChild.pid) {
+  await new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, 500);
+    recoverChild.once("exit", () => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
+  if (recoverChild.pid && recoverChild.exitCode == null) {
     recoverChild.kill("SIGTERM");
   }
   const doneJson = existsSync(done) ? JSON.parse(readFileSync(done, "utf8")) : null;

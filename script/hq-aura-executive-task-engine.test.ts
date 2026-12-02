@@ -911,6 +911,9 @@ test("isolated stability suite is not AT-30 certification", async () => {
   assert.equal(smoke.checks.prioritySwitch, true);
   assert.equal(smoke.checks.processKillNotSqliteReopenOnly, true);
   assert.equal(smoke.checks.backupRestore, true);
+  const second = await soak.runIsolatedStabilitySuite({ label: "not AT-30" });
+  assert.equal(second.ok, true);
+  assert.equal(second.checks.restartRecovery, true);
 });
 
 test("migrations applied additively", async () => {
