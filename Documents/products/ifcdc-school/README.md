@@ -13,8 +13,11 @@ These files extend `Documents/products/IFCDC-SCHOOL-OF-TECHNOLOGY-APPLICATION-RE
 
 **Not legal advice.** Unverified = **Unknown**. All eight programs are **PROPOSED — NOT APPROVED**.
 
+**Education feature freeze (PR #94):** additional education **code frozen** at SHA **`95ff14f`**. Flag **false**. Blockers: `Documents/products/IFCDC-EDUCATION-ACTIVATION-BLOCKERS.md`. **Operational priority:** 501(c)(3) grants for existing HR / payroll / GOS / programs — **not** school merge/deploy/activation.
+
 | File | Topic |
 |---|---|
+| `../IFCDC-EDUCATION-ACTIVATION-BLOCKERS.md` | Freeze at **`95ff14f`**; flag **false**; remaining activation blockers |
 | `NJ-ANNUAL-REPORT-2027.md` | Founder-verified **2027** NJ annual report filed **2026-12-02**; BRC/standing/SAM still **UNVERIFIED** |
 | `REGISTRATION-CORRECTION.md` | Founder directive: IRS already corrected; **no new corp / no new EIN / no duplicate SAM**. NJ Entity ID **0400724318** public browse; BRC/NJ-REG; SAM/IGX restrictions. Pointer to recovery checklist. |
 | `REGISTRATION-RECOVERY-CHECKLIST.md` | Founder-guided recovery: standing, NJ-REG, BRC (`IMPE` + Entity ID **0400724318**), SAM/UEI, Grants.gov workspace, IGX; reinstatement **Known vs Unknown** (do not file); grant refresh |

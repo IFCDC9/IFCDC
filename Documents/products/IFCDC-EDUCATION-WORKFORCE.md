@@ -1,8 +1,8 @@
 # IFCDC Education & Workforce Development Division
 
-**Status:** Isolated HQ review module. **Not production-ready.**  
+**Status:** Isolated HQ review module. **Not production-ready.** Additional education **feature development frozen** at PR **#94** SHA **`95ff14f`**. See `Documents/products/IFCDC-EDUCATION-ACTIVATION-BLOCKERS.md`.  
 **Watermark:** **PROPOSED — NOT APPROVED**  
-**Flag:** `IFCDC_EDUCATION_CENTER_ENABLED` default **false**  
+**Flag:** `IFCDC_EDUCATION_CENTER_ENABLED` default **false** — **do not enable**  
 **Route:** `/hq/education`  
 **Legal identity:** Imperial Foundation Community Development Center, NJ Entity ID **0400724318**, formed **2015-02-13**, EIN **47-3125994**. No second corporation. No second EIN.  
 **Founder-verified:** NJ **2027 annual report filed 2026-12-02**. **BRC, certified standing, and SAM remain UNVERIFIED** (not implied by the annual report).

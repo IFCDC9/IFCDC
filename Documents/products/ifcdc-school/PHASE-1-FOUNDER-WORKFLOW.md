@@ -2,7 +2,7 @@
 
 **Status:** PRE-APPLICATION / FOUNDER-GUIDED ONLY  
 **Watermark:** **PROPOSED — NOT APPROVED**  
-**Fetched:** 2026-12-02  
+**Fetched:** 2026-12-02 (grant table **re-fetched** same day after Education freeze `95ff14f`)  
 **Spend:** **no additional spending** from this file. **Do not** pay, submit, change legal name, lease, buy insurance/bonds, or contact agencies. **Do not** log into SAM.gov, IGX, or NJ systems from this work. **Do not** call `api.sam.gov`. Unverified = **Unknown**. Not legal advice.
 
 **This work did not** touch AT-30, PR #93, production HQ, Barbers, production DB, SAM auto-probe, merge/deploy, or checkout dirty branch `aura/se-node-command-audit`. Architecture freeze: product docs only.
@@ -198,6 +198,8 @@ NJ SOC **was parsed** this session — ranking is **not** “provisional on nati
 
 ## 7. Actual **open** grants (501(c)(3) **without** school approval)
 
+**Education freeze:** PR **#94** SHA **`95ff14f`**. **Operational priority:** existing IFCDC **HR / payroll / GOS / programs**, not school activation. Full table: `09-grants-as-501c3.md`. Blockers: `Documents/products/IFCDC-EDUCATION-ACTIVATION-BLOCKERS.md`.
+
 **WIOA ITA / ETPL / NJ “state training grants” tied to ETPL: not now.** Restricted ≠ payroll. HQ never auto-submits. **Never invented amounts or eligibility.** Forecast ≠ posted. If a theme has no verified open notice, it is labeled **none verified open**.
 
 ### Grant Center / HQ IDs already stored (docs only — production DB not queried)
@@ -208,7 +210,7 @@ NJ SOC **was parsed** this session — ranking is **not** “provisional on nati
 | **CC-13-2027** Monmouth mentoring | Funding dashboard **NO-GO**; deadline in that file **2026-10-27** | **No** |
 | Stone / Borden / Grunin / MLK drafts | Unsent governance drafts | **Not** posted federal notices |
 
-### Verified **open** (or still-open NJ) notices as of 2026-12-02
+### Verified **open** (or still-open NJ) notices as of 2026-12-02 (evening re-fetch)
 
 Eligibility and expenses **as stated** on the official page/PDF. **Application readiness** = can IFCDC apply **now as a nonprofit** vs **Unknown** / **not eligible as stated**.
 
@@ -218,7 +220,7 @@ Eligibility and expenses **as stated** on the official page/PDF. **Application r
 | **FY 2027 AmeriCorps State and National Competitive Grants** (`AC-08-28-26`) | [simpler.grants.gov listing](https://simpler.grants.gov/opportunity/a608fb60-115f-4dbe-9b10-4b5efb6e8f5c); [NOFO PDF](https://www.americorps.gov/sites/default/files/document/2026-08/FY27_ASNCompetitiveNotice_Final.508.pdf) | **January 13, 2027**, 5:00 p.m. ET. **Single-state** applicants: state commission may set an **earlier** deadline (**Unknown** NJ commission date this session). | Includes **nonprofit organizations** (2 CFR 200.1). SAM Active + UEI. | AmeriCorps Volunteers (living allowance **not** a salary). Cost-reimbursement **match 24%** first three-year period (fixed-amount: no match **as stated**). Evidence-building costs allowable under 2 CFR § 200.455 **as stated**. **Restricted ≠ payroll.** | **Yes as class.** Single-state route / 20-member minimum exceptions: **Unknown** until Founder reads commission rules. Match source given $0 990-N: **Unknown**. |
 | **NJDOL FY2027 SYWEP** | [NGO PDF](https://www.nj.gov/labor/assets/PDFs/Grants/FY27/11-5-26%20Revised%20FY27_02_SYWEP_NGO.pdf); [grants.shtml](https://www.nj.gov/labor/research-info/grants.shtml) | LOI **Dec 7, 2026** noon; **mandatory** TA **Dec 8**; application **Dec 21, 2026** noon via **IGX** | **Only** local WDBs, NJ municipalities, and **agencies that previously received SYWEP awards**. Others: partner/worksite **Interest Form** — **not** lead applicant | Personnel, admin **≤10%**, direct services, participant stipends **$3,400** × enrollment; max **$4,160** cost/participant **as stated** | **Not eligible as lead** unless IFCDC is a prior SYWEP awardee (**Unknown / not found** in HQ). Partner path is **not** a school grant. **Do not contact** YouthPrograms from this packet. |
 | **NJDOL STEP-UP** (DVRS Pre-ETS NCO) | [grants.shtml FY2027 listing](https://www.nj.gov/labor/research-info/grants.shtml) | LOI was **Nov 23, 2026**; application **Dec 4, 2026** 3 p.m. to DVRSContracts (**do not email from this work**) | Private/public **nonprofits**, ILCs, FBOs, CRPs with capacity to serve students with disabilities | Pre-ETS / STEP-UP services **as stated** on listing (employment readiness for SWD) | **Class: nonprofit.** LOI date **already passed** as of this file. Whether a late application is accepted: **Unknown**. **Not** a PCS substitute. |
-| **NJBUILD FY27 Women and Minority Veterans in Construction Trades** | [grants.shtml](https://www.nj.gov/labor/research-info/grants.shtml) | LOI **Dec 2, 2026** noon; application **Dec 9, 2026** noon | Includes **public or private non-profit organizations (including CBOs)**; also ETPL entities. Open to orgs that **did not** receive FY2026 WMIC Round 2 and **new** applicants **as stated** | Construction-trades training, placement, supportive services **as stated** — **not** IT PCS | **Class: nonprofit.** Occupational scope is **construction**, not School of Technology. Founder-only if pursued. |
+| **NJBUILD FY27 Women and Minority Veterans in Construction Trades** | [grants.shtml](https://www.nj.gov/labor/research-info/grants.shtml) | LOI **Dec 2, 2026** noon — **PAST** as of evening re-fetch; application **Dec 9, 2026** noon | Includes **public or private non-profit organizations (including CBOs)**; also ETPL entities. Open to orgs that **did not** receive FY2026 WMIC Round 2 and **new** applicants **as stated** | Construction-trades training, placement, supportive services **as stated** — **not** IT PCS | **Class: nonprofit.** LOI after noon: **Unknown** if still accepted. Occupational scope is **construction**, not School of Technology. Founder-only if pursued. |
 | **NSF 26-503 CyberAI SFS** Innovation Track | [simpler.grants.gov](https://simpler.grants.gov/opportunity/c3b72a13-83cd-4e74-83d4-a8f130d8cc1b) | Innovation Track closing **April 5, 2027** | Innovation Track: **IHEs** and “Non-profit, **non-academic** organizations: independent museums, observatories, research laboratories, professional societies, and **similar organizations** … directly associated with educational or research activities.” Scholarship Track: **IHEs only**. PI must hold appointment at an eligible org **as stated**. | NSF education/workforce projects **as stated** on listing (documents “No documents are currently available” on simpler.grants.gov fetch) | **Unknown** whether a CDC is a “similar organization.” **Do not claim IHE eligibility.** Not school approval. |
 
 ### Themes with **none verified open** (this session)
