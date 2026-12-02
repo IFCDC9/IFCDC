@@ -19,6 +19,7 @@ export const HQ_NAV_AUDIT_PATHS = [
   "/hq/operations",
   "/hq/sso",
   "/hq/aura",
+  "/hq/aura/executive-tasks",
   "/hq/executive-brain",
   "/hq/enterprise-os",
   "/hq/integrations",
