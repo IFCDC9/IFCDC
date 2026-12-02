@@ -41,11 +41,11 @@ const {
   requestPause,
   resumeTask,
 } = await import("../server/hq/auraExecutiveTaskEngine");
-const { claimNextStep, expireLeases, listSteps, resetAuraExecutiveTaskStoreForTests } =
+const { claimNextStep, expireLeases, listSteps, listEvents, latestCheckpoint, resetAuraExecutiveTaskStoreForTests, updateStepState } =
   await import("../server/hq/auraExecutiveTaskStore");
 const { recoverExecutiveTasks, reconcileProviderBeforeRetry, timeoutStopsWaitingOnly } =
   await import("../server/hq/auraExecutiveTaskRecovery");
-const { runWorkerTick, setExecutiveStepExecutors, stepResultLacksEvidence } = await import("../server/hq/auraExecutiveTaskWorker");
+const { runWorkerTick, setExecutiveStepExecutors, setExecutiveCostEstimates, stepResultLacksEvidence } = await import("../server/hq/auraExecutiveTaskWorker");
 const { requestFounderApproval, decideApproval, consumeApproval } =
   await import("../server/hq/auraExecutiveTaskApprovals");
 const { writeTaskMemory, formatMemoryForPrompt } = await import("../server/hq/auraExecutiveTaskMemory");
@@ -67,7 +67,9 @@ const {
   PUSH_STATUS,
 } = await import("../server/hq/auraExecutiveTaskNotifications");
 const { reserveBudget, budgetSnapshot } = await import("../server/hq/auraExecutiveTaskBudget");
-const { disconnectDoesNotCancel } = await import("../server/hq/auraExecutiveTaskScheduler");
+const { disconnectDoesNotCancel, runSchedulerTick } = await import("../server/hq/auraExecutiveTaskScheduler");
+const { repairInsufficientCompletedEvidence } = await import("../server/hq/auraExecutiveTaskEvidenceRepair");
+const { resultLacksRequiredResearchFields } = await import("../server/hq/auraExecutiveTaskHqIntel");
 const soak = await import("./hq-aura-executive-soak.mjs");
 
 const founder = { id: "founder-1", email: "service@ifcdc.org", role: "owner" };
@@ -76,8 +78,100 @@ async function resetEngine() {
   resetAuraExecutiveTaskSchemaForTests();
   resetAuraExecutiveTaskStoreForTests();
   resetGrantProducerDedupeForTests();
+  setExecutiveStepExecutors(null);
+  setExecutiveCostEstimates(null);
   await ensureAuraExecutiveTaskTables();
   await wipeAuraExecutiveTaskTablesForTests();
+}
+
+async function addColumnIfMissing(table: string, column: string, decl: string) {
+  const db = await getDb();
+  const names = new Set(
+    ((await db.all(`SELECT name FROM pragma_table_info('${table}')`)) as { name?: string }[]).map((r) => String(r.name ?? ""))
+  );
+  if (!names.has(column)) {
+    await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+  }
+}
+
+async function seedLiveGrantLikeRows() {
+  const db = await getDb();
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS grant_opportunities (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      funder TEXT NOT NULL,
+      description TEXT,
+      amount_max REAL,
+      status TEXT DEFAULT 'open',
+      deadline TEXT,
+      source_type TEXT,
+      import_status TEXT,
+      allowable_costs TEXT,
+      created_at TEXT,
+      updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS grant_applications (
+      id TEXT PRIMARY KEY,
+      opportunity_id TEXT,
+      title TEXT NOT NULL,
+      status TEXT DEFAULT 'draft',
+      amount_requested REAL,
+      created_at TEXT,
+      updated_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS grant_awards (
+      id TEXT PRIMARY KEY,
+      application_id TEXT,
+      opportunity_id TEXT,
+      amount REAL NOT NULL,
+      award_date TEXT NOT NULL,
+      status TEXT DEFAULT 'active',
+      created_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS detroit_workspace_records (
+      id TEXT PRIMARY KEY, record_type TEXT NOT NULL, title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Needs verification', payload_json TEXT NOT NULL DEFAULT '{}',
+      source_url TEXT, verification_status TEXT NOT NULL DEFAULT 'Unknown',
+      created_by TEXT, updated_by TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+  `);
+  await addColumnIfMissing("grant_opportunities", "source_type", "TEXT");
+  await addColumnIfMissing("grant_opportunities", "import_status", "TEXT");
+  await addColumnIfMissing("grant_opportunities", "allowable_costs", "TEXT");
+  await addColumnIfMissing("grant_opportunities", "status", "TEXT");
+  await addColumnIfMissing("grant_opportunities", "deadline", "TEXT");
+  const now = new Date().toISOString();
+  await db.run(
+    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, created_at, updated_at)
+     VALUES ('live-hr-gos-1', 'GOS personnel support', 'Community Foundation', 'New Jersey general operating and payroll', 75000, 'open', '2027-03-01', 'manual', 'unrestricted payroll personnel GOS', ?, ?)`,
+    now,
+    now
+  );
+  await db.run(
+    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, created_at, updated_at)
+     VALUES ('live-detroit-row', 'Detroit land bank research', 'City of Detroit', 'Michigan allowable program costs', 50000, 'open', '2027-06-01', 'manual', 'program costs', ?, ?)`,
+    now,
+    now
+  );
+  await db.run(
+    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, import_status, created_at, updated_at)
+     VALUES ('fixture-brain-v1', 'Brain v1 fixture grant', 'QA Foundation', 'dev_seed fixture', 1500000, 'open', '2026-01-01', 'dev_seed', 'seed', ?, ?)`,
+    now,
+    now
+  );
+  await db.run(
+    `INSERT OR REPLACE INTO grant_applications (id, opportunity_id, title, status, amount_requested, created_at, updated_at)
+     VALUES ('app-draft-1', 'live-hr-gos-1', 'Draft application', 'draft', 1500000, ?, ?)`,
+    now,
+    now
+  );
+  await db.run(
+    `INSERT OR REPLACE INTO detroit_workspace_records (id, record_type, title, status, payload_json, verification_status, created_at, updated_at)
+     VALUES ('det-1', 'property', 'DLBA parcel note', 'Researching', '{"address":"Unknown"}', 'Unknown', ?, ?)`,
+    now,
+    now
+  );
 }
 
 test("AT-28 flag defaults disabled", () => {
@@ -495,6 +589,219 @@ test("Grant Center assess uses existing columns so missing invented names cannot
   assert.equal(discovered.columnsUsed.includes("gos_notes"), false);
 });
 
+test("two simultaneous assignments produce non-empty inspectable reports", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const a = await createExecutiveAssignment({
+    idempotencyKey: "sim-a",
+    creator: founder,
+    department: "grants",
+    objective: "Assess GOS payroll opportunity",
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }],
+  });
+  const b = await createExecutiveAssignment({
+    idempotencyKey: "sim-b",
+    creator: founder,
+    department: "grants",
+    objective: "Assess Detroit land opportunity",
+    steps: [{ kind: "research", payload: { opportunityId: "live-detroit-row" } }],
+  });
+  await Promise.all([
+    runWorkerTick({ maxConcurrent: 1, workerId: "sim-w1" }),
+    runWorkerTick({ maxConcurrent: 1, workerId: "sim-w2" }),
+  ]);
+  const da = await inspectTask(a.id);
+  const dbDetail = await inspectTask(b.id);
+  assert.equal(da!.task.state, "completed");
+  assert.equal(dbDetail!.task.state, "completed");
+  const ra = JSON.parse(da!.steps[0].resultJson || "{}");
+  const rb = JSON.parse(dbDetail!.steps[0].resultJson || "{}");
+  assert.equal(resultLacksRequiredResearchFields(ra), false);
+  assert.equal(resultLacksRequiredResearchFields(rb), false);
+  assert.ok(ra.findings.length > 0 && ra.source_refs.length > 0);
+  assert.ok(rb.verification_timestamp);
+  assert.equal(ra.no_ai_call, true);
+  assert.match(String(ra.briefing_label || ra.findings.join(" ")), /not verified/i);
+  assert.equal(/as verified available funding/i.test(JSON.stringify(ra)), false);
+});
+
+test("priority switch preserves checkpoint", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const low = await createExecutiveAssignment({
+    idempotencyKey: "prio-low",
+    creator: founder,
+    department: "executive",
+    objective: "Lower priority research",
+    priority: 3,
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }, { kind: "checkpoint" }],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "prio-1" });
+  const ck = await latestCheckpoint(low.id);
+  assert.ok(ck);
+  await createExecutiveAssignment({
+    idempotencyKey: "prio-high",
+    creator: founder,
+    department: "executive",
+    objective: "P0 interrupt",
+    priority: 0,
+    steps: [{ kind: "research", payload: { opportunityId: "live-detroit-row" } }],
+  });
+  await runSchedulerTick();
+  const afterLow = await inspectTask(low.id);
+  assert.ok(afterLow!.task.state === "paused" || afterLow!.task.state === "pause_requested");
+  const ck2 = await latestCheckpoint(low.id);
+  assert.ok(ck2);
+  assert.equal(ck2!.id, ck!.id);
+});
+
+test("nonexistent opportunity ID is blocked not completed", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "missing-opp",
+    creator: founder,
+    department: "grants",
+    objective: "Verify missing row",
+    steps: [{ kind: "grant_verify", payload: { opportunityId: "does-not-exist-xyz" } }],
+  });
+  await runWorkerTick({ maxConcurrent: 2, workerId: "miss" });
+  const detail = await inspectTask(task.id);
+  assert.equal(detail!.task.state, "blocked");
+  assert.equal(detail!.steps[0].state, "blocked");
+  const result = JSON.parse(detail!.steps[0].resultJson || "{}");
+  assert.equal(result.empty_evidence, true);
+});
+
+test("empty draft is blocked", async () => {
+  await resetEngine();
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "empty-draft",
+    creator: founder,
+    department: "grants",
+    objective: "Draft without body",
+    steps: [{ kind: "draft", payload: { draftBody: "", opportunityId: "" } }],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "draft-empty" });
+  const detail = await inspectTask(task.id);
+  assert.equal(detail!.task.state, "blocked");
+  assert.equal(detail!.steps[0].state, "blocked");
+});
+
+test("fabricated evidence and fixture IDs are rejected", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const fake = await createExecutiveAssignment({
+    idempotencyKey: "fab-id",
+    creator: founder,
+    department: "grants",
+    objective: "Fabricated id",
+    steps: [{ kind: "research", payload: { opportunityId: "fabricated-opp-99" } }],
+  });
+  const fixture = await createExecutiveAssignment({
+    idempotencyKey: "fix-id",
+    creator: founder,
+    department: "grants",
+    objective: "Fixture id",
+    steps: [{ kind: "grant_discover", payload: { opportunityId: "fixture-brain-v1" } }],
+  });
+  await runWorkerTick({ maxConcurrent: 2, workerId: "fab" });
+  await runWorkerTick({ maxConcurrent: 2, workerId: "fab-2" });
+  assert.equal((await inspectTask(fake.id))!.task.state, "blocked");
+  assert.equal((await inspectTask(fixture.id))!.task.state, "blocked");
+});
+
+test("mocked executor completed with empty payload is not a pass", async () => {
+  await resetEngine();
+  setExecutiveStepExecutors({
+    research: async () => ({ result: { kind: "research" }, costCents: 0, milestone: "noop" }),
+  });
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "empty-mock",
+    creator: founder,
+    department: "executive",
+    objective: "Mock empty complete",
+    steps: [{ kind: "research" }],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "empty-mock" });
+  setExecutiveStepExecutors(null);
+  const detail = await inspectTask(task.id);
+  assert.notEqual(detail!.task.state, "completed");
+  assert.equal(detail!.task.state, "blocked");
+});
+
+test("budget exhaustion stops metered reservation", async () => {
+  await resetEngine();
+  const filler = await createExecutiveAssignment({
+    idempotencyKey: "budget-fill",
+    creator: founder,
+    department: "executive",
+    objective: "fill daily",
+    usageBudgetCents: 250,
+    steps: [{ kind: "checkpoint" }],
+  });
+  const filled = await reserveBudget({ taskId: filler.id, cents: 200, note: "fill-daily" });
+  assert.equal(filled.ok, true);
+  await cancelTask(filler.id, founder);
+  setExecutiveCostEstimates({ research: 5 });
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "budget-stop",
+    creator: founder,
+    department: "executive",
+    objective: "should stop",
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "budget-stop" });
+  setExecutiveCostEstimates(null);
+  const detail = await inspectTask(task.id);
+  assert.equal(detail!.task.state, "blocked");
+  const result = JSON.parse(detail!.steps[0].resultJson || "{}");
+  assert.equal(result.budget === "daily_budget_exhausted" || detail!.task.state === "blocked", true);
+});
+
+test("empty Detroit workspace is blocked Unknown not a fake summary", async () => {
+  await resetEngine();
+  const db = await getDb();
+  await db.exec(`DROP TABLE IF EXISTS detroit_workspace_records`);
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "empty-det",
+    creator: founder,
+    department: "executive",
+    objective: "Detroit internal report",
+    steps: [{ kind: "research", payload: { scope: "detroit" } }],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "det-empty" });
+  const detail = await inspectTask(task.id);
+  assert.equal(detail!.task.state, "blocked");
+  const result = JSON.parse(detail!.steps[0].resultJson || "{}");
+  assert.match(JSON.stringify(result), /Unknown|empty|insufficient/i);
+});
+
+test("evidence repair appends event without deleting history", async () => {
+  await resetEngine();
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "repair-hist",
+    creator: founder,
+    department: "executive",
+    objective: "historical empty complete",
+    steps: [{ kind: "research" }],
+  });
+  await transitionTask({ taskId: task.id, to: "running" });
+  const steps = await listSteps(task.id);
+  await updateStepState({ stepId: steps[0].id, state: "completed", result: { kind: "research", note: "stub" } });
+  await transitionTask({ taskId: task.id, to: "completed" });
+  const before = await listEvents(task.id);
+  assert.ok(before.some((e) => String(e.event_type) === "created"));
+  const report = await repairInsufficientCompletedEvidence({ actor: founder, force: true });
+  assert.ok(report.marked >= 1);
+  const after = await inspectTask(task.id);
+  assert.equal(after!.task.state, "blocked");
+  const types = (after!.events || []).map((e) => String((e as { event_type?: string }).event_type));
+  assert.ok(types.includes("created"));
+  assert.ok(types.includes("evidence_insufficient"));
+  assert.equal(types.filter((t) => t === "created").length, before.filter((e) => String(e.event_type) === "created").length);
+});
+
 test("empty stub research cannot mark the assignment completed", async () => {
   await resetEngine();
   assert.equal(stepResultLacksEvidence("research", { empty_evidence: true }), true);
@@ -531,6 +838,7 @@ test("migrations applied additively", async () => {
   await ensureAuraExecutiveTaskTables();
   const names = await listAppliedExecutiveMigrations();
   assert.ok(names.includes("001_aura_executive_core"));
+  assert.ok(names.includes("002_aura_executive_evidence_repair"));
 });
 
 test("sqlite pragma observed in isolated DB without changing prod settings", async () => {

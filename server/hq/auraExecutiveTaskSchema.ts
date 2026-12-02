@@ -144,6 +144,21 @@ export const EXECUTIVE_TASK_MIGRATIONS: Array<{ name: string; sql: string }> = [
       );
     `,
   },
+  {
+    name: "002_aura_executive_evidence_repair",
+    sql: `
+      CREATE TABLE IF NOT EXISTS aura_executive_repair_runs (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        actor TEXT,
+        boot_once INTEGER NOT NULL DEFAULT 0,
+        scanned INTEGER NOT NULL DEFAULT 0,
+        marked INTEGER NOT NULL DEFAULT 0,
+        notes TEXT,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 let migrated = false;
@@ -215,6 +230,7 @@ export async function wipeAuraExecutiveTaskTablesForTests(): Promise<void> {
     DELETE FROM aura_task_approvals;
     DELETE FROM aura_notification_outbox;
     DELETE FROM aura_usage_ledger;
+    DELETE FROM aura_executive_repair_runs;
   `);
 }
 

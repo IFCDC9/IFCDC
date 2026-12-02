@@ -46,7 +46,11 @@ Discover/dedupe/verify from Grant Center records on the same SQLite file as HQ (
 
 Unknown stays Unknown. Restricted payroll ≠ unrestricted. **No SAM.gov auto probes, no key rotation, no throttle bypass. No autonomous submissions or funder contact.**
 
-Default worker executors do **not** run live AI. Tasks without Grant Center `opportunityId` evidence finish **blocked**, not **completed**. Usage ledger records 0¢ unless a metered executor reconciles a real cost.
+Executors load **actual** `grant_opportunities` rows (pragma_table_info), Detroit `detroit_workspace_records`, Grant Writer sections, org memory, and labeled briefings. Missing/nonexistent IDs, empty Detroit tables, short drafts, `dev_seed` / Brain fixtures, and fabricated IDs **block** — they do not complete.
+
+Default path is deterministic DB work: `costCents: 0` with `unmetered: true` / `no_ai_call: true`. Optional AURA (`AURA_EXECUTIVE_TASK_AI=1`) reserves **before** the call ($2/day, $60/30d) and caps tokens. Isolated tests ≠ production operational readiness.
+
+Evidence repair (`AURA_EXECUTIVE_EVIDENCE_REPAIR=1` boot-once, or Founder `POST .../repair-evidence`) appends `evidence_insufficient` events and may mark **blocked**. It does not DELETE audit history or claim empty completions as success.
 
 ## Cost policy (pending Founder)
 

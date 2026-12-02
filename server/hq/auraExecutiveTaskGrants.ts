@@ -144,6 +144,10 @@ export const GRANT_CENTER_ASSESS_COLUMNS = [
   "cost_share_required",
   "allowable_costs",
   "source_type",
+  "import_status",
+  "is_live",
+  "status",
+  "url",
   "updated_at",
 ] as const;
 
