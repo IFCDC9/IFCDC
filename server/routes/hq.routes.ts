@@ -43,6 +43,7 @@ import enterpriseReadinessRouter from "./enterpriseReadiness.routes";
 import enterpriseHealthRouter from "./enterpriseHealth.routes";
 import autonomousOpsRouter from "./auraAutonomousOps.routes";
 import auraExecutiveTasksRouter from "./auraExecutiveTasks.routes";
+import educationRouter from "./education.routes";
 import auraMusicNodeRouter from "./auraMusicNode.routes";
 import auraOpsVerifyRouter from "./auraOpsVerify.routes";
 import {
@@ -121,6 +122,7 @@ router.use("/enterprise-readiness", enterpriseReadinessRouter);
 router.use("/enterprise-health", enterpriseHealthRouter);
 router.use("/aura/autonomous", autonomousOpsRouter);
 router.use("/aura/executive-tasks", auraExecutiveTasksRouter);
+router.use("/education", educationRouter);
 router.use("/aura/ops", auraOpsVerifyRouter);
 router.use("/aura/music", auraMusicNodeRouter);
 

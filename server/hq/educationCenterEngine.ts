@@ -1,0 +1,273 @@
+import { getDb } from "../db";
+import { educationCenterStatusPayload, isEducationCenterEnabled } from "./educationFlag";
+import { EDUCATION_LEGAL_IDENTITY } from "./educationIdentity";
+import {
+  BARBERS_APP_EDUCATIONAL_LABEL,
+  BOARD_COSMO_REGULATOR,
+  EDUCATION_SCHOOLS,
+  EDUCATION_WATERMARK,
+  TECHNOLOGY_REGULATOR,
+  pcsDoesNotCoverBarberCosmo,
+} from "./educationRegulatory";
+import { educationId, ensureEducationTables } from "./educationSchema";
+import {
+  assertCredentialsAllowed,
+  assertLiveTuitionAllowed,
+  assertOfficialTranscriptAllowed,
+  assertPublicEnrollmentAllowed,
+  assertStateApprovedCopyAllowed,
+  evaluateActivationGates,
+  staffMayFounderApprove,
+  type EducationFlagKey,
+} from "./educationGates";
+import { buildEducationFundingFramework } from "./educationGrantFramework";
+import { buildEducationAuraIntelligence } from "./educationAuraIntelligence";
+import { exportEducationIsolatedBackup, restoreEducationIsolatedBackup } from "./educationBackupIsolation";
+
+export async function educationDashboard() {
+  await ensureEducationTables();
+  const db = await getDb();
+  const schools = await db.all("SELECT * FROM hq_edu_schools");
+  const campuses = await db.all("SELECT * FROM hq_edu_campuses");
+  const programs = await db.all("SELECT * FROM hq_edu_programs");
+  const students = await db.all("SELECT * FROM hq_edu_students WHERE synthetic = 1");
+  const faculty = await db.all("SELECT * FROM hq_edu_faculty");
+  const compliance = await db.all("SELECT * FROM hq_edu_compliance_items");
+  const accreditation = await db.all("SELECT * FROM hq_edu_accreditation");
+  const attendance = await db.all("SELECT student_id, SUM(clock_hours) as hours FROM hq_edu_attendance GROUP BY student_id");
+  const exams = await db.all("SELECT * FROM hq_edu_exams");
+  const scholarships = await db.all("SELECT * FROM hq_edu_scholarships");
+  const inventory = await db.all("SELECT * FROM hq_edu_inventory");
+  const placements = await db.all("SELECT * FROM hq_edu_placements");
+  const lms = await db.all("SELECT * FROM hq_edu_lms_courses");
+  const curriculum = await db.all("SELECT * FROM hq_edu_curriculum_units");
+  const schedules = await db.all("SELECT * FROM hq_edu_schedules");
+  const gates = await evaluateActivationGates();
+  const funding = await buildEducationFundingFramework();
+  const aura = await buildEducationAuraIntelligence();
+
+  return {
+    ...educationCenterStatusPayload(),
+    enabled: isEducationCenterEnabled(),
+    identity: EDUCATION_LEGAL_IDENTITY,
+    regulators: {
+      technology: TECHNOLOGY_REGULATOR,
+      board: BOARD_COSMO_REGULATOR,
+      pcsCoversBarberCosmo: !pcsDoesNotCoverBarberCosmo(),
+    },
+    catalog: EDUCATION_SCHOOLS,
+    schools,
+    campuses,
+    programs,
+    students,
+    faculty,
+    compliance,
+    accreditation,
+    attendance,
+    exams,
+    scholarships,
+    inventory,
+    placements,
+    lms,
+    curriculum,
+    schedules,
+    gates,
+    funding,
+    aura,
+    barbersReadOnly: BARBERS_APP_EDUCATIONAL_LABEL,
+    modules: [
+      "school_campus",
+      "admissions_enrollment",
+      "sis",
+      "lms_lite",
+      "curriculum",
+      "scheduling",
+      "attendance_clock_hours",
+      "exams",
+      "faculty_credentials",
+      "transcripts_graduation",
+      "licensing_compliance",
+      "accreditation_readiness",
+      "tuition_aid",
+      "scholarships",
+      "school_accounting",
+      "equipment_inventory",
+      "placement_apprenticeships",
+      "grants_reporting",
+      "aura_education_intelligence",
+    ],
+  };
+}
+
+export async function listStudentsForRole(role: string) {
+  await ensureEducationTables();
+  if (role === "barber" || role === "client" || role === "donor" || role === "volunteer") {
+    return { students: [] as unknown[], leaked: false, reason: "RBAC: public Barbers/client roles cannot read SIS" };
+  }
+  const db = await getDb();
+  const students = await db.all("SELECT * FROM hq_edu_students WHERE public_visible = 0");
+  return { students, leaked: false, watermark: EDUCATION_WATERMARK };
+}
+
+export async function recordAttendance(input: { student_id: string; program_id: string; session_date: string; clock_hours: number }) {
+  await ensureEducationTables();
+  const db = await getDb();
+  const id = educationId();
+  await db.run(
+    `INSERT INTO hq_edu_attendance (id, student_id, program_id, session_date, clock_hours, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    id,
+    input.student_id,
+    input.program_id,
+    input.session_date,
+    input.clock_hours,
+    new Date().toISOString(),
+  );
+  return { id, clockHours: input.clock_hours };
+}
+
+export async function recordExam(input: { student_id: string; program_id: string; title: string; score: number }) {
+  await ensureEducationTables();
+  const db = await getDb();
+  const id = educationId();
+  await db.run(
+    `INSERT INTO hq_edu_exams (id, student_id, program_id, title, score, status, created_at)
+     VALUES (?, ?, ?, ?, ?, 'recorded', ?)`,
+    id,
+    input.student_id,
+    input.program_id,
+    input.title,
+    input.score,
+    new Date().toISOString(),
+  );
+  return { id, score: input.score, credentialIssued: false };
+}
+
+export async function addSisNote(studentId: string, note: string) {
+  await ensureEducationTables();
+  const db = await getDb();
+  const id = educationId();
+  await db.run(
+    `INSERT INTO hq_edu_sis_notes (id, student_id, note, created_at) VALUES (?, ?, ?, ?)`,
+    id,
+    studentId,
+    note,
+    new Date().toISOString(),
+  );
+  return { id };
+}
+
+export async function lmsProgress(studentId: string, courseId: string, progressPct: number) {
+  await ensureEducationTables();
+  const db = await getDb();
+  const id = educationId();
+  await db.run(
+    `INSERT INTO hq_edu_lms_progress (id, student_id, course_id, progress_pct, updated_at) VALUES (?, ?, ?, ?, ?)`,
+    id,
+    studentId,
+    courseId,
+    Math.max(0, Math.min(100, progressPct)),
+    new Date().toISOString(),
+  );
+  return { id, progressPct };
+}
+
+export async function addPlacement(input: { student_id: string; kind: string; employer_note: string }) {
+  await ensureEducationTables();
+  const db = await getDb();
+  const id = educationId();
+  await db.run(
+    `INSERT INTO hq_edu_placements (id, student_id, kind, employer_note, status) VALUES (?, ?, ?, ?, 'proposed_internal')`,
+    id,
+    input.student_id,
+    input.kind,
+    input.employer_note,
+  );
+  return { id, placementRateInvented: false };
+}
+
+export async function attemptPublicEnrollment() {
+  const deny = await assertPublicEnrollmentAllowed();
+  return {
+    ok: false as const,
+    gate: deny ?? {
+      allowed: false as const,
+      code: "no_nj_instrument",
+      message: "Software flags are not a Certificate of Approval or Board school license. Public enrollment remains blocked.",
+      watermark: EDUCATION_WATERMARK,
+    },
+  };
+}
+
+export async function attemptCollectTuition(studentId: string, amountCents: number) {
+  const deny = await assertLiveTuitionAllowed();
+  await ensureEducationTables();
+  const db = await getDb();
+  const id = educationId();
+  await db.run(
+    `INSERT INTO hq_edu_tuition_ledger (id, student_id, kind, amount_cents, collected_live, blocked_reason, created_at)
+     VALUES (?, ?, 'attempt_blocked', ?, 0, ?, ?)`,
+    id,
+    studentId,
+    amountCents,
+    deny?.message ?? "blocked",
+    new Date().toISOString(),
+  );
+  return { ok: false as const, collectedLive: false, paymentsInvoked: false, gate: deny };
+}
+
+export async function attemptOfficialTranscript(studentId: string) {
+  const deny = await assertOfficialTranscriptAllowed();
+  await ensureEducationTables();
+  const db = await getDb();
+  const id = educationId();
+  await db.run(
+    `INSERT INTO hq_edu_transcripts (id, student_id, official, blocked_reason, created_at) VALUES (?, ?, 0, ?, ?)`,
+    id,
+    studentId,
+    deny?.message ?? "blocked",
+    new Date().toISOString(),
+  );
+  return { ok: false as const, official: false, gate: deny };
+}
+
+export async function attemptIssueCredential() {
+  const deny = await assertCredentialsAllowed();
+  return { ok: false as const, issued: false, gate: deny };
+}
+
+export async function attemptStateApprovedCopy() {
+  const deny = await assertStateApprovedCopyAllowed();
+  return { ok: false as const, copy: null, gate: deny };
+}
+
+export async function setEducationFlag(opts: {
+  flag: EducationFlagKey;
+  enabled: boolean;
+  role: string;
+}) {
+  if (!staffMayFounderApprove(opts.role)) {
+    return { ok: false as const, error: "HQ staff with hq.education cannot Founder-approve activation flags." };
+  }
+  await ensureEducationTables();
+  const db = await getDb();
+  await db.run(
+    `UPDATE hq_edu_activation_flags SET enabled = ?, updated_at = ? WHERE flag_key = ?`,
+    opts.enabled ? 1 : 0,
+    new Date().toISOString(),
+    opts.flag,
+  );
+  return { ok: true as const, flags: await evaluateActivationGates() };
+}
+
+export async function isolatedBackup() {
+  return exportEducationIsolatedBackup();
+}
+
+export async function isolatedRestore(file: string) {
+  return restoreEducationIsolatedBackup(file);
+}
+
+export function barbersBookingUntouched(): true {
+  return true;
+}

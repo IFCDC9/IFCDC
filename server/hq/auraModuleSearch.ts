@@ -52,6 +52,25 @@ export async function searchHqModules(query: string, limit = 20): Promise<HqSear
     results.push({ module: "documents", id: d.id, title: d.title, subtitle: d.category, path: "/hq/documents" });
   }
 
+  try {
+    const edu = await db.all(
+      "SELECT id, name, slug FROM hq_edu_schools WHERE name LIKE ? OR slug LIKE ? LIMIT 4",
+      like,
+      like,
+    );
+    for (const s of edu as { id: string; name: string; slug: string }[]) {
+      results.push({
+        module: "education",
+        id: s.id,
+        title: s.name,
+        subtitle: "PROPOSED — NOT APPROVED",
+        path: "/hq/education",
+      });
+    }
+  } catch {
+    /* education tables optional until migration */
+  }
+
   const expenses = await db.all(
     "SELECT id, description, category, amount_cents FROM finance_expenses WHERE description LIKE ? LIMIT 4", like
   );
