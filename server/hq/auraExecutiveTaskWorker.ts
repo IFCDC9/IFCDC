@@ -24,7 +24,7 @@ import { reserveBudget, reconcileBudget } from "./auraExecutiveTaskBudget";
 import { requestFounderApproval } from "./auraExecutiveTaskApprovals";
 import { enqueueFounderNotification, shouldDedupeNotify } from "./auraExecutiveTaskNotifications";
 import { hqStepExecutors, isExecutiveTaskAiEnabled } from "./auraExecutiveTaskExecutors";
-import { haltMeteredAi, isMeteredAiHalted } from "./auraExecutiveTaskAiMeter";
+import { haltMeteredAi, HQ_PROVIDER_PRICE_TABLE, ensureMeteredAiHaltLoaded, isMeteredAiHalted } from "./auraExecutiveTaskAiMeter";
 import { stepResultLacksEvidence } from "./auraExecutiveTaskHqIntel";
 
 export type StepExecutor = (step: TaskStep) => Promise<{
@@ -54,7 +54,7 @@ export function setExecutiveCostEstimates(next: Record<string, number> | null): 
 
 function estimatedCostCents(kind: string): number | null {
   if (costEstimates[kind] != null) return costEstimates[kind];
-  if (!isExecutiveTaskAiEnabled() || isMeteredAiHalted()) return 0;
+  if (!isExecutiveTaskAiEnabled() || isMeteredAiHalted() || HQ_PROVIDER_PRICE_TABLE == null) return 0;
   return null;
 }
 
@@ -74,6 +74,7 @@ export async function runWorkerTick(opts?: {
   if (!isAuraExecutiveTasksEnabled() && process.env.NODE_ENV !== "test" && process.env.IFCDC_GRANTS_QA !== "1") {
     return { claimed: 0, completed: 0, blocked: 0 };
   }
+  await ensureMeteredAiHaltLoaded();
   const workerId = opts?.workerId || `aura-exec-${crypto.randomUUID().slice(0, 8)}`;
   const maxConcurrent = opts?.maxConcurrent ?? PILOT_CONCURRENCY;
   const status = await workerStatus();
@@ -106,6 +107,19 @@ export async function runWorkerTick(opts?: {
     completed: outcomes.filter((o) => o === "completed").length,
     blocked: outcomes.filter((o) => o === "blocked").length,
   };
+}
+
+async function commitIfFenced(
+  stepId: string,
+  fencingToken: number,
+  patch: Parameters<typeof updateStepState>[0]
+): Promise<boolean> {
+  return updateStepState({
+    ...patch,
+    stepId,
+    fencingToken,
+    requireLiveLease: true,
+  });
 }
 
 async function executeClaim(
@@ -150,7 +164,7 @@ async function executeClaim(
         destination: "founder_command_center",
         payload: step.payloadJson ? JSON.parse(step.payloadJson) : { stepId: step.id },
       });
-      await updateStepState({ stepId: step.id, state: "awaiting_approval", result: { waiting: true } });
+      await commitIfFenced(step.id, fencingToken, { stepId: step.id, state: "awaiting_approval", result: { waiting: true } });
       await releaseLease(leaseId, fencingToken);
       return "blocked";
     }
@@ -162,7 +176,7 @@ async function executeClaim(
     if (!reservation.ok) {
       if (reservation.reason !== "unknown_price") {
         await transitionTask({ taskId, to: "blocked" });
-        await updateStepState({ stepId: step.id, state: "blocked", result: { budget: reservation.reason } });
+        await commitIfFenced(step.id, fencingToken, { stepId: step.id, state: "blocked", result: { budget: reservation.reason } });
         if (!shouldDedupeNotify(`budget:${taskId}`, 60 * 60_000)) {
           await enqueueFounderNotification({
             eventId: `budget-exhausted:${taskId}`,
@@ -178,10 +192,15 @@ async function executeClaim(
     }
     const exec = executors[step.kind] || defaultExecutors.research;
     const output = await exec(step);
+    const stillOwns = await heartbeatLease(leaseId, fencingToken, leaseMs);
+    if (!stillOwns) {
+      await appendEvent(taskId, "fenced_out", { stepId: step.id, fencingToken, stale: true });
+      return "blocked";
+    }
     if (reservation.ok) {
       if (output.costCents == null) {
         haltMeteredAi("missing_provider_usage");
-        await updateStepState({
+        await commitIfFenced(step.id, fencingToken, {
           stepId: step.id,
           state: "blocked",
           result: { error: "unverified_cost", preserved: true, costCents: null },
@@ -193,7 +212,7 @@ async function executeClaim(
       await reconcileBudget(reservation.reservationId, output.costCents);
     } else if (output.costCents == null && (isExecutiveTaskAiEnabled() || reservation.reason === "unknown_price")) {
       haltMeteredAi(reservation.reason || "unverified_cost");
-      await updateStepState({
+      await commitIfFenced(step.id, fencingToken, {
         stepId: step.id,
         state: "blocked",
         result: { error: "unverified_cost", preserved: true, costCents: null },
@@ -208,7 +227,7 @@ async function executeClaim(
       costCents: output.costCents ?? 0,
     };
     if (stepResultLacksEvidence(step.kind, mergedResult)) {
-      await updateStepState({
+      await commitIfFenced(step.id, fencingToken, {
         stepId: step.id,
         state: "blocked",
         result: { ...mergedResult, empty_evidence: true, blocked_reason: (mergedResult as { blocked_reason?: string }).blocked_reason || "evidence_insufficient" },
@@ -224,11 +243,15 @@ async function executeClaim(
       await releaseLease(leaseId, fencingToken);
       return "blocked";
     }
-    await updateStepState({
+    const committed = await commitIfFenced(step.id, fencingToken, {
       stepId: step.id,
       state: "completed",
       result: mergedResult,
     });
+    if (!committed) {
+      await appendEvent(taskId, "fenced_out", { stepId: step.id, fencingToken, stale: true });
+      return "blocked";
+    }
     await checkpointCompletedBoundary({
       taskId,
       stepId: step.id,
@@ -292,7 +315,7 @@ async function executeClaim(
     const retryCount = step.retryCount + 1;
     if (step.retrySafe && retryCount <= 3) {
       const delay = backoffMs(retryCount);
-      await updateStepState({
+      await commitIfFenced(step.id, fencingToken, {
         stepId: step.id,
         state: "retry_scheduled",
         retryCount,
@@ -301,7 +324,7 @@ async function executeClaim(
       });
       await transitionTask({ taskId, to: "retry_scheduled" }).catch(() => undefined);
     } else {
-      await updateStepState({ stepId: step.id, state: "failed", result: { error: message }, retryCount });
+      await commitIfFenced(step.id, fencingToken, { stepId: step.id, state: "failed", result: { error: message }, retryCount });
       await transitionTask({ taskId, to: "failed" }).catch(() => undefined);
     }
     await releaseLease(leaseId, fencingToken).catch(() => undefined);

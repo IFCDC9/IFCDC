@@ -14,7 +14,6 @@ import { produceHourlyCycleAssignments } from "./auraExecutiveTaskGrants";
 let timer: ReturnType<typeof setInterval> | null = null;
 let started = false;
 let lastTick: { at: string; claimed: number; skippedOverlap?: boolean } | null = null;
-let tickChain: Promise<unknown> = Promise.resolve();
 let tickActive = false;
 
 export function isExecutiveSchedulerStarted(): boolean {
@@ -33,6 +32,10 @@ export function startAuraExecutiveTaskScheduler(): void {
   }
   started = true;
   const tick = () => {
+    if (tickActive) {
+      lastTick = { at: new Date().toISOString(), claimed: 0, skippedOverlap: true };
+      return;
+    }
     void runSchedulerTick().catch((err) => {
       console.warn("[aura-exec] tick failed:", err instanceof Error ? err.message : err);
     });
@@ -48,16 +51,12 @@ export function stopAuraExecutiveTaskScheduler(): void {
   started = false;
 }
 
-export async function runSchedulerTick(): Promise<{ claimed: number; skippedOverlap?: boolean }> {
-  const run = tickChain.then(() => executeSchedulerTick(), () => executeSchedulerTick());
-  tickChain = run.then(
-    () => undefined,
-    () => undefined
-  );
-  return run;
+export function resetSchedulerTickStateForTests(): void {
+  tickActive = false;
+  lastTick = null;
 }
 
-async function executeSchedulerTick(): Promise<{ claimed: number; skippedOverlap?: boolean }> {
+export async function runSchedulerTick(): Promise<{ claimed: number; skippedOverlap?: boolean }> {
   if (tickActive) {
     lastTick = { at: new Date().toISOString(), claimed: 0, skippedOverlap: true };
     return lastTick;

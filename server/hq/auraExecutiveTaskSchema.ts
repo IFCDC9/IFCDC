@@ -165,6 +165,12 @@ export const EXECUTIVE_TASK_MIGRATIONS: Array<{ name: string; sql: string }> = [
       ALTER TABLE aura_executive_tasks ADD COLUMN pause_reason TEXT;
     `,
   },
+  {
+    name: "004_aura_executive_step_fencing",
+    sql: `
+      ALTER TABLE aura_task_steps ADD COLUMN fencing_token INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];
 
 let migrated = false;
@@ -237,7 +243,13 @@ export async function wipeAuraExecutiveTaskTablesForTests(): Promise<void> {
     DELETE FROM aura_notification_outbox;
     DELETE FROM aura_usage_ledger;
     DELETE FROM aura_executive_repair_runs;
+    DELETE FROM aura_execution_policies WHERE key = 'metered_ai_halt';
   `);
+  try {
+    await db.exec(`DELETE FROM grant_feed_sync WHERE provider = 'grants_gov'`);
+  } catch {
+    /* table may not exist in isolated DBs */
+  }
 }
 
 export async function listAppliedExecutiveMigrations(): Promise<string[]> {

@@ -310,10 +310,23 @@ export async function updateStepState(opts: {
   retryCount?: number;
   nextRetryAt?: string | null;
   providerReconcile?: unknown;
-}): Promise<void> {
-  await serializeSqliteWrite(async () => {
+  fencingToken?: number;
+  requireLiveLease?: boolean;
+}): Promise<boolean> {
+  return serializeSqliteWrite(async () => {
     const db = await getDb();
-    await db.run(
+    if (opts.requireLiveLease || opts.fencingToken != null) {
+      const nowIso = new Date().toISOString();
+      const lease = await db.get<{ id: string }>(
+        `SELECT id FROM aura_worker_leases
+         WHERE step_id = ? AND fencing_token = ? AND expires_at > ?`,
+        opts.stepId,
+        opts.fencingToken ?? -1,
+        nowIso
+      );
+      if (!lease) return false;
+    }
+    const result = await db.run(
       `UPDATE aura_task_steps SET state = ?, result_json = COALESCE(?, result_json),
         retry_count = COALESCE(?, retry_count), next_retry_at = ?,
         provider_reconcile_json = COALESCE(?, provider_reconcile_json)
@@ -325,6 +338,10 @@ export async function updateStepState(opts: {
       opts.providerReconcile != null ? JSON.stringify(opts.providerReconcile) : null,
       opts.stepId
     );
+    if (opts.requireLiveLease || opts.fencingToken != null) {
+      return Number(result.changes ?? 0) === 1;
+    }
+    return true;
   });
 }
 
@@ -465,7 +482,7 @@ export async function claimNextStep(opts: {
       );
       const task = parseTask(taskRow!);
       const tokenRow = await db.get<{ m: number }>(
-        "SELECT COALESCE(MAX(fencing_token), 0) as m FROM aura_worker_leases WHERE step_id = ?",
+        "SELECT COALESCE(MAX(fencing_token), 0) as m FROM aura_task_steps WHERE id = ?",
         step.id
       );
       const fencingToken = Number(tokenRow?.m ?? 0) + 1;
@@ -483,7 +500,7 @@ export async function claimNextStep(opts: {
         expiresAt,
         nowIso
       );
-      await db.run("UPDATE aura_task_steps SET state = 'running' WHERE id = ?", step.id);
+      await db.run("UPDATE aura_task_steps SET state = 'running', fencing_token = ? WHERE id = ?", fencingToken, step.id);
       await db.run(
         "UPDATE aura_executive_tasks SET state = 'running', execution_cursor = ?, version = version + 1, updated_at = ? WHERE id = ?",
         `step:${step.seq}`,

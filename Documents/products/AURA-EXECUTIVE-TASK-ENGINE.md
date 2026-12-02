@@ -11,7 +11,7 @@ Durable HQ assignments for AURA: permanent IDs, authenticated creator, departmen
 
 Voice, call, and app close **do not** cancel server work. Text and voice use the same engine. Cross-device polling + SQLite recovery. Live iPhone disconnect is **UNVERIFIED** (isolated tests only).
 
-Genuine execution: a scheduler tick **claims up to two independent assignments**, then runs those claims **in parallel**. Claim-time enforcement plus a tick mutex keep overlapping ticks from exceeding `maxConcurrent=2`. Isolated tests ≠ production certification.
+Genuine execution: a scheduler tick **claims up to two independent assignments**, then runs those claims **in parallel**. If a previous tick still holds the mutex, later ticks **skip** (no unbounded queue). Claim-time enforcement plus skip-on-overlap keep `maxConcurrent=2`. Cooperative yield / preemption happens at **step boundaries**. Isolated tests ≠ production certification.
 
 ## Architecture (freeze respected)
 
@@ -64,7 +64,11 @@ Discover/dedupe/verify from Grant Center records on the same SQLite file as HQ (
 
 **Approved external discovery:** existing Grants.gov Search2 feed (`syncGrantFeeds({ providers: ["grants_gov"] })`) with `grant_feed_sync` throttle (15 minutes). Opportunities persist on `grant_opportunities` with `source_type=grants_gov` provenance. **No SAM.gov auto probes.** Foundation Directory / CSR remain existing Grant Center wiring; they are not newly added here. Any other source is **UNVERIFIED** and is not added in this freeze.
 
-Scoring for IFCDC HR / payroll / GOS / programs uses existing Grant Center fields plus keywords. Insufficient text → **Unknown**, never invented eligibility.
+After a successful Grants.gov `syncGrantFeeds`, Grant Center inventory is **refreshed immediately** for that assignment’s `result_json`. Newly imported rows must appear in the same report with official source URL / `source_type=grants_gov` provenance.
+
+**Qualified funding rankings** exclude `dev_seed` / Brain fixtures, **expired** deadlines, and unsupported geography classifications (not NJ / Detroit / shared).
+
+**Keyword HR/payroll relevance** (title/text keywords) is not the same as **verified allowable personnel expenses**. Personnel/GOS/indirect is **verified** only when opportunity cost/eligibility fields actually state those costs; otherwise **Unknown**.
 
 Grant drafts must bind to a specific `grant_applications` and/or `grant_opportunities` row. Unrelated Grant Writer sections and generic placeholders are **blocked**, not completed.
 
@@ -72,7 +76,7 @@ Grant drafts must bind to a specific `grant_applications` and/or `grant_opportun
 
 Unknown stays Unknown. Restricted payroll ≠ unrestricted. **No SAM.gov auto probes, no key rotation, no throttle bypass. No autonomous submissions or funder contact.**
 
-Default path is deterministic DB work: `costCents: 0` with `unmetered: true` / `no_ai_call: true`. Optional AURA (`AURA_EXECUTIVE_TASK_AI=1`) is **disabled**. When enabled later, cents come only from real provider `usage.prompt_tokens` (etc.) **and** an HQ price table. **HQ has no price table today** — usage without a table is **unverified cost**; further metered AI stops; cents are not invented. Isolated tests ≠ production operational readiness.
+Default path is deterministic DB work: `costCents: 0` with `unmetered: true` / `no_ai_call: true`. Optional AURA (`AURA_EXECUTIVE_TASK_AI=1`) is **disabled**. **No metered AI request is issued if HQ has no approved price table.** Halt is persisted in SQLite (`aura_execution_policies.metered_ai_halt`) so it survives restart. When AI is later authorized, cents come only from real provider usage JSON **and** a verified HQ model price table; otherwise halt. Isolated tests ≠ production operational readiness.
 
 Evidence repair (`AURA_EXECUTIVE_EVIDENCE_REPAIR=1` boot-once, or Founder `POST .../repair-evidence`) appends `evidence_insufficient` events and may mark **blocked**. It does not DELETE audit history or claim empty completions as success.
 
@@ -83,7 +87,21 @@ Pilot: 2 concurrent, $2/day, $60/30d, per-task caps. Atomic reservation before m
 ## Tests
 
 `npm run test:aura-executive-tasks`  
-AT-30 72h soak: harness on temp DB only — **NOT RUN 72h / NOT PASSED**. Optional minutes-scale smoke is labeled **not AT-30**.  
-AT-27 backup recoverability: isolated temp DB copy + PRAGMA check only.
+AT-30 72h soak: **real wall-clock 72 hours** on isolated temp `IFCDC_DATA_DIR` only. Short smoke is labeled **not AT-30** and is **not** a 72h pass. Do not simulate elapsed time. Until a 72h run actually finishes: **IN PROGRESS or NOT RUN — not PASSED**. **Do not certify / do not merge until AT-30 actually completes 72h.**  
+AT-27 backup recoverability: copy isolated DB, reopen, confirm tasks / checkpoints / approvals.
 
 Compilation and isolated tests ≠ production ready. Do not classify AURA certified.
+
+## Founder iPhone acceptance (flag still off)
+
+Do **not** set `AURA_EXECUTIVE_TASKS_ENABLED` or `AURA_EXECUTIVE_TASK_AI` until the Founder authorizes. Render blueprint values remain `false`. Live iPhone is **UNVERIFIED** until this list is executed on a real device after authorization.
+
+1. Confirm HQ Command Center opens on iPhone Safari (or the installed HQ PWA if present) while both flags are still **false** — page is safe dark / disabled.
+2. After Founder-only activation of `AURA_EXECUTIVE_TASKS_ENABLED` (AI flag remains **false**): sign in as Founder (not `exec@ifcdc.org`, not phone-number-only).
+3. Open `/hq/aura/executive-tasks`. Confirm `enabled: true`, `productionReady: false`, AI still off.
+4. Create or inspect one grants assignment. Confirm the report shows Grant Center rows, source URL/provenance, and does **not** treat briefing SUM as verified funding.
+5. Lock the phone / close Safari / switch apps for at least 30 seconds. Reopen Command Center. Assignment id, state, and checkpoints must still be present (disconnect must not cancel).
+6. Founder **Pause**. Confirm the assignment stays paused (does **not** auto-resume). Founder **Resume**.
+7. Approve or reject a pending high-impact approval in Command Center. Confirm reject/revoke does not submit a grant or contact a funder.
+8. Confirm no SAM.gov auto-probe, no live notification blast, and `AURA_EXECUTIVE_TASK_AI` still **false**.
+9. If anything submits, spends, or auto-resumes a Founder pause — stop and roll back flags.

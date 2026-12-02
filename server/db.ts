@@ -23,4 +23,11 @@ export async function getDb(): Promise<Database> {
   return opening;
 }
 
+export async function closeDbForTests(): Promise<void> {
+  const connection = db;
+  db = null;
+  opening = null;
+  if (connection) await connection.close();
+}
+
 export { db };

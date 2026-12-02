@@ -32,14 +32,26 @@ import {
   scoreHrPayrollGosSupport,
   type InspectableResult,
 } from "./auraExecutiveTaskHqIntel";
-import { costCentsFromProviderUsage, haltMeteredAi, isMeteredAiHalted } from "./auraExecutiveTaskAiMeter";
+import { costCentsFromProviderUsage, haltMeteredAi, haltMeteredAiDurable, isMeteredAiHalted } from "./auraExecutiveTaskAiMeter";
 import {
   prioritizeDiscoveredOpportunities,
+  refreshGrantCenterInventoryAfterDiscovery,
   runApprovedGrantDiscovery,
 } from "./auraExecutiveTaskGrantDiscovery";
+import { HQ_PROVIDER_PRICE_TABLE } from "./auraExecutiveTaskAiMeter";
 
 export const EXECUTIVE_AI_MAX_TOKENS = 400;
 export const EXECUTIVE_AI_RESERVE_CENTS = 5;
+
+let meteredAiRequestAttempts = 0;
+
+export function meteredAiRequestAttemptCount(): number {
+  return meteredAiRequestAttempts;
+}
+
+export function resetMeteredAiRequestAttemptCountForTests(): void {
+  meteredAiRequestAttempts = 0;
+}
 
 export function isExecutiveTaskAiEnabled(): boolean {
   const v = (process.env.AURA_EXECUTIVE_TASK_AI || "").trim().toLowerCase();
@@ -69,6 +81,16 @@ async function optionalMeteredSummary(prompt: string): Promise<{
   if (!isExecutiveTaskAiEnabled() || isMeteredAiHalted()) {
     return { text: null, costCents: 0, unmetered: true, no_ai_call: true };
   }
+  if (HQ_PROVIDER_PRICE_TABLE == null) {
+    await haltMeteredAiDurable("hq_price_table_absent_UNVERIFIED");
+    return {
+      text: null,
+      costCents: 0,
+      unmetered: true,
+      no_ai_call: true,
+      error: "hq_price_table_absent_UNVERIFIED",
+    };
+  }
   const creds = resolveOpenAiCredentials();
   if (!creds) {
     haltMeteredAi("aura_credentials_absent");
@@ -82,6 +104,7 @@ async function optionalMeteredSummary(prompt: string): Promise<{
     };
   }
   try {
+    meteredAiRequestAttempts += 1;
     const opts = openAiClientOptions(creds);
     const model = process.env.AURA_MODEL || "gpt-4o-mini";
     const systemPrompt =
@@ -161,7 +184,7 @@ async function executeGrantOrResearch(step: TaskStep, kind: string): Promise<{
   const detroit = detroitWanted ? await loadDetroitWorkspaceSnapshot() : null;
   const briefing = await loadLabeledBriefing();
   const memory = await loadOrgMemoryFacts(String(payload.objective || kind));
-  const inventory = await loadGrantCenterInventory();
+  let inventory = await loadGrantCenterInventory();
 
   if (opportunityId) {
     const loaded = await loadGrantOpportunityRow(opportunityId);
@@ -314,8 +337,11 @@ async function executeGrantOrResearch(step: TaskStep, kind: string): Promise<{
 
   if (kind === "grant_discover") {
     const discovery = await runApprovedGrantDiscovery();
+    if (discovery.inventoryRefreshed || discovery.attempted) {
+      inventory = await refreshGrantCenterInventoryAfterDiscovery();
+    }
     const ranked = await prioritizeDiscoveredOpportunities(12);
-    const live = inventory.liveOpportunities;
+    const live = inventory.liveOpportunities.filter((g) => g.classification === "nj" || g.classification === "detroit" || g.classification === "shared");
     if (live.length === 0 && ranked.length === 0 && !discovery.attempted && !discovery.throttled) {
       return {
         result: blockedResult(kind, "empty_evidence", {
@@ -341,11 +367,26 @@ async function executeGrantOrResearch(step: TaskStep, kind: string): Promise<{
       discovery.throttled
         ? `Grants.gov discovery throttled (last sync ${discovery.lastSyncAt}).`
         : `Approved discovery providers: ${discovery.providers.join(", ")} (SAM auto-probe forbidden).`,
+      discovery.inventoryRefreshed
+        ? "Grant Center inventory refreshed immediately after Grants.gov sync for this assignment report."
+        : "Grant Center inventory used without a new feed import this tick.",
+      `Qualified funding rankings exclude dev_seed/Brain fixtures, expired deadlines, and unsupported classifications (${ranked.length} ranked).`,
       `Grant Center live opportunities (not fixtures): ${live.length}.`,
       ...scoredLive.slice(0, 5).map((g) => {
-        const s = g.hrPayrollGos as { score: number | null; band: string; unknown: boolean };
-        return `${g.title} deadline=${g.deadline} amount=${g.amount} eligibility=${g.eligibility} hr_payroll_gos=${s.unknown ? "Unknown" : s.band}`;
+        const s = g.hrPayrollGos as {
+          score: number | null;
+          band: string;
+          unknown: boolean;
+          keywordHrPayrollRelevance?: boolean;
+          verifiedAllowablePersonnel?: string;
+        };
+        const rankedHit = ranked.find((r) => r.opportunityId === g.opportunityId);
+        return `${g.title} deadline=${g.deadline} amount=${g.amount} eligibility=${g.eligibility} keyword_hr_payroll=${s.keywordHrPayrollRelevance ?? rankedHit?.keywordHrPayrollRelevance ?? false} verified_personnel=${s.verifiedAllowablePersonnel ?? rankedHit?.verifiedAllowablePersonnel ?? "Unknown"} url=${rankedHit?.source_url || g.sourceUrl || "Unknown"}`;
       }),
+      ...ranked
+        .filter((r) => r.source_type === "grants_gov")
+        .slice(0, 8)
+        .map((r) => `Discovered ${r.title} provenance=${r.provenance.table} source_type=${r.source_type} url=${r.source_url || "Unknown"}`),
       `Application amounts: ${inventory.applicationAmounts.label} (count ${inventory.applicationAmounts.count}, sum $${inventory.applicationAmounts.sumRequested}).`,
       `UNVERIFIED gaps: ${discovery.unverifiedGaps.join("; ")}`,
       `Briefing: ${briefing.pipelineLabel}.`,
@@ -353,6 +394,13 @@ async function executeGrantOrResearch(step: TaskStep, kind: string): Promise<{
     const result = inspectableSkeleton(kind, {
       findings,
       source_refs: [
+        ...ranked.slice(0, 8).map((g) => ({
+          table: "grant_opportunities",
+          id: g.opportunityId,
+          label: g.title,
+          verified: Boolean(g.source_url),
+          column: "url",
+        })),
         ...live.slice(0, 8).map((g) => ({
           table: "grant_opportunities",
           id: g.opportunityId,
@@ -366,6 +414,11 @@ async function executeGrantOrResearch(step: TaskStep, kind: string): Promise<{
         briefing,
         discovery,
         ranked,
+        newlyDiscovered: ranked.filter((r) => r.source_type === "grants_gov"),
+        personnelScoring: {
+          keywordVsVerified:
+            "keyword_hr_payroll_relevance is text match only; verified_allowable_personnel requires cost/eligibility fields stating personnel, GOS, or indirect",
+        },
         samAutoProbe: false,
         submission: "not_authorized",
       },
