@@ -359,7 +359,7 @@ export async function listPcsPackageExports() {
     watermark: string;
     submitted: number;
     approved: number;
-  }>(
+  }[]>(
     `SELECT id, version_number, created_at, created_by_role, watermark, submitted, approved
      FROM hq_edu_pcs_exports WHERE school_slug = ? ORDER BY version_number DESC`,
     PCS_EXPORT_SCHOOL,
