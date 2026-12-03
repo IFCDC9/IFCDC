@@ -3,11 +3,11 @@
 **Status:** Additional education **feature development is frozen.**  
 **Freeze SHA:** `95ff14f` (`95ff14f4e3483c022ac3fb2158834ab089031e3f`) — PR **#94**, “Record Education Center 16/16 tests and passing PR 94 CI.”  
 **Flag:** `IFCDC_EDUCATION_CENTER_ENABLED` remains **false** (default). **Do not enable** in production, Render, or env.  
-**Founder-only preview:** authenticated HQ Founder/owner session may open `/hq/education` **without** enabling the process flag. Preview is **not** activation.  
+**Founder-only preview:** authenticated HQ Founder/owner session may open `/hq/education` **and** `/hq/education/schools/{technology|barbering|cosmetology}` **without** enabling the process flag. Preview and **proposed administrative plans** are **not** activation.  
 **Watermark:** three schools **PROPOSED — NOT APPROVED** (Technology, Barbering, Cosmetology).  
 **Not production-ready.** **Do not merge, deploy, activate flags, contact agencies, or spend** from this freeze.
 
-Architecture freeze: **no new education modules, endpoints, or product code.** Docs only.
+**Founder 2026-12-02:** dedicated per-school HQ portals may store **proposed** administrative plans in `hq_edu_admin_plans`. That does **not** lift public enrollment, live tuition, official transcripts, credentials, real student records, PCS, Board license, or ETPL. Flag remains **false**.
 
 **This freeze did not** touch PR **#93**, **AT-30**, production HQ, Barbers, production DB, SAM auto-probe, or checkout dirty branch `aura/se-node-command-audit`.
 

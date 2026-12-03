@@ -33,6 +33,7 @@ export const EDUCATION_BACKUP_TABLES = [
   "hq_edu_inventory",
   "hq_edu_placements",
   "hq_edu_audit",
+  "hq_edu_admin_plans",
 ] as const;
 
 const BACKUP_NAME = /^edu-\d{4}-\d{2}-\d{2}T[\d-]+Z\.json$/;

@@ -31,7 +31,7 @@ export async function searchEducationForViewer(
         id: s.id,
         title: s.name,
         subtitle: "PROPOSED — NOT APPROVED",
-        path: "/hq/education",
+        path: `/hq/education/schools/${s.slug}`,
       });
     }
   }

@@ -256,6 +256,17 @@ export async function ensureEducationTables(dbHandle?: Database): Promise<void> 
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS hq_edu_admin_plans (
+      id TEXT PRIMARY KEY,
+      school_slug TEXT UNIQUE NOT NULL,
+      school_id TEXT,
+      body_json TEXT NOT NULL,
+      status TEXT NOT NULL,
+      updated_by_role TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_edu_students_school ON hq_edu_students(school_id);
     CREATE INDEX IF NOT EXISTS idx_edu_enroll_student ON hq_edu_enrollments(student_id);
     CREATE INDEX IF NOT EXISTS idx_edu_attend_student ON hq_edu_attendance(student_id);
