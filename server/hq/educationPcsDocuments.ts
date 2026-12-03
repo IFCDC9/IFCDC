@@ -9,6 +9,7 @@ import {
   AlignmentType,
   BorderStyle,
   Document,
+  FileChild,
   Footer,
   Header,
   HeadingLevel,
@@ -121,7 +122,7 @@ function addLink(page: PDFPage, destPage: PDFPage, destY: number, x: number, y: 
     Border: [0, 0, 0],
     Dest: dest,
   });
-  page.node.addAnnot(annot);
+  page.node.addAnnot(context.register(annot));
 }
 
 async function embedUnicodeFonts(doc: PDFDocument): Promise<{
@@ -472,7 +473,7 @@ function paragraphsFromText(text: string): Paragraph[] {
 
 export async function renderPcsPackageDocx(snapshot: PcsExportSnapshot): Promise<Buffer> {
   const versionLabel = `Version ${snapshot.versionNumber}`;
-  const children: Paragraph[] = [
+  const children: FileChild[] = [
     bodyPara("Imperial Foundation Community Development Center", { gold: true }),
     bodyPara("IFCDC School of Technology", { heading: HeadingLevel.TITLE }),
     bodyPara("NJ Private Career School - complete application package (100% online proposed)"),
