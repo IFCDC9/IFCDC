@@ -10,6 +10,14 @@ async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
 export const educationApi = {
   status: () => apiFetch<Record<string, unknown>>("/status"),
   dashboard: () => apiFetch<Record<string, unknown>>("/dashboard"),
+  school: (schoolKey: string) => apiFetch<Record<string, unknown>>(`/schools/${schoolKey}`),
+  schoolPlan: (schoolKey: string) => apiFetch<Record<string, unknown>>(`/schools/${schoolKey}/plan`),
+  saveSchoolPlan: (schoolKey: string, domains: Record<string, string>) =>
+    apiFetch<Record<string, unknown>>(`/schools/${schoolKey}/plan`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ domains }),
+    }),
   students: () => apiFetch<{ students: Record<string, unknown>[] }>("/students"),
   grants: () => apiFetch<Record<string, unknown>>("/grants"),
   aura: () => apiFetch<Record<string, unknown>>("/aura"),

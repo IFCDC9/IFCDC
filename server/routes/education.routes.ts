@@ -29,22 +29,44 @@ import { buildEducationAuraIntelligence } from "../hq/educationAuraIntelligence"
 import { authorizeProgramApproval } from "../hq/educationApprovals";
 import type { EducationFlagKey } from "../hq/educationGates";
 import { EducationValidationError } from "../hq/educationSisSecurity";
+import {
+  getSchoolAdminPortal,
+  resolveEducationSchoolKey,
+  saveProposedAdminPlan,
+} from "../hq/educationAdminPlans";
 
 const router = Router();
 
 const FOUNDER_PREVIEW_GET_PATHS = new Set(["/dashboard", "/grants", "/aura"]);
+const SCHOOL_PORTAL_PATH = /^\/schools\/(technology|barbering|cosmetology)(\/plan)?$/;
+
+function isFounderPreviewAllowed(req: Request): boolean {
+  if (!isEducationFounderPreviewActor(req.hqUser?.role)) return false;
+  if (req.method === "GET" && (FOUNDER_PREVIEW_GET_PATHS.has(req.path) || SCHOOL_PORTAL_PATH.test(req.path))) {
+    return true;
+  }
+  if (req.method === "PUT" && /^\/schools\/(technology|barbering|cosmetology)\/plan$/.test(req.path)) {
+    return true;
+  }
+  return false;
+}
 
 function requireEducationEnabled(req: Request, res: Response, next: NextFunction) {
   if (isEducationCenterEnabled()) return next();
-  const founderPreviewGet =
-    isEducationFounderPreviewActor(req.hqUser?.role) &&
-    req.method === "GET" &&
-    FOUNDER_PREVIEW_GET_PATHS.has(req.path);
-  if (founderPreviewGet) return next();
+  if (isFounderPreviewAllowed(req)) return next();
   return res.status(404).json({
     error: "Not found",
     code: "education_center_disabled",
     flag: "IFCDC_EDUCATION_CENTER_ENABLED",
+  });
+}
+
+function requireFounderPlanMutation(req: Request, res: Response, next: NextFunction) {
+  if (isEducationFounderPreviewActor(req.hqUser?.role)) return next();
+  return res.status(403).json({
+    error: "Founder only",
+    code: "founder_only_education_plan",
+    watermark: "PROPOSED — NOT APPROVED",
   });
 }
 
@@ -69,6 +91,50 @@ router.use(hqAuthRequired, requireHQModule("education"), requireEducationEnabled
 router.get("/dashboard", async (req, res) => {
   try {
     res.json(await educationDashboard(req.hqUser?.role ?? "client"));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.get("/schools/:schoolKey", async (req, res) => {
+  try {
+    const schoolKey = resolveEducationSchoolKey(req.params.schoolKey);
+    if (!schoolKey) {
+      return res.status(404).json({ error: "Unknown proposed school", code: "unknown_school" });
+    }
+    res.json(await getSchoolAdminPortal(schoolKey, req.hqUser?.role ?? "client"));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.get("/schools/:schoolKey/plan", async (req, res) => {
+  try {
+    const schoolKey = resolveEducationSchoolKey(req.params.schoolKey);
+    if (!schoolKey) {
+      return res.status(404).json({ error: "Unknown proposed school", code: "unknown_school" });
+    }
+    const portal = await getSchoolAdminPortal(schoolKey, req.hqUser?.role ?? "client");
+    res.json(portal.plan);
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.put("/schools/:schoolKey/plan", requireFounderPlanMutation, async (req, res) => {
+  try {
+    const schoolKey = resolveEducationSchoolKey(req.params.schoolKey);
+    if (!schoolKey) {
+      return res.status(404).json({ error: "Unknown proposed school", code: "unknown_school" });
+    }
+    const domains = req.body?.domains ?? req.body ?? {};
+    res.json(
+      await saveProposedAdminPlan({
+        schoolKey,
+        domains,
+        role: req.hqUser?.role ?? "founder",
+      }),
+    );
   } catch (error) {
     mapEducationError(res, error);
   }

@@ -100,6 +100,7 @@ const IntellectualPropertyCenterPage = lazyWithRetry(
 );
 const IntakeMedicalBillingPage = lazyWithRetry(() => import("./pages/hq/IntakeMedicalBillingPage"), "IntakeMedicalBillingPage");
 const EducationWorkforcePage = lazyWithRetry(() => import("./pages/hq/EducationWorkforcePage"), "EducationWorkforcePage");
+const EducationSchoolAdminPage = lazyWithRetry(() => import("./pages/hq/EducationSchoolAdminPage"), "EducationSchoolAdminPage");
 const FounderCommandCenterPage = lazyWithRetry(() => import("./pages/hq/FounderCommandCenterPage"), "FounderCommandCenterPage");
 const BoardPortalPage = lazyWithRetry(() => import("./pages/hq/BoardPortalPage"), "BoardPortalPage");
 const EnterpriseReportingPage = lazyWithRetry(() => import("./pages/hq/EnterpriseReportingPage"), "EnterpriseReportingPage");
@@ -216,6 +217,7 @@ const App: React.FC = () => (
           <Route path="/hq/intellectual-property" element={<HqRoute path="/hq/intellectual-property"><IntellectualPropertyCenterPage /></HqRoute>} />
           <Route path="/hq/intake" element={<HqRoute path="/hq/intake"><IntakeMedicalBillingPage /></HqRoute>} />
           <Route path="/hq/education" element={<HqRoute path="/hq/education"><EducationWorkforcePage /></HqRoute>} />
+          <Route path="/hq/education/schools/:schoolKey" element={<HqRoute path="/hq/education"><EducationSchoolAdminPage /></HqRoute>} />
           <Route path="/hq/analytics" element={<HqRoute path="/hq/analytics"><OrganizationAnalyticsPage /></HqRoute>} />
           <Route path="/hq/notifications" element={<HqRoute path="/hq/notifications"><NotificationsCenterPage /></HqRoute>} />
           <Route path="/hq/volunteers" element={<Navigate to="/hq/people?type=volunteer" replace />} />

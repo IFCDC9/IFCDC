@@ -72,15 +72,21 @@ export async function educationDashboard(role = "founder") {
   const campusRows = campuses as Array<{ id: string; school_id: string; name?: string }>;
   const programRows = programs as Array<{ id: string; school_id: string; title?: string }>;
   const schoolRows = schools as Array<{ id: string; name?: string; regulator_key?: string; status?: string }>;
-  const schoolRowsOut =
+  const schoolRowsOut = (
     founderPreview && schoolRows.length === 0
       ? EDUCATION_SCHOOLS.map((s) => ({
           id: s.slug,
+          slug: s.slug,
           name: s.name,
           regulator_key: s.regulator,
           status: s.status,
         }))
-      : schoolRows;
+      : schoolRows
+  ).map((s) => ({
+    ...s,
+    schoolKey: String((s as { slug?: string }).slug ?? s.id),
+    href: `/hq/education/schools/${String((s as { slug?: string }).slug ?? s.id)}`,
+  }));
   const programRowsOut =
     founderPreview && programRows.length === 0
       ? EDUCATION_SCHOOLS.flatMap((s) =>

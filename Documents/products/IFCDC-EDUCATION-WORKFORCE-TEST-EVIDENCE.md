@@ -21,6 +21,7 @@ Command: `node --import tsx --test --test-concurrency=1 script/hq-education-work
 | Grant Center schema-aware read; fixtures excluded; moneyStatus potential vs awards vs received; independent school budgets; query failure surfaces | pass |
 | Isolated backup restore to recovery DB; checksums; complete expected schemas; exact student/enrollment/audit IDs; production path refused | pass |
 | HTTP: unauthenticated 401; Founder GET `/dashboard` and `/grants` preview while flag is false; students/attendance 404; finance dashboard 404; finance 403 on SIS export when flag on | pass |
+| School admin portals: clickable HQ routes; Founder GET/PUT `/schools/:schoolKey/plan` persists independently; unauth 401; non-Founder 403; flag-off SIS/enrollment stay 404 | pass (17/17 suite) |
 | Mobile flexWrap tabs; `bookings.routes.ts` has no education tables; render.yaml has no education flag | pass |
 
 **Screenshots** (isolated local HQ `:15194`, not production, not AURA overlay-only):

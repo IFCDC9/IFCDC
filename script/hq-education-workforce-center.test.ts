@@ -561,6 +561,78 @@ test("authenticated HTTP: unauthorized, disabled flag, and SIS isolation", async
   assert.ok(founderStudents.json.students.length >= 3);
 });
 
+test("school admin portals: clickable routes, Founder save/reload, 401/403, flag-off preview", async () => {
+  process.env.IFCDC_EDUCATION_CENTER_ENABLED = "";
+  assert.equal(canAccessRoute("barber", "/hq/education/schools/technology"), false);
+  assert.equal(canAccessRoute("client", "/hq/education/schools/barbering"), false);
+  const unauthSchool = await http("/schools/technology");
+  assert.equal(unauthSchool.status, 401);
+  const unauthPut = await http("/schools/technology/plan", { method: "PUT", body: { domains: { curriculum: "x" } } });
+  assert.equal(unauthPut.status, 401);
+
+  const financeOff = await http("/schools/technology", { token: finance });
+  assert.equal(financeOff.status, 404);
+  const founderTech = await http("/schools/technology", { token: founder });
+  assert.equal(founderTech.status, 200);
+  assert.equal(founderTech.json.schoolKey, "technology");
+  assert.equal(founderTech.json.schoolName, "IFCDC School of Technology");
+  assert.equal(founderTech.json.approved, false);
+  assert.match(String(founderTech.json.watermark), /PROPOSED/);
+  assert.equal(founderTech.json.liveOps?.publicEnrollment, false);
+  const founderBarb = await http("/schools/barbering", { token: founder });
+  const founderCosmo = await http("/schools/cosmetology", { token: founder });
+  assert.equal(founderBarb.status, 200);
+  assert.equal(founderCosmo.status, 200);
+  assert.equal(founderBarb.json.schoolName, "IFCDC School of Barbering");
+  assert.equal(founderCosmo.json.schoolName, "IFCDC School of Cosmetology");
+  assert.notEqual(founderTech.json.schoolName, founderBarb.json.schoolName);
+
+  const marker = `TECH-PLAN-${Date.now()}`;
+  const saveTech = await http("/schools/technology/plan", {
+    method: "PUT",
+    token: founder,
+    body: { domains: { curriculum: marker, administrativePlanning: "proposed only" } },
+  });
+  assert.equal(saveTech.status, 200);
+  assert.equal(saveTech.json.approved, false);
+  assert.equal(saveTech.json.domains.curriculum, marker);
+  const reloadTech = await http("/schools/technology/plan", { token: founder });
+  assert.equal(reloadTech.status, 200);
+  assert.equal(reloadTech.json.domains.curriculum, marker);
+  const barbUnchanged = await http("/schools/barbering/plan", { token: founder });
+  assert.equal(barbUnchanged.json.domains.curriculum ?? "", "");
+  const sisOff = await http("/students", { token: founder });
+  assert.equal(sisOff.status, 404);
+  const enrollOff = await http("/public-enrollment", { method: "POST", token: founder, body: {} });
+  assert.equal(enrollOff.status, 404);
+
+  await enableAndSeed();
+  const financePut = await http("/schools/technology/plan", {
+    method: "PUT",
+    token: finance,
+    body: { domains: { curriculum: "should-not-write" } },
+  });
+  assert.equal(financePut.status, 403);
+  const stillTech = await http("/schools/technology/plan", { token: founder });
+  assert.equal(stillTech.json.domains.curriculum, marker);
+  const enrollOn = await http("/public-enrollment", { method: "POST", token: founder, body: {} });
+  assert.equal(enrollOn.status, 409);
+  assert.equal(enrollOn.json.ok, false);
+
+  const page = readFileSync(fileURLToPath(new URL("../client/src/pages/hq/EducationWorkforcePage.tsx", import.meta.url)), "utf8");
+  assert.match(page, /\/hq\/education\/schools\/\$\{/);
+  assert.match(page, /Open portal/);
+  const adminPage = readFileSync(fileURLToPath(new URL("../client/src/pages/hq/EducationSchoolAdminPage.tsx", import.meta.url)), "utf8");
+  assert.match(adminPage, /Save proposed plan/);
+  assert.match(adminPage, /administrativePlanning/);
+  const app = readFileSync(fileURLToPath(new URL("../client/src/App.tsx", import.meta.url)), "utf8");
+  assert.match(app, /\/hq\/education\/schools\/:schoolKey/);
+  const schema = readFileSync(fileURLToPath(new URL("../server/hq/educationSchema.ts", import.meta.url)), "utf8");
+  assert.match(schema, /hq_edu_admin_plans/);
+  const renderYaml = readFileSync(fileURLToPath(new URL("../render.yaml", import.meta.url)), "utf8");
+  assert.equal(renderYaml.includes("IFCDC_EDUCATION_CENTER_ENABLED"), false);
+});
+
 test("mobile-ready layout uses wrapping tabs; Barbers booking files untouched", () => {
   const page = readFileSync(fileURLToPath(new URL("../client/src/pages/hq/EducationWorkforcePage.tsx", import.meta.url)), "utf8");
   assert.match(page, /flexWrap/);

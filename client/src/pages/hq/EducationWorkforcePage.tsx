@@ -161,6 +161,33 @@ const EducationWorkforcePage: React.FC = () => {
               <HqPanel title="Barbers App (read-only)" subtitle="Booking/payments/storefront not modified">
                 <p style={{ color: "var(--hq-text-muted)", fontSize: "0.9rem" }}>{String(barbers.label ?? "")}</p>
               </HqPanel>
+              <HqPanel title="Independent school portals" subtitle="Click a school — not a license">
+                <ul className="hq-activity-list" style={{ margin: 0, padding: 0, listStyle: "none" }}>
+                  {(["technology", "barbering", "cosmetology"] as const).map((key) => {
+                    const row = schools.find((s) => String(s.schoolKey ?? s.slug ?? s.id) === key);
+                    const name =
+                      String(row?.name ?? "") ||
+                      (key === "technology"
+                        ? "IFCDC School of Technology"
+                        : key === "barbering"
+                          ? "IFCDC School of Barbering"
+                          : "IFCDC School of Cosmetology");
+                    return (
+                      <li key={key} className="hq-activity-item">
+                        <div className="hq-activity-content">
+                          <Link to={`/hq/education/schools/${key}`} className="hq-activity-title" style={{ color: "var(--hq-gold)" }}>
+                            {name}
+                          </Link>
+                          <div className="hq-activity-detail">PROPOSED — NOT APPROVED · independent dashboard</div>
+                        </div>
+                        <Link to={`/hq/education/schools/${key}`} className="hq-btn hq-btn-sm hq-btn-primary">
+                          Open portal
+                        </Link>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </HqPanel>
               <HqPanel title="Regulators" subtitle="PCS ≠ Board of Cosmetology">
                 <p style={{ color: "var(--hq-text-muted)", fontSize: "0.9rem" }}>
                   Technology: NJ PCS + ETPL pathway. Barbering and Cosmetology: N.J.A.C. 13:28 school license. A future
@@ -171,19 +198,26 @@ const EducationWorkforcePage: React.FC = () => {
           )}
 
           {tab === "schools" && (
-            <HqPanel title="Proposed schools and campuses" subtitle="Schema supports additional schools later">
+            <HqPanel title="Proposed schools and campuses" subtitle="Open each school’s independent administration portal">
               <ul className="hq-activity-list" style={{ margin: 0, padding: 0, listStyle: "none" }}>
-                {schools.map((s) => (
+                {schools.map((s) => {
+                  const schoolKey = String(s.schoolKey ?? s.slug ?? s.id);
+                  return (
                   <li key={String(s.id)} className="hq-activity-item">
                     <div className="hq-activity-content">
-                      <div className="hq-activity-title">{String(s.name)}</div>
+                      <Link to={`/hq/education/schools/${schoolKey}`} className="hq-activity-title" style={{ color: "var(--hq-gold)" }}>
+                        {String(s.name)}
+                      </Link>
                       <div className="hq-activity-detail">
                         Regulator {String(s.regulator_key)} · {String(s.status)}
                       </div>
                     </div>
-                    <StatusBadge label="PROPOSED" variant="gold" />
+                    <Link to={`/hq/education/schools/${schoolKey}`} className="hq-btn hq-btn-sm hq-btn-primary">
+                      Open portal
+                    </Link>
                   </li>
-                ))}
+                  );
+                })}
               </ul>
               <h3 style={{ color: "var(--hq-gold)", marginTop: "1rem" }}>Programs</h3>
               <ul className="hq-activity-list" style={{ margin: 0, padding: 0, listStyle: "none" }}>
