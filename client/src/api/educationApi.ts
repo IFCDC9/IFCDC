@@ -24,6 +24,30 @@ export const educationApi = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pcsPackage }),
     }),
+  exportPcsPackage: (schoolKey: string) =>
+    apiFetch<Record<string, unknown>>(`/schools/${schoolKey}/pcs-package/export`, { method: "POST" }),
+  pcsExportVersions: (schoolKey: string) =>
+    apiFetch<Record<string, unknown>>(`/schools/${schoolKey}/pcs-package/exports`),
+  pcsExportDownloadUrl: (schoolKey: string, versionId: string, format: "pdf" | "docx") =>
+    `/api/hq/education/schools/${schoolKey}/pcs-package/exports/${versionId}/${format}`,
+  downloadPcsExport: async (schoolKey: string, versionId: string, format: "pdf" | "docx") => {
+    const url = educationApi.pcsExportDownloadUrl(schoolKey, versionId, format);
+    const res = await fetch(url, { credentials: "include" });
+    if (!res.ok) throw new Error("Download failed");
+    const blob = await res.blob();
+    const disposition = res.headers.get("Content-Disposition") ?? "";
+    const match = disposition.match(/filename="([^"]+)"/);
+    const filename = match?.[1] ?? `IFCDC-Technology-PCS-Package.${format}`;
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = filename;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objectUrl);
+  },
   students: () => apiFetch<{ students: Record<string, unknown>[] }>("/students"),
   grants: () => apiFetch<Record<string, unknown>>("/grants"),
   aura: () => apiFetch<Record<string, unknown>>("/aura"),

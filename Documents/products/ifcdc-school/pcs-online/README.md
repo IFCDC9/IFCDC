@@ -3,7 +3,7 @@
 **PROPOSED — NOT APPROVED. Not submitted to NJDOL, NJDOE, or ETPL. Not a Certificate of Approval.**  
 **RC for Founder authorization only.** Flag `IFCDC_EDUCATION_CENTER_ENABLED` remains default **false**.
 
-HQ workspace: `/hq/education/schools/technology` → **PCS Application Package** tab. Saves into existing `hq_edu_admin_plans` JSON (`pcsPackage`).
+HQ workspace: `/hq/education/schools/technology` → **PCS Application Package** tab. Saves into existing `hq_edu_admin_plans` JSON (`pcsPackage`). **Export Complete PCS Package** (Founder) writes versioned PDF + Word under `IFCDC_DATA_DIR/education-pcs-exports` and `hq_edu_pcs_exports`. Export does **not** overwrite saved plan JSON. **Not submitted.**
 
 Identity: Imperial Foundation Community Development Center · EIN **47-3125994**. **No new corporation.**
 

@@ -264,9 +264,12 @@ export async function buildEducationFundingFramework() {
       restrictedIsNotPayroll: restrictedIsNotPayroll(),
       neverAutoSubmit: true,
       schemaAwareGrantSelect: GRANT_CENTER_OPPORTUNITY_SQL,
+      pcsGrantResearchInput: null,
     };
   }
   const grantCenter = await readGrantCenterEducationRows();
+  const { buildTechnologyPcsGrantResearchInput } = await import("./educationPcsExport");
+  const pcsGrantResearchInput = await buildTechnologyPcsGrantResearchInput();
   const opportunities = [...PACKET_ROWS, ...grantCenter.rows];
   const assessments = opportunities.map((opp) => {
     const recovery = evaluateGrantAllowableCostRecovery({
@@ -319,5 +322,6 @@ export async function buildEducationFundingFramework() {
     restrictedIsNotPayroll: restrictedIsNotPayroll(),
     neverAutoSubmit: true,
     schemaAwareGrantSelect: GRANT_CENTER_OPPORTUNITY_SQL,
+    pcsGrantResearchInput,
   };
 }

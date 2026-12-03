@@ -34,18 +34,32 @@ import {
   resolveEducationSchoolKey,
   saveProposedAdminPlan,
 } from "../hq/educationAdminPlans";
+import {
+  exportCompletePcsPackage,
+  listPcsPackageExports,
+  readPcsExportFile,
+  type PcsExportFormat,
+} from "../hq/educationPcsExport";
+import { readAuraPcsReadinessFromHq } from "../hq/educationPcsExport";
 
 const router = Router();
 
-const FOUNDER_PREVIEW_GET_PATHS = new Set(["/dashboard", "/grants", "/aura"]);
+const FOUNDER_PREVIEW_GET_PATHS = new Set(["/dashboard", "/grants", "/aura", "/aura/pcs-readiness"]);
 const SCHOOL_PORTAL_PATH = /^\/schools\/(technology|barbering|cosmetology)(\/plan)?$/;
+const PCS_EXPORT_GET = /^\/schools\/(technology|barbering|cosmetology)\/pcs-package\/exports(\/[^/]+\/(pdf|docx))?$/;
 
 function isFounderPreviewAllowed(req: Request): boolean {
   if (!isEducationFounderPreviewActor(req.hqUser?.role)) return false;
-  if (req.method === "GET" && (FOUNDER_PREVIEW_GET_PATHS.has(req.path) || SCHOOL_PORTAL_PATH.test(req.path))) {
+  if (
+    req.method === "GET" &&
+    (FOUNDER_PREVIEW_GET_PATHS.has(req.path) || SCHOOL_PORTAL_PATH.test(req.path) || PCS_EXPORT_GET.test(req.path))
+  ) {
     return true;
   }
   if (req.method === "PUT" && /^\/schools\/(technology|barbering|cosmetology)\/plan$/.test(req.path)) {
+    return true;
+  }
+  if (req.method === "POST" && /^\/schools\/(technology|barbering|cosmetology)\/pcs-package\/export$/.test(req.path)) {
     return true;
   }
   return false;
@@ -116,6 +130,74 @@ router.get("/schools/:schoolKey/plan", async (req, res) => {
     }
     const portal = await getSchoolAdminPortal(schoolKey, req.hqUser?.role ?? "client");
     res.json(portal.plan);
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.post("/schools/:schoolKey/pcs-package/export", requireFounderPlanMutation, async (req, res) => {
+  try {
+    const schoolKey = resolveEducationSchoolKey(req.params.schoolKey);
+    if (!schoolKey) {
+      return res.status(404).json({ error: "Unknown proposed school", code: "unknown_school" });
+    }
+    if (schoolKey !== "technology") {
+      return res.status(403).json({
+        error: "PCS package export is Technology-only. Barbering and Cosmetology remain ON HOLD.",
+        code: "pcs_export_technology_only",
+        watermark: "PROPOSED — NOT APPROVED",
+      });
+    }
+    res.json(await exportCompletePcsPackage(req.hqUser?.role ?? "founder"));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.get("/schools/:schoolKey/pcs-package/exports", requireFounderPlanMutation, async (req, res) => {
+  try {
+    const schoolKey = resolveEducationSchoolKey(req.params.schoolKey);
+    if (schoolKey !== "technology") {
+      return res.status(403).json({
+        error: "PCS package export is Technology-only. Barbering and Cosmetology remain ON HOLD.",
+        code: "pcs_export_technology_only",
+        watermark: "PROPOSED — NOT APPROVED",
+      });
+    }
+    res.json(await listPcsPackageExports());
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.get("/schools/:schoolKey/pcs-package/exports/:versionId/:format", requireFounderPlanMutation, async (req, res) => {
+  try {
+    const schoolKey = resolveEducationSchoolKey(req.params.schoolKey);
+    if (schoolKey !== "technology") {
+      return res.status(403).json({
+        error: "PCS package export is Technology-only. Barbering and Cosmetology remain ON HOLD.",
+        code: "pcs_export_technology_only",
+        watermark: "PROPOSED — NOT APPROVED",
+      });
+    }
+    const format = String(req.params.format ?? "").toLowerCase();
+    if (format !== "pdf" && format !== "docx") {
+      return res.status(400).json({ error: "format must be pdf or docx" });
+    }
+    const file = await readPcsExportFile(String(req.params.versionId), format as PcsExportFormat);
+    if (!file) return res.status(404).json({ error: "Export version not found", code: "pcs_export_missing" });
+    res.setHeader("Content-Type", file.mime);
+    res.setHeader("Content-Disposition", `attachment; filename="${file.filename}"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.send(file.body);
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.get("/aura/pcs-readiness", async (_req, res) => {
+  try {
+    res.json(await readAuraPcsReadinessFromHq());
   } catch (error) {
     mapEducationError(res, error);
   }

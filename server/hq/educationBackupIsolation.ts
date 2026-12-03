@@ -34,7 +34,10 @@ export const EDUCATION_BACKUP_TABLES = [
   "hq_edu_placements",
   "hq_edu_audit",
   "hq_edu_admin_plans",
+  "hq_edu_pcs_exports",
 ] as const;
+
+const OPTIONAL_BACKUP_TABLES = new Set(["hq_edu_pcs_exports"]);
 
 const BACKUP_NAME = /^edu-\d{4}-\d{2}-\d{2}T[\d-]+Z\.json$/;
 const IDENT = /^[a-z][a-z0-9_]*$/i;
@@ -153,6 +156,10 @@ export async function restoreEducationIsolatedBackup(filePath: string): Promise<
   }
   for (const table of EDUCATION_BACKUP_TABLES) {
     if (!Object.prototype.hasOwnProperty.call(parsed.dump, table)) {
+      if (OPTIONAL_BACKUP_TABLES.has(table)) {
+        parsed.dump[table] = [];
+        continue;
+      }
       throw new Error(`Backup schema invalid: missing table ${table}.`);
     }
     if (!Array.isArray(parsed.dump[table])) {

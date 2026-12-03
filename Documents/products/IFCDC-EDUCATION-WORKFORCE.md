@@ -5,7 +5,7 @@
 **Flag:** `IFCDC_EDUCATION_CENTER_ENABLED` default **false** — **do not enable** in production  
 **Route:** `/hq/education` (Founder-only internal preview with HQ auth; flag stays off)  
 **School portals:** `/hq/education/schools/technology` · `/hq/education/schools/barbering` · `/hq/education/schools/cosmetology`  
-**Technology PCS workspace:** `/hq/education/schools/technology` → **PCS Application Package** (Founder save into `hq_edu_admin_plans.pcsPackage`). **100% online proposed.** Not submitted.  
+**Technology PCS workspace:** `/hq/education/schools/technology` → **PCS Application Package** (Founder save into `hq_edu_admin_plans.pcsPackage`). **Export Complete PCS Package** writes versioned PDF/DOCX only (`hq_edu_pcs_exports`). **100% online proposed.** Not submitted.  
 **Barbering / Cosmetology:** **ON HOLD** (hold banner only; no portal expansion).  
 **Legal identity:** Imperial Foundation Community Development Center, NJ Entity ID **0400724318**, formed **2015-02-13**, EIN **47-3125994**. No second corporation. No second EIN.  
 **Founder-verified:** NJ **2027 annual report filed 2026-12-02**. **BRC, certified standing, and SAM remain UNVERIFIED** (not implied by the annual report).
@@ -44,6 +44,8 @@ Freeze-safe: no new `@ifcdc/*` packages, microservices, or top-level folders.
 | UI | `client/src/pages/hq/EducationWorkforcePage.tsx` · `EducationSchoolAdminPage.tsx` |
 | School plan API | `GET/PUT /api/hq/education/schools/:schoolKey/plan` (Founder mutate) |
 | Plan table | `hq_edu_admin_plans` (existing education schema; Technology `pcsPackage` JSON) |
+| PCS export table | `hq_edu_pcs_exports` (versioned snapshots + file paths; never deletes prior versions) |
+| PCS export API | `POST /api/hq/education/schools/technology/pcs-package/export` · `GET .../pcs-package/exports` · `GET .../exports/:versionId/{pdf\|docx}` |
 | RBAC | `hq.education` (operate) · Founder/owner only to save proposed plans |
 
 Reuse: `@ifcdc/auth` via HQ JWT, notifications (audit/held — no public enrollment mail), Grant Center read, HR/people links, finance categories, compliance module links, documents, intake **privacy-separated** (no medical/intake table joins), AURA org memory, Founder approvals.
@@ -78,7 +80,9 @@ Startup lines are **categories**. Official amounts cited where the rule states t
 
 ## Tests
 
-`script/hq-education-workforce-center.test.ts` — isolated `.edu-isolated-testdb`. Covers AURA education RBAC, authentic regulatory evidence (placeholder “approved” rejected), school+campus+program indicators vs global flags, isolated backup checksums/schema/exact IDs, Grant Center read, SIS validation, clickable independent school portals, Founder proposed-plan save/reload, **Technology PCS package sections + Founder save**, Barbering/Cosmetology hold, 401/403, flag-off Founder preview without live enrollment, mobile wrapping CSS, Barbers booking untouched.
+`script/hq-education-workforce-center.test.ts` — isolated `.edu-isolated-testdb`. Covers AURA education RBAC, authentic regulatory evidence (placeholder “approved” rejected), school+campus+program indicators vs global flags, isolated backup checksums/schema/exact IDs, Grant Center read, SIS validation, clickable independent school portals, Founder proposed-plan save/reload, **Technology PCS package sections + Founder save**, **Export Complete PCS Package button**, Barbering/Cosmetology hold, 401/403, flag-off Founder preview without live enrollment, mobile wrapping CSS, Barbers booking untouched.
+
+`script/hq-education-pcs-package-export.test.ts` — Founder export reads `hq_edu_admin_plans` (not markdown fixtures), does not overwrite Founder JSON, versions increment, unauth 401, Founder 200 with flag off, PROPOSED watermark, all 10 sections, AURA/Grant Center read-only hooks.
 
 Evidence: `Documents/products/IFCDC-EDUCATION-WORKFORCE-TEST-EVIDENCE.md`. Isolated walkthroughs on port **15194**.
 

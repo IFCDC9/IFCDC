@@ -8,6 +8,7 @@ import {
   canReadStudentRecords,
 } from "./educationSisSecurity";
 import { getDb } from "../db";
+import { readAuraPcsReadinessFromHq } from "./educationPcsExport";
 
 const SIS_LEAK_RE = /\bSYN-\d{3}\b|student_code|hq_edu_students|synthetic student/i;
 
@@ -106,6 +107,7 @@ export async function buildEducationAuraIntelligence(query = "education workforc
       };
   const fakeAwards = funding.opportunities.filter((o) => o.awarded || o.received);
   const publicQuery = maySis || !SIS_LEAK_RE.test(query) ? query : "education workforce";
+  const pcsReadiness = await readAuraPcsReadinessFromHq();
   return {
     watermark: EDUCATION_WATERMARK,
     productionReady: false,
@@ -120,6 +122,11 @@ export async function buildEducationAuraIntelligence(query = "education workforc
     opportunities: mayGrants ? funding.requestedVsAwardedVsReceivedVsUnfunded : [],
     noFakeAwards: fakeAwards.length === 0 || fakeAwards.every((o) => o.source === "grant_center"),
     inventedAwardsForbidden: true,
+    pcsReadiness: {
+      ...pcsReadiness,
+      autoSubmit: false,
+      auraExecutiveTasksEnabled: false,
+    },
     gates: {
       officialTranscripts: gates.officialTranscripts,
       liveTuition: gates.liveTuition,
