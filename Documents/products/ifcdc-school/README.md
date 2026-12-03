@@ -35,5 +35,6 @@ These files extend `Documents/products/IFCDC-SCHOOL-OF-TECHNOLOGY-APPLICATION-RE
 | `08-startup-budget.md` | Itemized startup; operating model as **hypothesis** |
 | `09-grants-as-501c3.md` | Grants IFCDC can pursue **now** as 501(c)(3) (not as a school) |
 | `10-form-drafts-njdoe-njdol-etpl.md` | Form shells filled only where verified |
+| `pcs-online/` | **100% online Technology PCS package** (priority programs; citations; outstanding list). HQ tab on `/hq/education/schools/technology`. **Not submitted.** |
 
 **AT-30:** not touched. Dirty branch `aura/se-node-command-audit`: not checked out.

@@ -625,12 +625,87 @@ test("school admin portals: clickable routes, Founder save/reload, 401/403, flag
   const adminPage = readFileSync(fileURLToPath(new URL("../client/src/pages/hq/EducationSchoolAdminPage.tsx", import.meta.url)), "utf8");
   assert.match(adminPage, /Save proposed plan/);
   assert.match(adminPage, /administrativePlanning/);
+  assert.match(adminPage, /PCS Application Package/);
+  assert.match(adminPage, /Save PCS package/);
+  assert.match(adminPage, /ON HOLD/);
   const app = readFileSync(fileURLToPath(new URL("../client/src/App.tsx", import.meta.url)), "utf8");
   assert.match(app, /\/hq\/education\/schools\/:schoolKey/);
   const schema = readFileSync(fileURLToPath(new URL("../server/hq/educationSchema.ts", import.meta.url)), "utf8");
   assert.match(schema, /hq_edu_admin_plans/);
   const renderYaml = readFileSync(fileURLToPath(new URL("../render.yaml", import.meta.url)), "utf8");
   assert.equal(renderYaml.includes("IFCDC_EDUCATION_CENTER_ENABLED"), false);
+});
+
+test("Technology PCS package: ten sections, citations, Founder save; Barbering hold", async () => {
+  process.env.IFCDC_EDUCATION_CENTER_ENABLED = "";
+  const founderTech = await http("/schools/technology", { token: founder });
+  assert.equal(founderTech.status, 200);
+  assert.equal(founderTech.json.pcsWorkspace?.enabled, true);
+  assert.equal(founderTech.json.pcsWorkspace?.submitted, false);
+  assert.equal(founderTech.json.pcsWorkspace?.approved, false);
+  assert.equal(founderTech.json.pcsWorkspace?.liveTuition, false);
+  assert.equal(founderTech.json.pcsWorkspace?.instructionalModel, "100_percent_online_proposed");
+  const sections = founderTech.json.pcsWorkspace?.sections as Array<{ id: string }>;
+  assert.equal(sections.length, 10);
+  assert.deepEqual(
+    sections.map((s) => s.id),
+    [
+      "operationalPlan",
+      "curriculum",
+      "hoursTuition",
+      "staffing",
+      "lms",
+      "catalogAgreements",
+      "attendanceRecords",
+      "bondInsurance",
+      "startupBudget",
+      "agencyDocuments",
+    ],
+  );
+  assert.match(String(founderTech.json.pcsWorkspace?.package?.operationalPlan ?? ""), /PROPOSED/);
+  const cites = founderTech.json.pcsWorkspace?.citations as Array<{ url: string; title: string }>;
+  assert.ok(cites.some((c) => c.url.includes("N-J-A-C-12-41-2-3")));
+  assert.ok(cites.some((c) => /PVS_Initial/.test(c.url) || /Initial%20Application/.test(c.url)));
+
+  const founderBarb = await http("/schools/barbering", { token: founder });
+  const founderCosmo = await http("/schools/cosmetology", { token: founder });
+  assert.equal(founderBarb.json.pcsWorkspace?.enabled, false);
+  assert.match(String(founderBarb.json.pcsWorkspace?.hold ?? ""), /ON HOLD/);
+  assert.equal(founderCosmo.json.pcsWorkspace?.enabled, false);
+  assert.match(String(founderCosmo.json.pcsWorkspace?.hold ?? ""), /ON HOLD/);
+
+  const marker = `PCS-ONLINE-${Date.now()}`;
+  const savePcs = await http("/schools/technology/plan", {
+    method: "PUT",
+    token: founder,
+    body: { pcsPackage: { operationalPlan: marker } },
+  });
+  assert.equal(savePcs.status, 200);
+  const reload = await http("/schools/technology", { token: founder });
+  assert.equal(reload.json.pcsWorkspace?.package?.operationalPlan, marker);
+  assert.match(String(reload.json.plan?.domains?.curriculum ?? ""), /TECH-PLAN|PCS-ONLINE|^$/);
+
+  const financePcs = await http("/schools/technology/plan", {
+    method: "PUT",
+    token: finance,
+    body: { pcsPackage: { operationalPlan: "should-not-write" } },
+  });
+  assert.equal(financePcs.status, 404);
+  const still = await http("/schools/technology", { token: founder });
+  assert.equal(still.json.pcsWorkspace?.package?.operationalPlan, marker);
+
+  const citationsDoc = readFileSync(
+    fileURLToPath(new URL("../Documents/products/ifcdc-school/pcs-online/00-legal-citations.md", import.meta.url)),
+    "utf8",
+  );
+  assert.match(citationsDoc, /solely through correspondence, Internet, or other distance learning/);
+  assert.match(citationsDoc, /UNVERIFIED/);
+  const se = readFileSync(
+    fileURLToPath(new URL("../Documents/products/ifcdc-school/pcs-online/PROGRAM-SOFTWARE-ENGINEERING.md", import.meta.url)),
+    "utf8",
+  );
+  assert.match(se, /480/);
+  assert.match(se, /PROPOSED/);
 });
 
 test("mobile-ready layout uses wrapping tabs; Barbers booking files untouched", () => {

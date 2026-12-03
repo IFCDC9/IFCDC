@@ -44,8 +44,16 @@ const EducationSchoolAdminPage: React.FC = () => {
   const data = asRecord(schoolQuery.data);
   const plan = asRecord(data.plan);
   const savedDomains = asRecord(plan.domains);
+  const pcsWorkspace = asRecord(data.pcsWorkspace);
+  const pcsEnabled = pcsWorkspace.enabled === true;
+  const pcsSections = Array.isArray(pcsWorkspace.sections) ? (pcsWorkspace.sections as Record<string, unknown>[]) : [];
+  const savedPcs = asRecord(pcsWorkspace.package);
+  const citations = Array.isArray(pcsWorkspace.citations) ? (pcsWorkspace.citations as Record<string, unknown>[]) : [];
   const [draft, setDraft] = useState<Record<string, string>>(EMPTY_DOMAINS);
+  const [pcsDraft, setPcsDraft] = useState<Record<string, string>>({});
   const [tab, setTab] = useState(DOMAINS[0].id);
+  const [workspace, setWorkspace] = useState<"admin" | "pcs">("admin");
+  const [pcsTab, setPcsTab] = useState("operationalPlan");
 
   useEffect(() => {
     const next = { ...EMPTY_DOMAINS };
@@ -53,11 +61,27 @@ const EducationSchoolAdminPage: React.FC = () => {
       next[d.id] = String(savedDomains[d.id] ?? "");
     }
     setDraft(next);
+    const nextPcs: Record<string, string> = {};
+    for (const s of pcsSections) {
+      const id = String(s.id ?? "");
+      if (id) nextPcs[id] = String(savedPcs[id] ?? "");
+    }
+    setPcsDraft(nextPcs);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- hydrate when server plan identity changes
   }, [plan.updatedAt, schoolKey, schoolQuery.dataUpdatedAt]);
 
+  useEffect(() => {
+    setWorkspace(schoolKey === "technology" ? "pcs" : "admin");
+  }, [schoolKey]);
+
   const saveMut = useMutation({
     mutationFn: () => educationApi.saveSchoolPlan(schoolKey, draft),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey });
+    },
+  });
+  const savePcsMut = useMutation({
+    mutationFn: () => educationApi.savePcsPackage(schoolKey, pcsDraft),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey });
     },
@@ -67,6 +91,10 @@ const EducationSchoolAdminPage: React.FC = () => {
   const title = valid ? schoolName : "Unknown proposed school";
   const otherSchools = SCHOOL_KEYS.filter((k) => k !== schoolKey);
   const domainMeta = useMemo(() => DOMAINS.find((d) => d.id === tab) ?? DOMAINS[0], [tab]);
+  const pcsMeta = useMemo(
+    () => pcsSections.find((s) => String(s.id) === pcsTab) ?? pcsSections[0],
+    [pcsSections, pcsTab],
+  );
 
   return (
     <HQLayout
@@ -103,10 +131,18 @@ const EducationSchoolAdminPage: React.FC = () => {
         </HqPanel>
       ) : (
         <>
+          {pcsWorkspace.hold ? (
+            <HqPanel title="Barbering and Cosmetology — ON HOLD" subtitle="Founder directive 2026-12-02">
+              <p style={{ color: "var(--hq-text-muted)", fontSize: "0.9rem" }}>{String(pcsWorkspace.hold)}</p>
+              <StatusBadge label="ON HOLD" variant="gold" />
+            </HqPanel>
+          ) : null}
+
           <HqPanel title="Proposed — not approved" subtitle={`Independent of ${otherSchools.join(" and ")}`}>
             <p style={{ color: "var(--hq-text-muted)", fontSize: "0.9rem" }}>
               {String(data.regulator ?? "")}. Public enrollment, live tuition, official transcripts, credentials, and real
               student records stay blocked. Saving a plan is Founder-only internal administration — not a license.
+              {pcsEnabled ? " Instructional model: 100% ONLINE (proposed). Not submitted to NJDOL/NJDOE/ETPL." : ""}
             </p>
             <StatusBadge label="PROPOSED — NOT APPROVED" variant="gold" />
             {plan.updatedAt ? (
@@ -118,77 +154,180 @@ const EducationSchoolAdminPage: React.FC = () => {
             )}
           </HqPanel>
 
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", margin: "1rem 0" }}>
-            {DOMAINS.map((d) => (
+          {pcsEnabled ? (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", margin: "1rem 0" }}>
               <button
-                key={d.id}
                 type="button"
-                className={`hq-btn hq-btn-sm ${tab === d.id ? "hq-btn-primary" : "hq-btn-ghost"}`}
-                onClick={() => setTab(d.id)}
+                className={`hq-btn hq-btn-sm ${workspace === "pcs" ? "hq-btn-primary" : "hq-btn-ghost"}`}
+                onClick={() => setWorkspace("pcs")}
               >
-                {d.label}
+                PCS Application Package
               </button>
-            ))}
-          </div>
-
-          <div className="hq-grid-2 hq-fade-in">
-            <HqPanel title={domainMeta.label} subtitle={domainMeta.hint}>
-              <label style={{ display: "block", color: "var(--hq-text-muted)", fontSize: "0.8rem", marginBottom: "0.35rem" }}>
-                Proposed notes (Founder)
-              </label>
-              <textarea
-                className="hq-input"
-                rows={12}
-                value={draft[tab] ?? ""}
-                onChange={(e) => setDraft((prev) => ({ ...prev, [tab]: e.target.value }))}
-                placeholder={`Proposed ${domainMeta.label.toLowerCase()} for ${schoolName}. Not approved.`}
-              />
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", marginTop: "0.75rem" }}>
+              <button
+                type="button"
+                className={`hq-btn hq-btn-sm ${workspace === "admin" ? "hq-btn-primary" : "hq-btn-ghost"}`}
+                onClick={() => setWorkspace("admin")}
+              >
+                School administration
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", margin: "1rem 0" }}>
+              {DOMAINS.map((d) => (
                 <button
+                  key={d.id}
                   type="button"
-                  className="hq-btn hq-btn-sm hq-btn-primary"
-                  onClick={() => saveMut.mutate()}
-                  disabled={saveMut.isPending}
+                  className={`hq-btn hq-btn-sm ${tab === d.id ? "hq-btn-primary" : "hq-btn-ghost"}`}
+                  onClick={() => setTab(d.id)}
                 >
-                  {saveMut.isPending ? "Saving…" : "Save proposed plan"}
+                  {d.label}
                 </button>
-              </div>
-              {saveMut.isError ? (
-                <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>Save failed. Confirm Founder HQ session.</p>
-              ) : null}
-              {saveMut.isSuccess ? (
-                <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>Proposed plan saved. Reload keeps this school only.</p>
-              ) : null}
-              {asRecord(saveMut.data).error ? (
-                <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>{String(asRecord(saveMut.data).error)}</p>
-              ) : null}
-            </HqPanel>
+              ))}
+            </div>
+          )}
 
-            <HqPanel title="Catalog (read-only)" subtitle="Not enrollment">
-              <p style={{ color: "var(--hq-text-muted)", fontSize: "0.85rem" }}>
-                Programs listed here are catalog drafts. They are not public offerings.
-              </p>
-              <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
-                {(Array.isArray(data.catalogPrograms) ? data.catalogPrograms : []).map((p: Record<string, unknown>) => (
-                  <li key={String(p.code ?? p.title)}>
-                    {String(p.title)} · {String(p.clockHours ?? p.clock_hours_note ?? "hours Unknown")}
-                  </li>
+          {pcsEnabled && workspace === "pcs" ? (
+            <>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", margin: "0 0 1rem" }}>
+                {pcsSections.map((s) => (
+                  <button
+                    key={String(s.id)}
+                    type="button"
+                    className={`hq-btn hq-btn-sm ${pcsTab === String(s.id) ? "hq-btn-primary" : "hq-btn-ghost"}`}
+                    onClick={() => setPcsTab(String(s.id))}
+                  >
+                    {String(s.number)}. {String(s.label)}
+                  </button>
                 ))}
-              </ul>
-              {Array.isArray(data.compliance) && data.compliance.length > 0 ? (
-                <>
-                  <h3 style={{ color: "var(--hq-gold)", marginTop: "1rem" }}>Readiness items</h3>
-                  <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
-                    {(data.compliance as Record<string, unknown>[]).map((c) => (
-                      <li key={String(c.id)}>
-                        {String(c.title)} · {String(c.status)}
+              </div>
+              <div className="hq-grid-2 hq-fade-in">
+                <HqPanel
+                  title={`${pcsMeta ? String(pcsMeta.number) + ". " : ""}${pcsMeta ? String(pcsMeta.label) : "PCS section"}`}
+                  subtitle="Founder-only proposed text · persists in hq_edu_admin_plans · not a filing"
+                >
+                  <label style={{ display: "block", color: "var(--hq-text-muted)", fontSize: "0.8rem", marginBottom: "0.35rem" }}>
+                    Proposed PCS section (Founder)
+                  </label>
+                  <textarea
+                    className="hq-input"
+                    rows={16}
+                    value={pcsDraft[pcsTab] ?? ""}
+                    onChange={(e) => setPcsDraft((prev) => ({ ...prev, [pcsTab]: e.target.value }))}
+                    placeholder="Proposed package text. Not submitted."
+                  />
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", marginTop: "0.75rem" }}>
+                    <button
+                      type="button"
+                      className="hq-btn hq-btn-sm hq-btn-primary"
+                      onClick={() => savePcsMut.mutate()}
+                      disabled={savePcsMut.isPending}
+                    >
+                      {savePcsMut.isPending ? "Saving…" : "Save PCS package"}
+                    </button>
+                  </div>
+                  {savePcsMut.isError ? (
+                    <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>Save failed. Confirm Founder HQ session.</p>
+                  ) : null}
+                  {savePcsMut.isSuccess ? (
+                    <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>
+                      Proposed PCS package saved. Reload keeps Technology only. Not submitted.
+                    </p>
+                  ) : null}
+                </HqPanel>
+                <HqPanel title="Legal citations" subtitle="Official URLs · not legal advice">
+                  <p style={{ color: "var(--hq-text-muted)", fontSize: "0.85rem" }}>
+                    {String(pcsWorkspace.identityRule ?? "")} N.J.A.C. 12:41-2.3 excepts solely distance-learning schools from
+                    the pre-approval site visit — not automatically from address, bond, BRC, or 12:41-2.2 exhibits.
+                  </p>
+                  <ul style={{ margin: "0.5rem 0 0", paddingLeft: "1.1rem" }}>
+                    {citations.map((c) => (
+                      <li key={String(c.url)} style={{ marginBottom: "0.45rem" }}>
+                        <a href={String(c.url)} target="_blank" rel="noreferrer" style={{ color: "var(--hq-gold)" }}>
+                          {String(c.title)}
+                        </a>
+                        <div style={{ color: "var(--hq-text-muted)", fontSize: "0.8rem" }}>{String(c.note ?? "")}</div>
                       </li>
                     ))}
                   </ul>
-                </>
+                </HqPanel>
+              </div>
+            </>
+          ) : (
+            <>
+              {pcsEnabled ? (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", margin: "0 0 1rem" }}>
+                  {DOMAINS.map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      className={`hq-btn hq-btn-sm ${tab === d.id ? "hq-btn-primary" : "hq-btn-ghost"}`}
+                      onClick={() => setTab(d.id)}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
               ) : null}
-            </HqPanel>
-          </div>
+              <div className="hq-grid-2 hq-fade-in">
+                <HqPanel title={domainMeta.label} subtitle={domainMeta.hint}>
+                  <label style={{ display: "block", color: "var(--hq-text-muted)", fontSize: "0.8rem", marginBottom: "0.35rem" }}>
+                    Proposed notes (Founder)
+                  </label>
+                  <textarea
+                    className="hq-input"
+                    rows={12}
+                    value={draft[tab] ?? ""}
+                    onChange={(e) => setDraft((prev) => ({ ...prev, [tab]: e.target.value }))}
+                    placeholder={`Proposed ${domainMeta.label.toLowerCase()} for ${schoolName}. Not approved.`}
+                  />
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", marginTop: "0.75rem" }}>
+                    <button
+                      type="button"
+                      className="hq-btn hq-btn-sm hq-btn-primary"
+                      onClick={() => saveMut.mutate()}
+                      disabled={saveMut.isPending}
+                    >
+                      {saveMut.isPending ? "Saving…" : "Save proposed plan"}
+                    </button>
+                  </div>
+                  {saveMut.isError ? (
+                    <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>Save failed. Confirm Founder HQ session.</p>
+                  ) : null}
+                  {saveMut.isSuccess ? (
+                    <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>Proposed plan saved. Reload keeps this school only.</p>
+                  ) : null}
+                  {asRecord(saveMut.data).error ? (
+                    <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>{String(asRecord(saveMut.data).error)}</p>
+                  ) : null}
+                </HqPanel>
+
+                <HqPanel title="Catalog (read-only)" subtitle="Not enrollment">
+                  <p style={{ color: "var(--hq-text-muted)", fontSize: "0.85rem" }}>
+                    Programs listed here are catalog drafts. They are not public offerings.
+                  </p>
+                  <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                    {(Array.isArray(data.catalogPrograms) ? data.catalogPrograms : []).map((p: Record<string, unknown>) => (
+                      <li key={String(p.code ?? p.title)}>
+                        {String(p.title)} · {String(p.clockHours ?? p.clock_hours_note ?? "hours Unknown")}
+                      </li>
+                    ))}
+                  </ul>
+                  {Array.isArray(data.compliance) && data.compliance.length > 0 ? (
+                    <>
+                      <h3 style={{ color: "var(--hq-gold)", marginTop: "1rem" }}>Readiness items</h3>
+                      <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                        {(data.compliance as Record<string, unknown>[]).map((c) => (
+                          <li key={String(c.id)}>
+                            {String(c.title)} · {String(c.status)}
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  ) : null}
+                </HqPanel>
+              </div>
+            </>
+          )}
         </>
       )}
     </HQLayout>
