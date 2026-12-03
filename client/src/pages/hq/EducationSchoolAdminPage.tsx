@@ -86,6 +86,19 @@ const EducationSchoolAdminPage: React.FC = () => {
       void qc.invalidateQueries({ queryKey });
     },
   });
+  const exportQueryKey = ["education-pcs-exports", schoolKey];
+  const exportsQuery = useQuery({
+    queryKey: exportQueryKey,
+    queryFn: () => educationApi.pcsExportVersions(schoolKey),
+    enabled: valid && schoolKey === "technology",
+    staleTime: 10_000,
+  });
+  const exportMut = useMutation({
+    mutationFn: () => educationApi.exportPcsPackage(schoolKey),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: exportQueryKey });
+    },
+  });
 
   const schoolName = String(data.schoolName ?? `IFCDC School of ${schoolKey}`);
   const title = valid ? schoolName : "Unknown proposed school";
@@ -224,6 +237,14 @@ const EducationSchoolAdminPage: React.FC = () => {
                     >
                       {savePcsMut.isPending ? "Saving…" : "Save PCS package"}
                     </button>
+                    <button
+                      type="button"
+                      className="hq-btn hq-btn-sm hq-btn-ghost"
+                      onClick={() => exportMut.mutate()}
+                      disabled={exportMut.isPending}
+                    >
+                      {exportMut.isPending ? "Exporting…" : "Export Complete PCS Package (PDF + DOCX)"}
+                    </button>
                   </div>
                   {savePcsMut.isError ? (
                     <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>Save failed. Confirm Founder HQ session.</p>
@@ -232,6 +253,43 @@ const EducationSchoolAdminPage: React.FC = () => {
                     <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>
                       Proposed PCS package saved. Reload keeps Technology only. Not submitted.
                     </p>
+                  ) : null}
+                  {exportMut.isError ? (
+                    <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>Export failed. Founder HQ session required.</p>
+                  ) : null}
+                  {exportMut.isSuccess ? (
+                    <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>
+                      Version {String(asRecord(exportMut.data).versionNumber ?? "")} stored. PROPOSED — NOT APPROVED. Not submitted.
+                    </p>
+                  ) : null}
+                  {Array.isArray(asRecord(exportsQuery.data).versions) && (asRecord(exportsQuery.data).versions as unknown[]).length > 0 ? (
+                    <div style={{ marginTop: "0.85rem" }}>
+                      <p style={{ color: "var(--hq-text-muted)", fontSize: "0.8rem" }}>
+                        Version history (prior copies kept). Authenticated download for this Founder session.
+                      </p>
+                      <ul style={{ margin: "0.35rem 0 0", paddingLeft: "1.1rem" }}>
+                        {(asRecord(exportsQuery.data).versions as Record<string, unknown>[]).map((v) => (
+                          <li key={String(v.versionId)} style={{ marginBottom: "0.35rem", fontSize: "0.85rem" }}>
+                            v{String(v.versionNumber)} · {String(v.createdAt)} · {String(v.watermark)}
+                            {" "}
+                            <button
+                              type="button"
+                              className="hq-btn hq-btn-sm hq-btn-ghost"
+                              onClick={() => void educationApi.downloadPcsExport(schoolKey, String(v.versionId), "pdf")}
+                            >
+                              PDF
+                            </button>
+                            <button
+                              type="button"
+                              className="hq-btn hq-btn-sm hq-btn-ghost"
+                              onClick={() => void educationApi.downloadPcsExport(schoolKey, String(v.versionId), "docx")}
+                            >
+                              Word
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   ) : null}
                 </HqPanel>
                 <HqPanel title="Legal citations" subtitle="Official URLs · not legal advice">
