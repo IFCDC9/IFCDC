@@ -127,11 +127,15 @@ router.put("/schools/:schoolKey/plan", requireFounderPlanMutation, async (req, r
     if (!schoolKey) {
       return res.status(404).json({ error: "Unknown proposed school", code: "unknown_school" });
     }
-    const domains = req.body?.domains ?? req.body ?? {};
+    const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const hasPcs = Object.prototype.hasOwnProperty.call(body, "pcsPackage");
+    const hasDomains = Object.prototype.hasOwnProperty.call(body, "domains");
+    const domains = hasDomains ? body.domains : hasPcs ? undefined : body;
     res.json(
       await saveProposedAdminPlan({
         schoolKey,
         domains,
+        pcsPackage: hasPcs ? body.pcsPackage : undefined,
         role: req.hqUser?.role ?? "founder",
       }),
     );

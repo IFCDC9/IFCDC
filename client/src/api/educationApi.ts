@@ -12,11 +12,17 @@ export const educationApi = {
   dashboard: () => apiFetch<Record<string, unknown>>("/dashboard"),
   school: (schoolKey: string) => apiFetch<Record<string, unknown>>(`/schools/${schoolKey}`),
   schoolPlan: (schoolKey: string) => apiFetch<Record<string, unknown>>(`/schools/${schoolKey}/plan`),
-  saveSchoolPlan: (schoolKey: string, domains: Record<string, string>) =>
+  saveSchoolPlan: (schoolKey: string, domains: Record<string, string>, pcsPackage?: Record<string, string>) =>
     apiFetch<Record<string, unknown>>(`/schools/${schoolKey}/plan`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ domains }),
+      body: JSON.stringify(pcsPackage ? { domains, pcsPackage } : { domains }),
+    }),
+  savePcsPackage: (schoolKey: string, pcsPackage: Record<string, string>) =>
+    apiFetch<Record<string, unknown>>(`/schools/${schoolKey}/plan`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pcsPackage }),
     }),
   students: () => apiFetch<{ students: Record<string, unknown>[] }>("/students"),
   grants: () => apiFetch<Record<string, unknown>>("/grants"),
