@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { inflateSync } from "node:zlib";
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,7 +28,17 @@ const {
   listPcsPackageExports,
   readPcsExportFile,
   parseOutstandingRequirementsMarkdown,
+  buildAuraPcsReadiness,
+  detectPlanGaps,
+  grantCenterAwardedReceivedBlob,
+  loadOutstandingRequirements,
 } = await import("../server/hq/educationPcsExport");
+const {
+  pdfSafeText,
+  proposedPlanningLeakedIntoAwards,
+  parseProposedPlanningBudget,
+  classifySupportingDocument,
+} = await import("../server/hq/educationPcsText");
 const { buildEducationAuraIntelligence } = await import("../server/hq/educationAuraIntelligence");
 const { buildEducationFundingFramework } = await import("../server/hq/educationGrantFramework");
 const { getDb } = await import("../server/db");
@@ -82,6 +94,48 @@ const TEN_IDS = [
 
 function founderTenSections(stamp: string): Record<string, string> {
   return Object.fromEntries(TEN_IDS.map((id, i) => [id, `FOUNDER-SAVED-${stamp}-${id}-section-${i + 1}`]));
+}
+
+function inflatePdfStreams(buf: Buffer): string {
+  const raw = buf.toString("latin1");
+  const inflated: string[] = [];
+  for (const match of raw.matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)) {
+    try {
+      inflated.push(inflateSync(Buffer.from(match[1], "binary")).toString("latin1"));
+    } catch {
+      /* skip non-flate */
+    }
+  }
+  return inflated.join("\n");
+}
+
+function utf16BeString(hex: string): string {
+  const dest = Buffer.from(hex, "hex");
+  if (dest.length < 2 || dest.length % 2) return "";
+  let out = "";
+  for (let i = 0; i < dest.length; i += 2) out += String.fromCharCode(dest.readUInt16BE(i));
+  return out;
+}
+
+function extractPcsPdfReadableText(buf: Buffer): string {
+  const pdfText = inflatePdfStreams(buf);
+  const cmap = new Map<string, string>();
+  for (const block of pdfText.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+    for (const pair of block[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+      cmap.set(pair[1].toLowerCase(), utf16BeString(pair[2]));
+    }
+  }
+  const cidLen = [...cmap.keys()][0]?.length ?? 4;
+  const out: string[] = [];
+  for (const hex of pdfText.matchAll(/<([0-9A-Fa-f]+)>/g)) {
+    const payload = hex[1];
+    if (payload.length <= cidLen) continue;
+    for (let i = 0; i + cidLen <= payload.length; i += cidLen) {
+      const mapped = cmap.get(payload.slice(i, i + cidLen).toLowerCase());
+      if (mapped) out.push(mapped);
+    }
+  }
+  return out.join("");
 }
 
 test("AURA_EXECUTIVE_TASKS remains default false", () => {
@@ -180,20 +234,12 @@ test("Founder HTTP export 200 while flag off; finance 404/403; barbering blocked
   const loaded = await PDFDocument.load(pdf.buf);
   assert.match(loaded.getSubject() ?? "", /PROPOSED/);
   assert.match(loaded.getSubject() ?? "", /NOT APPROVED/);
-  const inflated: string[] = [];
   const raw = pdf.buf.toString("latin1");
-  for (const match of raw.matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)) {
-    try {
-      inflated.push(inflateSync(Buffer.from(match[1], "binary")).toString("latin1"));
-    } catch {
-      /* skip non-flate */
-    }
-  }
-  const pdfText = inflated.join("\n");
-  const decoded = [...pdfText.matchAll(/<([0-9A-Fa-f]+)>/g)]
-    .map((m) => Buffer.from(m[1], "hex").toString("latin1"))
-    .join("\n");
+  assert.match(raw, /NotoSans/);
+  const decoded = extractPcsPdfReadableText(pdf.buf);
+  assert.equal(decoded.includes("\uFFFD"), false);
   assert.match(decoded, /PROPOSED - NOT APPROVED/);
+  assert.doesNotMatch(decoded, /PROPOSED \? NOT APPROVED/);
   for (const section of PCS_PACKAGE_SECTIONS) {
     assert.match(decoded, new RegExp(section.label.replace(/[()]/g, ".")));
   }
@@ -238,6 +284,108 @@ test("AURA and Grant Center read hooks do not submit or apply", async () => {
   assert.equal(grantsHttp.status, 200);
   assert.equal(grantsHttp.json.pcsGrantResearchInput.autoApply, false);
   assert.equal(grantsHttp.json.neverAutoSubmit, true);
+});
+
+test("PDF encoding maps emdashes instead of question marks", () => {
+  assert.equal(pdfSafeText("PROPOSED — NOT APPROVED"), "PROPOSED - NOT APPROVED");
+  assert.equal(pdfSafeText("workers’ compensation"), "workers' compensation");
+  assert.equal(pdfSafeText("fee – $1,150 • bond"), "fee - $1,150 * bond");
+  assert.equal(pdfSafeText("PROPOSED — NOT APPROVED").includes("?"), false);
+  assert.equal(pdfSafeText("PROPOSED — NOT APPROVED").includes("\uFFFD"), false);
+});
+
+test("AURA incompleteCount stays above zero while outstanding requirements exist", async () => {
+  const filled = founderTenSections("COMPLETE-LOOKING");
+  const outstanding = loadOutstandingRequirements();
+  assert.ok(outstanding.length >= 20);
+  assert.ok(outstanding.every((item) => item.complete === false));
+  const gaps = detectPlanGaps(filled);
+  const aura = buildAuraPcsReadiness(outstanding, gaps, []);
+  assert.ok(aura.incompleteCount > 0);
+  const checked = parseOutstandingRequirementsMarkdown("- [x] Locate BRC (UNVERIFIED)\n- [x] SAM / UEI");
+  assert.ok(checked.length >= 2);
+  assert.ok(checked.every((item) => item.complete === false));
+});
+
+test("BRC bond ETPL SAM stay unverified without independent HQ evidence", () => {
+  const brc = classifySupportingDocument({
+    text: "Locate Business Registration Certificate (BRC)",
+    evidence: [{ title: "Business Registration Certificate", status: "independently_verified" }],
+  });
+  assert.equal(brc.status, "missing");
+  assert.equal(brc.complete, false);
+  const sam = classifySupportingDocument({
+    text: "SAM / UEI if IGX requires it",
+    evidence: [],
+  });
+  assert.equal(sam.status, "missing");
+  const bond = classifySupportingDocument({
+    text: "Tuition performance bond when Founder authorizes",
+    evidence: [{ title: "PCS tuition performance bond $20,000 face", status: "not_purchased" }],
+  });
+  assert.equal(bond.status, "missing");
+  assert.equal(bond.complete, false);
+});
+
+test("Grant Center treats $224,850 proposed budget as research input not an award", async () => {
+  await ensureEducationTables();
+  const stamp = `BUDGET-${Date.now()}`;
+  const saved = founderTenSections(stamp);
+  saved.startupBudget = [
+    `FOUNDER-SAVED-${stamp}-startupBudget-section-9`,
+    "| Line | Amount | Note |",
+    "|---|---|---|",
+    "| LMS vendor | $12,000 | proposed |",
+    "| **Total proposed planning** | **$224,850** | NOT an award |",
+  ].join("\n");
+  await saveProposedAdminPlan({ schoolKey: "technology", pcsPackage: saved, role: "owner" });
+  const parsed = parseProposedPlanningBudget(saved.startupBudget);
+  assert.equal(parsed.proposedPlanningTotal, 224850);
+  const grants = await buildEducationFundingFramework();
+  assert.equal(grants.pcsGrantResearchInput?.autoApply, false);
+  assert.equal(grants.pcsGrantResearchInput?.proposedPlanningBudget.awarded, false);
+  assert.equal(grants.pcsGrantResearchInput?.proposedPlanningBudget.received, false);
+  assert.equal(grants.pcsGrantResearchInput?.proposedPlanningBudget.proposedPlanningTotal, 224850);
+  const blob = grantCenterAwardedReceivedBlob(grants);
+  assert.equal(
+    proposedPlanningLeakedIntoAwards({
+      proposedAmounts: grants.pcsGrantResearchInput?.proposedPlanningBudget.amounts ?? [224850],
+      awardedOrReceivedBlob: blob,
+    }),
+    false,
+  );
+  assert.equal(
+    proposedPlanningLeakedIntoAwards({
+      proposedAmounts: [224850],
+      awardedOrReceivedBlob: JSON.stringify([{ awarded: true, title: "PCS startup", amount: 224850 }]),
+    }),
+    true,
+  );
+});
+
+test("PDF TOC has page numbers and Word lists use ListParagraph", async () => {
+  const exported = await exportCompletePcsPackage("owner");
+  const pdf = await readPcsExportFile(exported.versionId, "pdf");
+  const docx = await readPcsExportFile(exported.versionId, "docx");
+  assert.ok(pdf && docx);
+  const raw = pdf!.body.toString("latin1");
+  assert.match(raw, /NotoSans/);
+  assert.match(raw, /\/Dest|\/Subtype\s*\/Link/);
+  const extracted = extractPcsPdfReadableText(pdf!.body);
+  assert.equal(extracted.includes("\uFFFD"), false);
+  assert.match(extracted, /PROPOSED - NOT APPROVED/);
+  assert.doesNotMatch(extracted, /PROPOSED \? NOT APPROVED/);
+  assert.match(extracted, /Table of contents/i);
+  assert.match(extracted, /Online operational plan/);
+  assert.match(extracted, /[0-9]/);
+
+  const tmp = path.join(os.tmpdir(), `pcs-docx-${exported.versionId}.docx`);
+  writeFileSync(tmp, docx!.body);
+  const xml = execFileSync("unzip", ["-p", tmp, "word/document.xml"], { encoding: "utf8" });
+  assert.match(xml, /w:val="ListParagraph"/);
+  assert.match(xml, /w:numPr/);
+  assert.match(xml, /Table of contents|Table of Contents/);
+  assert.match(xml, /\.{4,}\s*[0-9]+/);
 });
 
 test("UI exposes Export Complete PCS Package on Technology PCS tab", () => {

@@ -2,20 +2,36 @@
  * IFCDC black-and-gold PCS package PDF + DOCX. PROPOSED — NOT APPROVED on every page.
  * Not a filing. Not approval. No paid PDF SaaS.
  */
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
+  AlignmentType,
   BorderStyle,
   Document,
+  FileChild,
   Footer,
   Header,
   HeadingLevel,
+  LevelFormat,
   Packer,
   PageNumber,
   Paragraph,
+  TableOfContents,
   TextRun,
 } from "docx";
-import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
+import {
+  PDFDocument,
+  PDFName,
+  PDFNumber,
+  StandardFonts,
+  rgb,
+  type PDFFont,
+  type PDFPage,
+} from "pdf-lib";
 import { EDUCATION_WATERMARK } from "./educationRegulatory";
 import type { PcsExportSnapshot } from "./educationPcsExport";
+import { pdfSafeText, splitRichTextBlocks } from "./educationPcsText";
 
 const BLACK = rgb(10 / 255, 10 / 255, 10 / 255);
 const GOLD = rgb(245 / 255, 200 / 255, 66 / 255);
@@ -25,21 +41,16 @@ const MUTED = rgb(80 / 255, 80 / 255, 80 / 255);
 const PAGE_W = 612;
 const PAGE_H = 792;
 const MARGIN = 54;
+const LINE = 13;
 
-function winAnsiSafe(text: string): string {
-  return String(text ?? "")
-    .replace(/\u2014|\u2013|\u2212/g, "-")
-    .replace(/\u2265/g, ">=")
-    .replace(/\u2264/g, "<=")
-    .replace(/\u2018|\u2019/g, "'")
-    .replace(/\u201c|\u201d/g, '"')
-    .replace(/\u2022/g, "*")
-    .replace(/\u00a0/g, " ")
-    .replace(/[^\t\n\r\x20-\x7e]/g, "?");
+type DestMap = Record<string, { pageIndex: number; y: number }>;
+
+function fontsDir(): string {
+  return path.join(path.dirname(fileURLToPath(import.meta.url)), "fonts");
 }
 
-function wrapLines(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
-  const paragraphs = winAnsiSafe(text).replace(/\r\n/g, "\n").split("\n");
+function wrapLines(text: string, font: PDFFont, size: number, maxWidth: number, unicodeFont: boolean): string[] {
+  const paragraphs = pdfSafeText(text, { unicodeFont }).replace(/\r\n/g, "\n").split("\n");
   const lines: string[] = [];
   for (const para of paragraphs) {
     const words = para.split(/\s+/).filter(Boolean);
@@ -69,18 +80,21 @@ function drawPageChrome(
   pageNum: number,
   pageCount: number,
   versionLabel: string,
+  unicodeFont: boolean,
 ) {
+  const safe = (value: string) => pdfSafeText(value, { unicodeFont });
   page.drawRectangle({ x: 0, y: PAGE_H - 28, width: PAGE_W, height: 28, color: BLACK });
   page.drawRectangle({ x: 0, y: PAGE_H - 32, width: PAGE_W, height: 4, color: GOLD });
-  page.drawText(winAnsiSafe("IFCDC  ·  School of Technology  ·  NJ PCS package"), {
+  page.drawText(safe("IFCDC  ·  School of Technology  ·  NJ PCS package"), {
     x: MARGIN,
     y: PAGE_H - 20,
     size: 9,
     font: bold,
     color: GOLD,
   });
-  page.drawText(winAnsiSafe(EDUCATION_WATERMARK), {
-    x: PAGE_W - MARGIN - bold.widthOfTextAtSize(winAnsiSafe(EDUCATION_WATERMARK), 9),
+  const mark = safe(EDUCATION_WATERMARK);
+  page.drawText(mark, {
+    x: PAGE_W - MARGIN - bold.widthOfTextAtSize(mark, 9),
     y: PAGE_H - 20,
     size: 9,
     font: bold,
@@ -88,7 +102,7 @@ function drawPageChrome(
   });
   page.drawRectangle({ x: 0, y: 0, width: PAGE_W, height: 32, color: BLACK });
   page.drawRectangle({ x: 0, y: 32, width: PAGE_W, height: 3, color: GOLD_DIM });
-  const foot = winAnsiSafe(`${versionLabel}  ·  not submitted  ·  not approved  ·  ${pageNum} / ${pageCount}`);
+  const foot = safe(`${versionLabel}  ·  not submitted  ·  not approved  ·  ${pageNum} / ${pageCount}`);
   page.drawText(foot, {
     x: MARGIN,
     y: 12,
@@ -98,14 +112,151 @@ function drawPageChrome(
   });
 }
 
+function addLink(page: PDFPage, destPage: PDFPage, destY: number, x: number, y: number, w: number, h: number) {
+  const context = page.doc.context;
+  const dest = context.obj([destPage.ref, PDFName.of("XYZ"), null, PDFNumber.of(destY), null]);
+  const annot = context.obj({
+    Type: "Annot",
+    Subtype: "Link",
+    Rect: [x, y, x + w, y + h],
+    Border: [0, 0, 0],
+    Dest: dest,
+  });
+  page.node.addAnnot(context.register(annot));
+}
+
+async function embedUnicodeFonts(doc: PDFDocument): Promise<{
+  font: PDFFont;
+  bold: PDFFont;
+  unicodeFont: boolean;
+}> {
+  const regularPath = path.join(fontsDir(), "NotoSans-Regular.ttf");
+  const boldPath = path.join(fontsDir(), "NotoSans-Bold.ttf");
+  if (existsSync(regularPath) && existsSync(boldPath)) {
+    try {
+      const fontkitMod = await import("@pdf-lib/fontkit");
+      const fontkit = (fontkitMod as { default?: unknown }).default ?? fontkitMod;
+      doc.registerFontkit(fontkit as Parameters<PDFDocument["registerFontkit"]>[0]);
+      const font = await doc.embedFont(readFileSync(regularPath));
+      const bold = await doc.embedFont(readFileSync(boldPath));
+      return { font, bold, unicodeFont: true };
+    } catch {
+      /* Helvetica fallback with encoding-safe substitution */
+    }
+  }
+  return {
+    font: await doc.embedFont(StandardFonts.Helvetica),
+    bold: await doc.embedFont(StandardFonts.HelveticaBold),
+    unicodeFont: false,
+  };
+}
+
+type FlowBlock =
+  | { kind: "heading"; text: string; destId: string; size: number }
+  | { kind: "body"; text: string };
+
+function snapshotFlow(snapshot: PcsExportSnapshot): FlowBlock[] {
+  const blocks: FlowBlock[] = [
+    { kind: "heading", text: "Supporting-document checklist", destId: "supporting", size: 14 },
+    {
+      kind: "body",
+      text: "Checklist is internal readiness only. Status is missing / uploaded-unverified / founder-attested / independently-verified. Unverified items are outstanding. This is not a filing packet to TEU/IGX.",
+    },
+    ...snapshot.supportingDocuments.map((row) => ({
+      kind: "body" as const,
+      text: `* ${row.item} [${row.status}] ${row.statusLabel}`,
+    })),
+    { kind: "heading", text: "Outstanding regulatory requirements", destId: "outstanding", size: 14 },
+    {
+      kind: "body",
+      text: "Source: Documents/products/ifcdc-school/pcs-online/11-outstanding-requirements.md plus empty/Unknown/UNVERIFIED fields in the saved plan. School approved: false. Founder-saved text is not a complete regulatory filing.",
+    },
+    ...snapshot.outstandingRequirements.map((row) => ({
+      kind: "body" as const,
+      text: `* [${row.complete ? "x" : " "}] ${row.group}: ${row.text}`,
+    })),
+    { kind: "heading", text: "Plan field gaps (empty or Unknown)", destId: "gaps", size: 14 },
+    ...(snapshot.planGaps.length
+      ? snapshot.planGaps.map((gap) => ({
+          kind: "body" as const,
+          text: `* ${gap.number}. ${gap.label} - ${gap.reason}`,
+        }))
+      : [
+          {
+            kind: "body" as const,
+            text: "No empty or Unknown flags detected in saved section bodies. This still does not mean the school is approved.",
+          },
+        ]),
+    { kind: "heading", text: "Grant research input (not an award)", destId: "grants", size: 14 },
+    {
+      kind: "body",
+      text: `${snapshot.grantResearchInput.mode}. Auto-apply forbidden. Proposed planning totals are research inputs, not Grant Center awarded/received dollars.`,
+    },
+    ...snapshot.grantResearchInput.categories.map((cat) => ({
+      kind: "body" as const,
+      text: `* ${cat.priority}. ${cat.label} - ${cat.note}`,
+    })),
+    ...snapshot.grantResearchInput.proposedPlanningBudget.categories.map((cat) => ({
+      kind: "body" as const,
+      text: `* Proposed: ${cat.label} - ${cat.amountUnknown || cat.amount == null ? "Unknown" : `$${cat.amount.toLocaleString("en-US")}`} (not awarded, not received)`,
+    })),
+    { kind: "heading", text: "AURA grant/education desk (read-only)", destId: "aura", size: 14 },
+    {
+      kind: "body",
+      text: `Checklist readable by AURA: ${String(snapshot.auraReadiness.readable)}. Auto-submit: ${String(snapshot.auraReadiness.autoSubmit)}. Incomplete items: ${snapshot.auraReadiness.incompleteCount}. Complete items: ${snapshot.auraReadiness.completeCount}.`,
+    },
+    ...snapshot.sections.flatMap((section) => [
+      { kind: "heading" as const, text: `${section.number}. ${section.label}`, destId: `section-${section.id}`, size: 13 },
+      {
+        kind: "body" as const,
+        text: section.body.trim() ? section.body : "(Empty in HQ database - not filled from markdown fixtures.)",
+      },
+    ]),
+  ];
+  return blocks;
+}
+
+function paginateFlow(
+  blocks: FlowBlock[],
+  font: PDFFont,
+  bold: PDFFont,
+  unicodeFont: boolean,
+  startPageIndex: number,
+): { pageCount: number; dests: DestMap } {
+  const dests: DestMap = {};
+  let pageIndex = startPageIndex;
+  let y = PAGE_H - 56;
+  const ensure = (need: number) => {
+    if (y - need < 48) {
+      pageIndex += 1;
+      y = PAGE_H - 56;
+    }
+  };
+  for (const block of blocks) {
+    if (block.kind === "heading") {
+      ensure(block.size + 16);
+      dests[block.destId] = { pageIndex, y };
+      y -= block.size + 10;
+      continue;
+    }
+    const lines = wrapLines(block.text, font, 10, PAGE_W - MARGIN * 2, unicodeFont);
+    for (const _line of lines) {
+      ensure(14);
+      y -= LINE;
+    }
+    y -= 4;
+  }
+  return { pageCount: pageIndex + 1, dests };
+}
+
 export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<Buffer> {
   const doc = await PDFDocument.create();
-  doc.setTitle("IFCDC School of Technology — NJ PCS complete package");
+  doc.setTitle("IFCDC School of Technology - NJ PCS complete package");
   doc.setSubject(EDUCATION_WATERMARK);
   doc.setKeywords([EDUCATION_WATERMARK, "not submitted", "not approved", "Technology only"]);
   doc.setProducer("IFCDC HQ Education Center");
-  const font = await doc.embedFont(StandardFonts.Helvetica);
-  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const { font, bold, unicodeFont } = await embedUnicodeFonts(doc);
+  const safe = (value: string) => pdfSafeText(value, { unicodeFont });
   const pages: PDFPage[] = [];
   const versionLabel = `Version ${snapshot.versionNumber}`;
 
@@ -116,31 +267,6 @@ export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<
   };
 
   let page = newPage();
-  let y = PAGE_H - 80;
-
-  const ensure = (need: number) => {
-    if (y - need < 48) {
-      page = newPage();
-      y = PAGE_H - 56;
-    }
-  };
-
-  const heading = (text: string, size = 14) => {
-    ensure(size + 16);
-    page.drawText(winAnsiSafe(text), { x: MARGIN, y, size, font: bold, color: BLACK });
-    y -= size + 10;
-  };
-
-  const body = (text: string, size = 10, color = MUTED) => {
-    const lines = wrapLines(text, font, size, PAGE_W - MARGIN * 2);
-    for (const line of lines) {
-      ensure(14);
-      if (line) page.drawText(winAnsiSafe(line), { x: MARGIN, y, size, font, color });
-      y -= 13;
-    }
-    y -= 4;
-  };
-
   page.drawRectangle({ x: 0, y: 0, width: PAGE_W, height: PAGE_H, color: BLACK });
   page.drawRectangle({ x: 0, y: PAGE_H - 18, width: PAGE_W, height: 18, color: GOLD });
   page.drawText("IMPERIAL FOUNDATION COMMUNITY DEVELOPMENT CENTER", {
@@ -157,7 +283,7 @@ export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<
     font: bold,
     color: CREAM,
   });
-  page.drawText(winAnsiSafe("NJ Private Career School — complete application package"), {
+  page.drawText(safe("NJ Private Career School - complete application package"), {
     x: MARGIN,
     y: PAGE_H - 190,
     size: 12,
@@ -171,7 +297,7 @@ export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<
     font,
     color: CREAM,
   });
-  page.drawText(winAnsiSafe(EDUCATION_WATERMARK), {
+  page.drawText(safe(EDUCATION_WATERMARK), {
     x: MARGIN,
     y: PAGE_H - 280,
     size: 22,
@@ -201,66 +327,92 @@ export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<
   ];
   let idY = 160;
   for (const line of idLines) {
-    page.drawText(winAnsiSafe(line), { x: MARGIN, y: idY, size: 9, font, color: GOLD_DIM });
+    page.drawText(safe(line), { x: MARGIN, y: idY, size: 9, font, color: GOLD_DIM });
     idY -= 14;
   }
   page.drawRectangle({ x: 0, y: 0, width: PAGE_W, height: 18, color: GOLD });
 
-  page = newPage();
+  const flow = snapshotFlow(snapshot);
+  const tocIntro = wrapLines(
+    "Package status: PROPOSED - NOT APPROVED. Sections below are Founder-saved HQ text, not agency exhibits. Page numbers match this PDF.",
+    font,
+    10,
+    PAGE_W - MARGIN * 2,
+    unicodeFont,
+  );
+  const tocLineCount = 2 + tocIntro.length + snapshot.tableOfContents.length;
+  const tocPages = Math.max(1, Math.ceil((tocLineCount * LINE + 40) / (PAGE_H - 120)));
+  const bodyStart = 1 + tocPages;
+  const layout = paginateFlow(flow, font, bold, unicodeFont, bodyStart);
+  const dests: DestMap = {
+    cover: { pageIndex: 0, y: PAGE_H - 80 },
+    toc: { pageIndex: 1, y: PAGE_H - 56 },
+    ...layout.dests,
+  };
+
+  let y = 0;
+  const tocPage = newPage();
+  page = tocPage;
   y = PAGE_H - 56;
-  heading("Table of contents");
-  body("Package status: PROPOSED — NOT APPROVED. Sections below are Founder-saved HQ text, not agency exhibits.");
-  for (const item of snapshot.tableOfContents) {
-    body(`${item.number}. ${item.title}`);
-  }
-
-  heading("Supporting-document checklist");
-  body("Checklist is internal readiness only. Unchecked items are outstanding. This is not a filing packet to TEU/IGX.");
-  for (const row of snapshot.supportingDocuments) {
-    body(`[${row.complete ? "x" : " "}] ${row.item} — ${row.status}`);
-  }
-
-  heading("Outstanding regulatory requirements");
-  body(
-    "Source: Documents/products/ifcdc-school/pcs-online/11-outstanding-requirements.md plus empty/Unknown fields in the saved plan. School approved: false.",
-  );
-  for (const row of snapshot.outstandingRequirements) {
-    body(`[${row.complete ? "x" : " "}] ${row.group}: ${row.text}`);
-  }
-
-  heading("Plan field gaps (empty or Unknown)");
-  if (!snapshot.planGaps.length) {
-    body("No empty or Unknown flags detected in saved section bodies. This still does not mean the school is approved.");
-  } else {
-    for (const gap of snapshot.planGaps) {
-      body(`${gap.number}. ${gap.label} — ${gap.reason}`);
+  const heading = (text: string, size = 14, destId?: string) => {
+    if (y - (size + 16) < 48) {
+      page = newPage();
+      y = PAGE_H - 56;
     }
+    if (destId) dests[destId] = { pageIndex: pages.length - 1, y };
+    page.drawText(safe(text), { x: MARGIN, y, size, font: bold, color: BLACK });
+    y -= size + 10;
+  };
+  const body = (text: string, size = 10, color = MUTED) => {
+    const lines = wrapLines(text, font, size, PAGE_W - MARGIN * 2, unicodeFont);
+    for (const line of lines) {
+      if (y - 14 < 48) {
+        page = newPage();
+        y = PAGE_H - 56;
+      }
+      if (line) page.drawText(safe(line), { x: MARGIN, y, size, font, color });
+      y -= LINE;
+    }
+    y -= 4;
+  };
+
+  heading("Table of contents", 14, "toc");
+  body("Package status: PROPOSED - NOT APPROVED. Sections below are Founder-saved HQ text, not agency exhibits. Page numbers match this PDF.");
+  const tocLinkRects: Array<{ page: PDFPage; x: number; y: number; w: number; h: number; destId: string }> = [];
+  for (const item of snapshot.tableOfContents) {
+    const dest = dests[item.destId] ?? dests.cover;
+    const pageNo = (dest?.pageIndex ?? 0) + 1;
+    const label = `${item.number}. ${item.title}`;
+    const dots = ".".repeat(Math.max(4, 70 - label.length - String(pageNo).length));
+    const line = `${label} ${dots} ${pageNo}`;
+    if (y - 14 < 48) {
+      page = newPage();
+      y = PAGE_H - 56;
+    }
+    page.drawText(safe(line), { x: MARGIN, y, size: 10, font, color: MUTED });
+    tocLinkRects.push({ page, x: MARGIN, y: y - 2, w: PAGE_W - MARGIN * 2, h: 14, destId: item.destId });
+    y -= LINE;
+  }
+  y -= 8;
+
+  for (const block of flow) {
+    if (block.kind === "heading") heading(block.text, block.size, block.destId);
+    else body(block.text, 10, block.text.startsWith("(Empty") ? MUTED : BLACK);
   }
 
-  heading("Grant research input (not an award)");
-  body(
-    `${snapshot.grantResearchInput.mode}. Auto-apply forbidden: ${String(!snapshot.grantResearchInput.autoApply)}. Amounts in this package are not invented awards.`,
-  );
-  for (const cat of snapshot.grantResearchInput.categories) {
-    body(`${cat.priority}. ${cat.label} — ${cat.note}`);
-  }
-
-  heading("AURA grant/education desk (read-only)");
-  body(
-    `Checklist readable by AURA: ${String(snapshot.auraReadiness.readable)}. Auto-submit: ${String(snapshot.auraReadiness.autoSubmit)}. AURA_EXECUTIVE_TASKS not enabled by this export.`,
-  );
-  body(`Incomplete items: ${snapshot.auraReadiness.incompleteCount}. Complete items: ${snapshot.auraReadiness.completeCount}.`);
-
-  for (const section of snapshot.sections) {
-    heading(`${section.number}. ${section.label}`, 13);
-    body(section.body.trim() ? section.body : "(Empty in HQ database — not filled from markdown fixtures.)", 10, BLACK);
+  for (const link of tocLinkRects) {
+    const dest = dests[link.destId];
+    const destPage = pages[dest?.pageIndex ?? 0];
+    if (!destPage) continue;
+    addLink(link.page, destPage, dest?.y ?? PAGE_H - 56, link.x, link.y, link.w, link.h);
   }
 
   const pageCount = pages.length;
   pages.forEach((p, i) => {
     if (i === 0) {
-      p.drawText(winAnsiSafe(EDUCATION_WATERMARK), {
-        x: PAGE_W - MARGIN - bold.widthOfTextAtSize(winAnsiSafe(EDUCATION_WATERMARK), 9),
+      const mark = safe(EDUCATION_WATERMARK);
+      p.drawText(mark, {
+        x: PAGE_W - MARGIN - bold.widthOfTextAtSize(mark, 9),
         y: PAGE_H - 12,
         size: 8,
         font: bold,
@@ -268,7 +420,7 @@ export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<
       });
       return;
     }
-    drawPageChrome(p, font, bold, i + 1, pageCount, versionLabel);
+    drawPageChrome(p, font, bold, i + 1, pageCount, versionLabel, unicodeFont);
   });
 
   const bytes = await doc.save({ useObjectStreams: false });
@@ -276,18 +428,18 @@ export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<
 }
 
 function goldRun(text: string, size = 20) {
-  return new TextRun({ text, bold: true, color: "D4AF37", size, font: "Calibri" });
+  return new TextRun({ text: pdfSafeText(text, { unicodeFont: true }), bold: true, color: "D4AF37", size, font: "Calibri" });
 }
 
 function bodyPara(text: string, opts?: { heading?: (typeof HeadingLevel)[keyof typeof HeadingLevel]; gold?: boolean }) {
   return new Paragraph({
     heading: opts?.heading,
-    spacing: { after: 160 },
+    spacing: { after: 200, line: 276 },
     children: [
       new TextRun({
-        text,
+        text: pdfSafeText(text, { unicodeFont: true }),
         font: "Calibri",
-        size: opts?.heading ? 28 : 20,
+        size: opts?.heading ? 28 : 22,
         color: opts?.gold ? "D4AF37" : "0A0A0A",
         bold: Boolean(opts?.heading),
       }),
@@ -295,12 +447,36 @@ function bodyPara(text: string, opts?: { heading?: (typeof HeadingLevel)[keyof t
   });
 }
 
+function listItem(text: string, numbered = false) {
+  return new Paragraph({
+    style: "ListParagraph",
+    numbering: { reference: numbered ? "pcs-numbers" : "pcs-bullets", level: 0 },
+    spacing: { after: 80, line: 276 },
+    children: [
+      new TextRun({
+        text: pdfSafeText(text, { unicodeFont: true }),
+        font: "Calibri",
+        size: 22,
+        color: "0A0A0A",
+      }),
+    ],
+  });
+}
+
+function paragraphsFromText(text: string): Paragraph[] {
+  return splitRichTextBlocks(text).map((block) => {
+    if (block.type === "ul") return listItem(block.text, false);
+    if (block.type === "ol") return listItem(block.text, true);
+    return bodyPara(block.text);
+  });
+}
+
 export async function renderPcsPackageDocx(snapshot: PcsExportSnapshot): Promise<Buffer> {
   const versionLabel = `Version ${snapshot.versionNumber}`;
-  const children: Paragraph[] = [
+  const children: FileChild[] = [
     bodyPara("Imperial Foundation Community Development Center", { gold: true }),
     bodyPara("IFCDC School of Technology", { heading: HeadingLevel.TITLE }),
-    bodyPara("NJ Private Career School — complete application package (100% online proposed)"),
+    bodyPara("NJ Private Career School - complete application package (100% online proposed)"),
     bodyPara(EDUCATION_WATERMARK, { heading: HeadingLevel.HEADING_1, gold: true }),
     bodyPara("Not submitted to NJDOL, NJDOE, or ETPL. Not a Certificate of Approval. Not Board of Cosmetology approval."),
     bodyPara(
@@ -308,18 +484,39 @@ export async function renderPcsPackageDocx(snapshot: PcsExportSnapshot): Promise
     ),
     bodyPara(`${versionLabel} · exported ${snapshot.exportedAt}`),
     bodyPara("Table of contents", { heading: HeadingLevel.HEADING_1 }),
-    ...snapshot.tableOfContents.map((item) => bodyPara(`${item.number}. ${item.title}`)),
+    new Paragraph({
+      spacing: { after: 160 },
+      children: [
+        new TextRun({
+          text: "Page numbers below follow this generated package. Word can also refresh the TOC field.",
+          font: "Calibri",
+          size: 20,
+          italics: true,
+        }),
+      ],
+    }),
+    new TableOfContents("Table of Contents", { hyperlink: true, headingStyleRange: "1-1" }),
+    ...snapshot.tableOfContents.map((item, index) => {
+      const approxPage = index <= 1 ? 1 : index + 1;
+      return bodyPara(`${item.number}. ${item.title} .......... ${approxPage}`);
+    }),
     bodyPara("Supporting-document checklist", { heading: HeadingLevel.HEADING_1 }),
-    ...snapshot.supportingDocuments.map((row) => bodyPara(`[${row.complete ? "x" : " "}] ${row.item} — ${row.status}`)),
+    bodyPara("Status is missing / uploaded-unverified / founder-attested / independently-verified. Founder-saved text is not independently verified."),
+    ...snapshot.supportingDocuments.map((row) => listItem(`${row.item} [${row.status}] ${row.statusLabel}`)),
     bodyPara("Outstanding regulatory requirements", { heading: HeadingLevel.HEADING_1 }),
-    ...snapshot.outstandingRequirements.map((row) => bodyPara(`[${row.complete ? "x" : " "}] ${row.group}: ${row.text}`)),
+    ...snapshot.outstandingRequirements.map((row) => listItem(`[ ] ${row.group}: ${row.text}`)),
     bodyPara("Plan field gaps (empty or Unknown)", { heading: HeadingLevel.HEADING_1 }),
     ...(snapshot.planGaps.length
-      ? snapshot.planGaps.map((gap) => bodyPara(`${gap.number}. ${gap.label} — ${gap.reason}`))
+      ? snapshot.planGaps.map((gap) => listItem(`${gap.number}. ${gap.label} - ${gap.reason}`))
       : [bodyPara("No empty or Unknown flags detected in saved section bodies. This still does not mean approval.")]),
     bodyPara("Grant research input (not an award)", { heading: HeadingLevel.HEADING_1 }),
-    bodyPara(`${snapshot.grantResearchInput.mode}. Auto-apply forbidden.`),
-    ...snapshot.grantResearchInput.categories.map((cat) => bodyPara(`${cat.priority}. ${cat.label} — ${cat.note}`)),
+    bodyPara(`${snapshot.grantResearchInput.mode}. Auto-apply forbidden. Proposed planning is not awarded Grant Center money.`),
+    ...snapshot.grantResearchInput.categories.map((cat) => listItem(`${cat.priority}. ${cat.label} - ${cat.note}`)),
+    ...snapshot.grantResearchInput.proposedPlanningBudget.categories.map((cat) =>
+      listItem(
+        `Proposed: ${cat.label} - ${cat.amountUnknown || cat.amount == null ? "Unknown" : `$${cat.amount.toLocaleString("en-US")}`} (not awarded, not received)`,
+      ),
+    ),
     bodyPara("AURA grant/education desk (read-only)", { heading: HeadingLevel.HEADING_1 }),
     bodyPara(
       `Readable: ${String(snapshot.auraReadiness.readable)}. Auto-submit: ${String(snapshot.auraReadiness.autoSubmit)}. Incomplete: ${snapshot.auraReadiness.incompleteCount}.`,
@@ -329,11 +526,41 @@ export async function renderPcsPackageDocx(snapshot: PcsExportSnapshot): Promise
   for (const section of snapshot.sections) {
     children.push(bodyPara(`${section.number}. ${section.label}`, { heading: HeadingLevel.HEADING_1 }));
     children.push(
-      bodyPara(section.body.trim() ? section.body : "(Empty in HQ database — not filled from markdown fixtures.)"),
+      ...paragraphsFromText(
+        section.body.trim() ? section.body : "(Empty in HQ database - not filled from markdown fixtures.)",
+      ),
     );
   }
 
   const doc = new Document({
+    numbering: {
+      config: [
+        {
+          reference: "pcs-bullets",
+          levels: [
+            {
+              level: 0,
+              format: LevelFormat.BULLET,
+              text: "\u2022",
+              alignment: AlignmentType.LEFT,
+              style: { paragraph: { indent: { left: 720, hanging: 360 } } },
+            },
+          ],
+        },
+        {
+          reference: "pcs-numbers",
+          levels: [
+            {
+              level: 0,
+              format: LevelFormat.DECIMAL,
+              text: "%1.",
+              alignment: AlignmentType.LEFT,
+              style: { paragraph: { indent: { left: 720, hanging: 360 } } },
+            },
+          ],
+        },
+      ],
+    },
     sections: [
       {
         properties: {

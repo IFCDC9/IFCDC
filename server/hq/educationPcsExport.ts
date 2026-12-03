@@ -5,7 +5,6 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { getDataDir } from "../config/dataPaths";
 import { getDb } from "../db";
 import { EDUCATION_LEGAL_IDENTITY } from "./educationIdentity";
@@ -15,6 +14,15 @@ import { getStoredPcsPackage } from "./educationAdminPlans";
 import { PCS_PACKAGE_SCHOOL, PCS_PACKAGE_SECTIONS, type PcsPackageSectionId } from "./educationPcsPackage";
 import { renderPcsPackageDocx, renderPcsPackagePdf } from "./educationPcsDocuments";
 import { readGrantCenterEducationRows } from "./educationGrantFramework";
+import {
+  classifySupportingDocument,
+  loadOutstandingRequirements,
+  parseProposedPlanningBudget,
+  textLooksIncomplete,
+  type ComplianceEvidenceRow,
+  type SupportingDocStatus,
+} from "./educationPcsText";
+export { loadOutstandingRequirements, parseOutstandingRequirementsMarkdown } from "./educationPcsText";
 
 export const PCS_EXPORT_SCHOOL = PCS_PACKAGE_SCHOOL;
 
@@ -61,10 +69,15 @@ export type PcsExportSnapshot = {
   versionNumber: number;
   exportedAt: string;
   identity: typeof EDUCATION_LEGAL_IDENTITY;
-  tableOfContents: Array<{ number: string; title: string }>;
+  tableOfContents: Array<{ number: string; title: string; destId: string }>;
   sections: Array<{ id: PcsPackageSectionId; number: number; label: string; body: string }>;
   packageJson: Record<PcsPackageSectionId, string>;
-  supportingDocuments: Array<{ item: string; status: string; complete: boolean }>;
+  supportingDocuments: Array<{
+    item: string;
+    status: SupportingDocStatus;
+    statusLabel: string;
+    complete: boolean;
+  }>;
   outstandingRequirements: Array<{ group: string; text: string; complete: boolean }>;
   planGaps: Array<{ id: PcsPackageSectionId; number: number; label: string; reason: string }>;
   grantResearchInput: {
@@ -73,6 +86,21 @@ export type PcsExportSnapshot = {
     inventedAwardsForbidden: true;
     categories: Array<{ id: string; label: string; priority: number; note: string }>;
     grantCenterListingsAsStored: Array<{ id: string; title: string; awarded: boolean; received: boolean }>;
+    proposedPlanningBudget: {
+      awarded: false;
+      received: false;
+      notGrantCenterAwardedDollars: true;
+      proposedPlanningTotal: number | null;
+      amounts: number[];
+      categories: Array<{
+        label: string;
+        amount: number | null;
+        amountUnknown: boolean;
+        awarded: false;
+        received: false;
+        proposedPlanning: true;
+      }>;
+    };
   };
   auraReadiness: {
     readable: true;
@@ -84,38 +112,10 @@ export type PcsExportSnapshot = {
   };
 };
 
-function outstandingFile(): string {
-  return path.join(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "../../Documents/products/ifcdc-school/pcs-online/11-outstanding-requirements.md",
-  );
-}
-
 export function pcsExportDir(): string {
   const dir = path.join(getDataDir(), "education-pcs-exports");
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   return dir;
-}
-
-export function parseOutstandingRequirementsMarkdown(raw: string): Array<{ group: string; text: string; complete: boolean }> {
-  const items: Array<{ group: string; text: string; complete: boolean }> = [];
-  let group = "General";
-  for (const line of raw.split(/\r?\n/)) {
-    const heading = line.match(/^##\s+(.+)/);
-    if (heading) {
-      group = heading[1].replace(/\s+$/, "");
-      continue;
-    }
-    const box = line.match(/^- \[( |x|X)\]\s+(.+)/);
-    if (box) {
-      items.push({
-        group,
-        text: box[2].replace(/\s+$/, ""),
-        complete: box[1].toLowerCase() === "x",
-      });
-    }
-  }
-  return items;
 }
 
 export function detectPlanGaps(pkg: Record<PcsPackageSectionId, string>) {
@@ -123,13 +123,14 @@ export function detectPlanGaps(pkg: Record<PcsPackageSectionId, string>) {
   for (const section of PCS_PACKAGE_SECTIONS) {
     const body = pkg[section.id] ?? "";
     const empty = !body.trim();
-    const unknown = /\bUnknown\b/i.test(body) || /\bUNVERIFIED\b/.test(body);
-    if (empty || unknown) {
+    if (empty || textLooksIncomplete(body)) {
       gaps.push({
         id: section.id,
         number: section.number,
         label: section.label,
-        reason: empty ? "Empty in HQ database" : "Contains Unknown or UNVERIFIED",
+        reason: empty
+          ? "Empty in HQ database"
+          : "Contains Unknown, UNVERIFIED, outstanding, or unpaid/unpurchased language — not a complete regulatory filing",
       });
     }
   }
@@ -139,33 +140,62 @@ export function detectPlanGaps(pkg: Record<PcsPackageSectionId, string>) {
 export function buildSupportingDocumentChecklist(
   pkg: Record<PcsPackageSectionId, string>,
   outstanding: Array<{ group: string; text: string; complete: boolean }>,
+  evidence: ComplianceEvidenceRow[] = [],
 ) {
   const sectionRows = PCS_PACKAGE_SECTIONS.map((section) => {
     const saved = Boolean((pkg[section.id] ?? "").trim());
+    const classified = classifySupportingDocument({
+      text: `${section.label} ${pkg[section.id] ?? ""}`,
+      evidence,
+      founderTextPresent: saved,
+    });
     return {
-      item: `Section ${section.number} — ${section.label}`,
-      status: saved ? "Present in HQ database (proposed text)" : "Missing from HQ database",
-      complete: saved,
+      item: `Section ${section.number} - ${section.label}`,
+      status: classified.status,
+      statusLabel: saved
+        ? `${classified.statusLabel}; Founder-saved proposed text is not a complete regulatory filing`
+        : classified.statusLabel,
+      complete: false,
     };
   });
-  const regulatory = outstanding.map((row) => ({
-    item: `${row.group}: ${row.text}`,
-    status: row.complete ? "Marked complete in outstanding list" : "Outstanding",
-    complete: row.complete,
-  }));
+  const regulatory = outstanding.map((row) => {
+    const classified = classifySupportingDocument({
+      text: `${row.group} ${row.text}`,
+      evidence,
+      founderTextPresent: false,
+    });
+    return {
+      item: `${row.group}: ${row.text}`,
+      status: classified.status,
+      statusLabel: classified.statusLabel,
+      complete: classified.complete,
+    };
+  });
   return [
     {
       item: "Cover page + table of contents + PROPOSED watermark",
-      status: "Generated with this export",
-      complete: true,
+      status: "founder-attested" as SupportingDocStatus,
+      statusLabel: "Generated with this export (not an agency exhibit)",
+      complete: false,
     },
     ...sectionRows,
     ...regulatory,
   ];
 }
 
-export async function buildTechnologyPcsGrantResearchInput() {
+async function loadComplianceEvidence(): Promise<ComplianceEvidenceRow[]> {
+  try {
+    const db = await getDb();
+    return (await db.all("SELECT title, status, notes FROM hq_edu_compliance_items")) as ComplianceEvidenceRow[];
+  } catch {
+    return [];
+  }
+}
+
+export async function buildTechnologyPcsGrantResearchInput(pkg?: Record<PcsPackageSectionId, string>) {
   const grantCenter = await readGrantCenterEducationRows();
+  const plan = pkg ?? ((await getStoredPcsPackage(PCS_EXPORT_SCHOOL)) as Record<PcsPackageSectionId, string>);
+  const proposed = parseProposedPlanningBudget(plan.startupBudget ?? "");
   return {
     mode: "GRANT RESEARCH INPUT" as const,
     autoApply: false as const,
@@ -173,6 +203,16 @@ export async function buildTechnologyPcsGrantResearchInput() {
     neverAutoSubmit: true,
     watermark: EDUCATION_WATERMARK,
     categories: PCS_GRANT_RESEARCH_CATEGORIES.map((c) => ({ ...c })),
+    proposedPlanningBudget: {
+      source: "hq_edu_admin_plans.pcsPackage.startupBudget",
+      awarded: false as const,
+      received: false as const,
+      notGrantCenterAwardedDollars: true as const,
+      proposedPlanningTotal: proposed.proposedPlanningTotal,
+      amounts: proposed.amounts,
+      categories: proposed.categories,
+      note: "PROPOSED planning figures (including any Founder total such as $224,850) are Grant Center research INPUTS, not awarded or received dollars.",
+    },
     grantCenterListingsAsStored: grantCenter.rows.slice(0, 20).map((row) => ({
       id: row.id,
       title: row.title,
@@ -183,19 +223,52 @@ export async function buildTechnologyPcsGrantResearchInput() {
     })),
     liveReadFailed: grantCenter.liveReadFailed,
     liveReadError: grantCenter.liveReadError,
-    note: "Budget categories are research input for existing Grant Center only. No invented award amounts. No auto-apply.",
+    note: "Budget categories are research input for existing Grant Center only. No invented award amounts. No auto-apply. Proposed planning totals must not be summed into awards.",
   };
 }
 
-export function buildAuraPcsReadiness(outstanding: Array<{ group: string; text: string; complete: boolean }>, planGaps: PcsExportSnapshot["planGaps"]) {
+export function grantCenterAwardedReceivedBlob(input: {
+  opportunities?: Array<{ awarded?: boolean; received?: boolean; title?: string; notes?: string; amount?: number | null }>;
+  requestedVsAwardedVsReceivedVsUnfunded?: Array<{ awarded?: boolean; received?: boolean; title?: string }>;
+}): string {
+  const awarded = [
+    ...(input.opportunities ?? []).filter((row) => row.awarded || row.received),
+    ...(input.requestedVsAwardedVsReceivedVsUnfunded ?? []).filter((row) => row.awarded || row.received),
+  ];
+  return JSON.stringify(awarded);
+}
+
+export function buildAuraPcsReadiness(
+  outstanding: Array<{ group: string; text: string; complete: boolean }>,
+  planGaps: PcsExportSnapshot["planGaps"],
+  supporting: Array<{ item: string; complete: boolean; status?: string }> = [],
+) {
   const items = [
-    ...outstanding,
+    ...outstanding.map((row) => ({
+      group: row.group,
+      text: row.text,
+      complete: false,
+    })),
     ...planGaps.map((gap) => ({
       group: "Saved plan fields",
       text: `${gap.label}: ${gap.reason}`,
       complete: false,
     })),
+    ...supporting
+      .filter((row) => !row.complete)
+      .map((row) => ({
+        group: "Supporting documents",
+        text: `${row.item} (${row.status ?? "missing"})`,
+        complete: false,
+      })),
   ];
+  if (!items.length) {
+    items.push({
+      group: "Regulatory",
+      text: "Outstanding requirements could not be loaded; treat the package as incomplete. Founder-saved text is not a complete regulatory filing.",
+      complete: false,
+    });
+  }
   return {
     readable: true as const,
     autoSubmit: false as const,
@@ -206,7 +279,7 @@ export function buildAuraPcsReadiness(outstanding: Array<{ group: string; text: 
     completeCount: items.filter((i) => i.complete).length,
     incompleteCount: items.filter((i) => !i.complete).length,
     items,
-    note: "AURA grant/education desk may READ this checklist. AURA must not auto-submit PCS, ETPL, or Board filings.",
+    note: "AURA grant/education desk may READ this checklist. Empty/Unknown/UNVERIFIED/outstanding items are incomplete. Founder-saved content is not a complete regulatory filing. AURA must not auto-submit PCS, ETPL, or Board filings.",
   };
 }
 
@@ -222,19 +295,21 @@ async function nextVersionNumber(schoolSlug: string): Promise<number> {
 export async function readAuraPcsReadinessFromHq() {
   await ensureEducationTables();
   const pkg = (await getStoredPcsPackage(PCS_EXPORT_SCHOOL)) as Record<PcsPackageSectionId, string>;
-  const md = existsSync(outstandingFile()) ? readFileSync(outstandingFile(), "utf8") : "";
-  const outstanding = parseOutstandingRequirementsMarkdown(md);
+  const outstanding = loadOutstandingRequirements();
   const planGaps = detectPlanGaps(pkg);
-  return buildAuraPcsReadiness(outstanding, planGaps);
+  const evidence = await loadComplianceEvidence();
+  const supporting = buildSupportingDocumentChecklist(pkg, outstanding, evidence);
+  return buildAuraPcsReadiness(outstanding, planGaps, supporting);
 }
 
 export async function buildPcsExportSnapshot(opts: { versionNumber: number; exportedAt?: string }): Promise<PcsExportSnapshot> {
   const pkg = (await getStoredPcsPackage(PCS_EXPORT_SCHOOL)) as Record<PcsPackageSectionId, string>;
-  const md = existsSync(outstandingFile()) ? readFileSync(outstandingFile(), "utf8") : "";
-  const outstanding = parseOutstandingRequirementsMarkdown(md);
+  const outstanding = loadOutstandingRequirements().map((row) => ({ ...row, complete: false }));
   const planGaps = detectPlanGaps(pkg);
-  const grantResearchInput = await buildTechnologyPcsGrantResearchInput();
-  const auraReadiness = buildAuraPcsReadiness(outstanding, planGaps);
+  const evidence = await loadComplianceEvidence();
+  const supporting = buildSupportingDocumentChecklist(pkg, outstanding, evidence);
+  const grantResearchInput = await buildTechnologyPcsGrantResearchInput(pkg);
+  const auraReadiness = buildAuraPcsReadiness(outstanding, planGaps, supporting);
   const sections = PCS_PACKAGE_SECTIONS.map((section) => ({
     id: section.id,
     number: section.number,
@@ -242,11 +317,14 @@ export async function buildPcsExportSnapshot(opts: { versionNumber: number; expo
     body: pkg[section.id] ?? "",
   }));
   const toc = [
-    { number: "C", title: "Cover page" },
-    { number: "T", title: "Table of contents" },
-    { number: "S", title: "Supporting-document checklist" },
-    { number: "R", title: "Outstanding regulatory requirements" },
-    ...PCS_PACKAGE_SECTIONS.map((s) => ({ number: String(s.number), title: s.label })),
+    { number: "C", title: "Cover page", destId: "cover" },
+    { number: "T", title: "Table of contents", destId: "toc" },
+    { number: "S", title: "Supporting-document checklist", destId: "supporting" },
+    { number: "R", title: "Outstanding regulatory requirements", destId: "outstanding" },
+    { number: "G", title: "Plan field gaps", destId: "gaps" },
+    { number: "F", title: "Grant research input", destId: "grants" },
+    { number: "A", title: "AURA readiness", destId: "aura" },
+    ...PCS_PACKAGE_SECTIONS.map((s) => ({ number: String(s.number), title: s.label, destId: `section-${s.id}` })),
   ];
   return {
     watermark: EDUCATION_WATERMARK,
@@ -259,7 +337,7 @@ export async function buildPcsExportSnapshot(opts: { versionNumber: number; expo
     tableOfContents: toc,
     sections,
     packageJson: pkg,
-    supportingDocuments: buildSupportingDocumentChecklist(pkg, outstanding),
+    supportingDocuments: supporting,
     outstandingRequirements: outstanding,
     planGaps,
     grantResearchInput: {
@@ -273,6 +351,14 @@ export async function buildPcsExportSnapshot(opts: { versionNumber: number; expo
         awarded: row.awarded,
         received: row.received,
       })),
+      proposedPlanningBudget: {
+        awarded: false,
+        received: false,
+        notGrantCenterAwardedDollars: true,
+        proposedPlanningTotal: grantResearchInput.proposedPlanningBudget.proposedPlanningTotal,
+        amounts: grantResearchInput.proposedPlanningBudget.amounts,
+        categories: grantResearchInput.proposedPlanningBudget.categories,
+      },
     },
     auraReadiness: {
       readable: true,
