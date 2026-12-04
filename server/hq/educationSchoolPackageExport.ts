@@ -24,12 +24,14 @@ import {
   ADMIN_PACKAGE_SECTIONS,
   BARBERS_APP_SUPPLEMENTAL_RESOURCE,
   BOARD_GRANT_RESEARCH_CATEGORIES,
+  RESTRICTED_GRANT_PAYROLL_SENTENCE,
   SCHOOL_PACKAGE_PATHWAY,
   boardPackageHold,
   loadBoardOutstandingRequirements,
   packageBranding,
   parseBarberingGrantPlanning,
   schoolDisplayName,
+  uniqueActionableRequirements,
   validateBarberingHours,
   type AdminPackageSectionId,
 } from "./educationSchoolPackage";
@@ -122,7 +124,10 @@ export function buildAuraBoardReadiness(
   supporting: Array<{ item: string; complete: boolean; status?: string }> = [],
   schoolKey: EducationSchoolSlug = "barbering",
 ) {
-  const items = [
+  const outstandingKeys = new Set(
+    outstanding.map((row) => `${row.group}: ${row.text}`.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()),
+  );
+  const merged = [
     ...outstanding.map((row) => ({
       group: row.group,
       text: row.text,
@@ -135,12 +140,21 @@ export function buildAuraBoardReadiness(
     })),
     ...supporting
       .filter((row) => !row.complete)
+      .filter((row) => {
+        const key = row.item.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+        return ![...outstandingKeys].some((outstandingKey) => key.includes(outstandingKey) || outstandingKey.includes(key));
+      })
       .map((row) => ({
         group: "Supporting documents",
         text: `${row.item} (${row.status ?? "missing"})`,
         complete: false,
       })),
   ];
+  const items = uniqueActionableRequirements(merged).map((item) => {
+    const blob = `${item.group} ${item.text}`;
+    const sensitive = /\bBRC\b|Business Registration|\bbond\b|\bSAM\b|\bUEI\b|school license|board[- ]licensed/i.test(blob);
+    return sensitive ? { ...item, complete: false } : item;
+  });
   if (!items.length) {
     items.push({
       group: "Regulatory",
@@ -159,8 +173,9 @@ export function buildAuraBoardReadiness(
     approved: false as const,
     completeCount: items.filter((i) => i.complete).length,
     incompleteCount: items.filter((i) => !i.complete).length,
+    uniqueIncompleteStrategy: "dedupe-normalized-group-text-keep-sensitive-missing" as const,
     items,
-    note: "AURA grant/education desk may READ this Board-pathway checklist. N.J.A.C. 13:28-6.2 application items remain incomplete until independently verified. Do not invent Board approval. AURA must not auto-submit Board, PCS, or ETPL filings.",
+    note: "AURA grant/education desk may READ this unique Board-pathway checklist. Duplicate supporting copies of the same N.J.A.C. 13:28-6.2 item are collapsed. BRC, bond, Board license, and SAM stay incomplete unless an independently verified HQ artifact exists. Do not invent Board approval. AURA must not auto-submit Board, PCS, or ETPL filings.",
   };
 }
 
@@ -275,8 +290,9 @@ export async function buildBoardExportSnapshot(opts: {
     outstandingRequirements: outstanding,
     planGaps,
     hoursNote: hoursValidation
-      ? `${hoursValidation.note} Official source: ${hoursValidation.officialUrl}`
+      ? `${hoursValidation.note} Official source: ${hoursValidation.officialUrl}. ${RESTRICTED_GRANT_PAYROLL_SENTENCE}`
       : "Clock-hour validation is Barbering-specific (N.J.A.C. 13:28-6.29B). Cosmetology uses 1,200 hours (13:28-6.29) when that export is enabled.",
+    hoursValidation,
     barbersAppNote:
       schoolKey === "barbering"
         ? `${BARBERS_APP_SUPPLEMENTAL_RESOURCE.label} HQ link: ${BARBERS_APP_SUPPLEMENTAL_RESOURCE.hqEmbedPath}. Workspace: ${BARBERS_APP_SUPPLEMENTAL_RESOURCE.workspacePath}. Booking, payments, and storefront operations are untouched.`

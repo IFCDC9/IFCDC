@@ -233,11 +233,19 @@ export async function buildTechnologyPcsGrantResearchInput(pkg?: Record<PcsPacka
 export function grantCenterAwardedReceivedBlob(input: {
   opportunities?: Array<{ awarded?: boolean; received?: boolean; title?: string; notes?: string; amount?: number | null }>;
   requestedVsAwardedVsReceivedVsUnfunded?: Array<{ awarded?: boolean; received?: boolean; title?: string }>;
+  pcsGrantResearchInput?: unknown;
+  barberingGrantResearchInput?: unknown;
 }): string {
   const awarded = [
-    ...(input.opportunities ?? []).filter((row) => row.awarded || row.received),
-    ...(input.requestedVsAwardedVsReceivedVsUnfunded ?? []).filter((row) => row.awarded || row.received),
-  ];
+    ...(input.opportunities ?? []).filter((row) => row.awarded === true || row.received === true),
+    ...(input.requestedVsAwardedVsReceivedVsUnfunded ?? []).filter((row) => row.awarded === true || row.received === true),
+  ].map((row) => ({
+    title: row.title,
+    awarded: Boolean(row.awarded),
+    received: Boolean(row.received),
+  }));
+  void input.pcsGrantResearchInput;
+  void input.barberingGrantResearchInput;
   return JSON.stringify(awarded);
 }
 

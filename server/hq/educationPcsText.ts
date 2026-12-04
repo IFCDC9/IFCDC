@@ -151,11 +151,12 @@ function normalizeStatus(status: string): SupportingDocStatus {
   return "missing";
 }
 
-function sensitiveRequirement(text: string): "brc" | "sam" | "bond" | "etpl" | null {
+function sensitiveRequirement(text: string): "brc" | "sam" | "bond" | "etpl" | "board_license" | null {
   if (/\bBRC\b|Business Registration/i.test(text)) return "brc";
   if (/\bSAM\b|\bUEI\b/i.test(text)) return "sam";
   if (/\bbond\b/i.test(text)) return "bond";
   if (/\bETPL\b/i.test(text)) return "etpl";
+  if (/board[- ]licensed|school license/i.test(text)) return "board_license";
   return null;
 }
 
@@ -182,10 +183,11 @@ export function classifySupportingDocument(opts: {
   const match = findEvidence(opts.text, opts.evidence);
   let status = match ? normalizeStatus(match.status) : "missing";
 
-  if (kind === "brc" && identity.brc === "UNVERIFIED") status = status === "independently-verified" ? "missing" : "missing";
+  if (kind === "brc" && identity.brc === "UNVERIFIED") status = "missing";
   if (kind === "sam" && identity.sam === "UNVERIFIED") status = "missing";
   if (kind === "bond" && (!match || /not.purchased|unknown|false/i.test(match.status))) status = "missing";
   if (kind === "etpl" && (!match || /false|not_|unknown/i.test(match.status))) status = "missing";
+  if (kind === "board_license" && (!match || normalizeStatus(match.status) !== "independently-verified")) status = "missing";
 
   if (status === "independently-verified" && kind) {
     const verifiedInDb = match && normalizeStatus(match.status) === "independently-verified";
