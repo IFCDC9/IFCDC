@@ -12,8 +12,11 @@ Founder button on `/hq/education/schools/barbering`: **Export Complete Barbering
 - Does **not** overwrite Founder plan JSON. Does **not** write Technology `pcsPackage`. Does **not** delete `hq_edu_pcs_exports`.
 - Writes a **new** versioned snapshot + PDF + DOCX under `IFCDC_DATA_DIR/education-school-package-exports/barbering/{versionId}/` and `hq_edu_school_package_exports` (`pathway = board_cosmetology`). Independent of Technology PCS version numbers.
 - Every page: **PROPOSED — NOT APPROVED**. Cover, TOC with page numbers, supporting-document checklist, N.J.A.C. 13:28-6.2 Board school-license outstanding items.
-- 900-hour curriculum is **validated** against official Board hours. Founder-saved hours are **never rewritten**.
-- Grant Center sees proposed **$441,750** and prioritized **$211,200** HR/payroll as **research input** (`awarded: false`, `received: false`).
+- 900-hour curriculum is **validated** by summing all Founder-saved subject hours (17 subjects), not the first table cell (10). Official N.J.A.C. 13:28-6.29B breakdown is **243 theory + 657 practical = 900**. Founder-saved hours are **compared, never rewritten**.
+- AURA Board checklist is **deduplicated** to unique actionable requirements. BRC, bond, Board license, and SAM stay incomplete unless an independently verified HQ artifact exists.
+- PDF/Word TOC page numbers follow the laid-out package. Word numbered lists **restart in each independent section**.
+- Payroll language is plain text: "Restricted grant funds may only pay authorized and allowable payroll expenses."
+- Grant Center sees proposed **$441,750** and prioritized **$211,200** HR/payroll as **research input** (`awarded: false`, `received: false`). Never awarded or received.
 - IFCDC Barbers App is a **supplemental educational resource** link (`/app/barbershop`, workspace `Apps/IFCDC-BARBERS-APP/`). Booking, payments, and storefront are **not modified**.
 
 ## API

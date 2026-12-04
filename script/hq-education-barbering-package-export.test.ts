@@ -38,6 +38,8 @@ const {
   BARBERING_PROPOSED_HR_PAYROLL,
   BARBERING_PROPOSED_PLANNING_TOTAL,
   OFFICIAL_NJ_BARBER_COURSE_HOURS,
+  OFFICIAL_NJ_BARBER_COURSE_SUBJECTS,
+  RESTRICTED_GRANT_PAYROLL_SENTENCE,
   SCHOOL_PACKAGE_PATHWAY,
   validateBarberingHours,
 } = await import("../server/hq/educationSchoolPackage");
@@ -81,10 +83,24 @@ async function httpBinary(pathName: string, token?: string) {
   return { status: res.status, buf, headers: res.headers };
 }
 
+function founderSeventeenSubjectCurriculum(stamp: string): string {
+  const rows = OFFICIAL_NJ_BARBER_COURSE_SUBJECTS.map(
+    (subject) => `| ${subject.name} | ${subject.theory} | ${subject.practical} | ${subject.total} |`,
+  );
+  return [
+    `FOUNDER-SAVED-${stamp}-curriculum 900-hour barber course proposed. N.J.A.C. 13:28-6.29B.`,
+    "| Hours of Class and Subject Related Instruction | Hours of Practical Instruction | Total |",
+    ...rows,
+    "| TOTAL HOURS | 243 | 657 | 900 |",
+    "1. Clinic sequencing",
+    "2. Instructor notes",
+  ].join("\n");
+}
+
 function founderNineSections(stamp: string): Record<string, string> {
   return {
-    curriculum: `FOUNDER-SAVED-${stamp}-curriculum 900-hour barber course proposed. N.J.A.C. 13:28-6.29B.`,
-    programs: `FOUNDER-SAVED-${stamp}-programs 900 hour Barber course. PROPOSED — NOT APPROVED.`,
+    curriculum: founderSeventeenSubjectCurriculum(stamp),
+    programs: `FOUNDER-SAVED-${stamp}-programs 900 hour Barber course. PROPOSED — NOT APPROVED.\n1. Admissions sequence\n2. Clinic rotation`,
     staffing: `FOUNDER-SAVED-${stamp}-staffing Supervising teacher Unknown.`,
     facilities: `FOUNDER-SAVED-${stamp}-facilities Lease Unknown. 2750 sq ft UNVERIFIED.`,
     equipment: `FOUNDER-SAVED-${stamp}-equipment Inventory Unknown until purchased.`,
@@ -278,28 +294,49 @@ test("AURA Board pathway incompleteCount > 0; 900-hour validation cites official
   const filled = founderNineSections("HOURS");
   const hours = validateBarberingHours(filled);
   assert.equal(hours.officialHours, 900);
+  assert.equal(hours.officialTheoryHours, 243);
+  assert.equal(hours.officialPracticalHours, 657);
+  assert.equal(hours.parsedSubjectCount, 17);
   assert.equal(hours.founderProposedHours, 900);
+  assert.notEqual(hours.founderProposedHours, 10);
+  assert.equal(hours.founderTheoryHours, 243);
+  assert.equal(hours.founderPracticalHours, 657);
+  assert.equal(hours.structuredMatch, true);
   assert.equal(hours.match, true);
   assert.equal(hours.founderHoursUnchanged, true);
   assert.equal(hours.officialUrl, OFFICIAL_NJ_BARBER_COURSE_HOURS.officialUrls.njacCurriculum);
   assert.match(hours.officialUrl, /N-J-A-C-13-28-6-29B/);
+  assert.equal(filled.curriculum.includes("FOUNDER-SAVED-HOURS-curriculum"), true);
 
-  const mismatch = validateBarberingHours({ ...filled, curriculum: "600-hour proposed", programs: "600 hour" });
+  const mismatch = validateBarberingHours({ ...filled, curriculum: "600-hour proposed course", programs: "600 hour course" });
   assert.equal(mismatch.founderProposedHours, 600);
   assert.equal(mismatch.mismatch, true);
   assert.equal(mismatch.founderHoursUnchanged, true);
 
   const outstanding = (await import("../server/hq/educationSchoolPackage")).loadBoardOutstandingRequirements("barbering");
-  const aura = buildAuraBoardReadiness(outstanding, detectAdminPlanGaps(filled), [], "barbering");
+  const supportingDupes = [
+    ...outstanding.map((row) => ({ item: `${row.group}: ${row.text}`, complete: false, status: "missing" })),
+    ...outstanding.map((row) => ({ item: `${row.group}: ${row.text}`, complete: false, status: "missing" })),
+  ];
+  const aura = buildAuraBoardReadiness(outstanding, detectAdminPlanGaps(filled), supportingDupes, "barbering");
   assert.ok(aura.incompleteCount > 0);
+  assert.ok(aura.incompleteCount < 42);
+  assert.equal(aura.items.length, aura.incompleteCount + aura.completeCount);
+  const uniqueTexts = new Set(aura.items.map((item) => `${item.group}|${item.text}`));
+  assert.equal(uniqueTexts.size, aura.items.length);
   assert.equal(aura.pathway, "board_cosmetology");
   assert.equal(aura.autoSubmit, false);
+  assert.ok(aura.items.some((item) => /bond/i.test(item.text) && item.complete === false));
+  assert.ok(aura.items.some((item) => /SAM/i.test(`${item.group} ${item.text}`) && item.complete === false));
+  assert.ok(aura.items.some((item) => /school license|Board-licensed/i.test(item.text) && item.complete === false));
 
   const fromHq = await readAuraBoardReadinessFromHq("barbering");
   assert.ok(fromHq.incompleteCount > 0);
+  assert.ok(fromHq.incompleteCount < 42);
   const auraHttp = await http("/aura/board-readiness?school=barbering", { token: founder });
   assert.equal(auraHttp.status, 200);
   assert.ok(Number(auraHttp.json.incompleteCount) > 0);
+  assert.ok(Number(auraHttp.json.incompleteCount) < 42);
   assert.equal(auraHttp.json.autoSubmit, false);
 
   const intel = await buildEducationAuraIntelligence("board readiness", { role: "owner" });
@@ -321,6 +358,9 @@ test("Grant Center treats $441,750 and $211,200 as research input not awards", a
   assert.equal(grants.barberingGrantResearchInput?.categories[0].id, "gos");
   assert.equal(grants.barberingGrantResearchInput?.categories[1].id, "hr_payroll");
   const blob = grantCenterAwardedReceivedBlob(grants);
+  assert.equal(blob.includes("441750"), false);
+  assert.equal(blob.includes("441,750"), false);
+  assert.equal(blob.includes("211200"), false);
   assert.equal(
     proposedPlanningLeakedIntoAwards({
       proposedAmounts: [BARBERING_PROPOSED_PLANNING_TOTAL, BARBERING_PROPOSED_HR_PAYROLL],
@@ -339,10 +379,25 @@ test("PDF TOC has page numbers; pathway enum; Barbers App files untouched", asyn
   assert.match(extracted, /Table of contents/i);
   assert.match(extracted, /[0-9]/);
   assert.match(extracted, /PROPOSED - NOT APPROVED/);
+  assert.match(extracted, new RegExp(RESTRICTED_GRANT_PAYROLL_SENTENCE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.equal(extracted.includes("\u2264") || extracted.includes("\u2265") || extracted.includes("\u2260"), false);
+  const hoursToc = extracted.match(/Clock-hour validation \(PROPOSED\)\s*\.{4,}\s*(\d+)/);
+  assert.ok(hoursToc);
+  const { PDFDocument } = await import("pdf-lib");
+  const loaded = await PDFDocument.load(pdf.body);
+  const hoursPage = Number(hoursToc[1]);
+  assert.ok(hoursPage >= 2 && hoursPage <= loaded.getPageCount());
   const tmp = path.join(os.tmpdir(), `barb-docx-${exported.versionId}.docx`);
   writeFileSync(tmp, docx.body);
   const xml = execFileSync("unzip", ["-p", tmp, "word/document.xml"], { encoding: "utf8" });
+  const numbering = execFileSync("unzip", ["-p", tmp, "word/numbering.xml"], { encoding: "utf8" });
   assert.match(xml, /\.{4,}\s*[0-9]+/);
+  assert.match(xml, new RegExp(RESTRICTED_GRANT_PAYROLL_SENTENCE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.ok((numbering.match(/w:numFmt w:val="decimal"/g) ?? []).length >= 9);
+  const usedNumIds = [...xml.matchAll(/<w:numId w:val="(\d+)"\/>/g)].map((m) => m[1]);
+  assert.ok(new Set(usedNumIds).size >= 2, "each independent section must use its own Word numbering instance");
+  assert.ok((numbering.match(/w:startOverride w:val="1"/g) ?? []).length >= 2);
+  assert.equal(xml.includes("\u2264") || xml.includes("\u2265"), false);
   assert.equal(SCHOOL_PACKAGE_PATHWAY.technology, "pcs");
   assert.equal(SCHOOL_PACKAGE_PATHWAY.barbering, "board_cosmetology");
   assert.equal(SCHOOL_PACKAGE_PATHWAY.cosmetology, "board_cosmetology");
@@ -354,6 +409,29 @@ test("PDF TOC has page numbers; pathway enum; Barbers App files untouched", asyn
   const page = readFileSync(fileURLToPath(new URL("../client/src/pages/hq/EducationSchoolAdminPage.tsx", import.meta.url)), "utf8");
   assert.match(page, /Export Complete Barbering School Package \(PDF \+ Word\)/);
   assert.match(page, /Open IFCDC Barbers App/);
+});
+
+test("Version 1 barbering export and Technology PCS rows are preserved", async () => {
+  const db = await getDb();
+  const firstBarb = await db.get<{ id: string; snapshot_json: string }>(
+    "SELECT id, snapshot_json FROM hq_edu_school_package_exports WHERE school_slug = 'barbering' ORDER BY version_number ASC LIMIT 1",
+  );
+  assert.ok(firstBarb);
+  const beforeJson = firstBarb.snapshot_json;
+  const later = await exportSchoolPackage("barbering", "owner");
+  const afterFirst = await db.get<{ id: string; snapshot_json: string }>(
+    "SELECT id, snapshot_json FROM hq_edu_school_package_exports WHERE id = ?",
+    firstBarb.id,
+  );
+  assert.equal(afterFirst?.id, firstBarb.id);
+  assert.equal(afterFirst?.snapshot_json, beforeJson);
+  assert.notEqual(later.versionId, firstBarb.id);
+  const listed = await listSchoolPackageExports("barbering");
+  assert.equal(listed.neverDeletesPriorVersions, true);
+  const pcs = await db.get<{ c: number }>("SELECT COUNT(*) as c FROM hq_edu_pcs_exports WHERE school_slug = 'technology'");
+  assert.ok(Number(pcs?.c) >= 1);
+  const techList = await listSchoolPackageExports("technology");
+  assert.ok(techList.versions.length >= 1);
 });
 
 test.after(() => {

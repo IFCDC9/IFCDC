@@ -33,7 +33,7 @@ import { EDUCATION_WATERMARK } from "./educationRegulatory";
 import { pdfSafeText, splitRichTextBlocks } from "./educationPcsText";
 import type { EducationSchoolSlug } from "./educationRegulatory";
 import type { SchoolPackagePathway } from "./educationSchoolPackage";
-import { packageBranding } from "./educationSchoolPackage";
+import { packageBranding, RESTRICTED_GRANT_PAYROLL_SENTENCE } from "./educationSchoolPackage";
 
 export type SchoolPackageRenderSnapshot = {
   watermark: string;
@@ -53,6 +53,18 @@ export type SchoolPackageRenderSnapshot = {
   };
   branding?: ReturnType<typeof packageBranding>;
   tableOfContents: Array<{ number: string; title: string; destId: string }>;
+  tocPageByDestId?: Record<string, number>;
+  hoursValidation?: {
+    founderProposedHours: number | null;
+    founderTheoryHours: number | null;
+    founderPracticalHours: number | null;
+    officialHours: number;
+    officialTheoryHours: number;
+    officialPracticalHours: number;
+    parsedSubjectCount: number;
+    structuredMatch: boolean;
+    match: boolean;
+  };
   sections: Array<{ id: string; number: number; label: string; body: string }>;
   supportingDocuments: Array<{
     item: string;
@@ -221,7 +233,33 @@ async function embedUnicodeFonts(doc: PDFDocument): Promise<{
 
 type FlowBlock =
   | { kind: "heading"; text: string; destId: string; size: number }
-  | { kind: "body"; text: string };
+  | { kind: "body"; text: string }
+  | { kind: "toc"; text: string; destId: string };
+
+type LaidCmd = { pageIndex: number; y: number; block: FlowBlock; line: string };
+
+function tocEntryLine(item: { number: string; title: string }, pageNo: number | string): string {
+  const label = `${item.number}. ${item.title}`;
+  const page = String(pageNo);
+  const dots = ".".repeat(Math.max(4, 70 - label.length - page.length));
+  return `${label} ${dots} ${page}`;
+}
+
+function assembleDocumentFlow(snapshot: SchoolPackageRenderSnapshot, pageByDest: Record<string, number>): FlowBlock[] {
+  return [
+    { kind: "heading", text: "Table of contents", destId: "toc", size: 14 },
+    {
+      kind: "body",
+      text: "Package status: PROPOSED - NOT APPROVED. Sections below are Founder-saved HQ text, not agency exhibits. Page numbers match this PDF.",
+    },
+    ...snapshot.tableOfContents.map((item) => ({
+      kind: "toc" as const,
+      destId: item.destId,
+      text: tocEntryLine(item, pageByDest[item.destId] ?? 0),
+    })),
+    ...snapshotFlow(snapshot),
+  ];
+}
 
 function snapshotFlow(snapshot: SchoolPackageRenderSnapshot): FlowBlock[] {
   const blocks: FlowBlock[] = [
@@ -267,7 +305,7 @@ function snapshotFlow(snapshot: SchoolPackageRenderSnapshot): FlowBlock[] {
     { kind: "heading", text: "Grant research input (not an award)", destId: "grants", size: 14 },
     {
       kind: "body",
-      text: `${snapshot.grantResearchInput.mode}. Auto-apply forbidden. Proposed planning totals are research inputs, not Grant Center awarded/received dollars.`,
+      text: `${snapshot.grantResearchInput.mode}. Auto-apply forbidden. Proposed planning totals are research inputs, not Grant Center awarded/received dollars. ${RESTRICTED_GRANT_PAYROLL_SENTENCE}`,
     },
     ...snapshot.grantResearchInput.categories.map((cat) => ({
       kind: "body" as const,
@@ -305,8 +343,9 @@ function paginateFlow(
   bold: PDFFont,
   unicodeFont: boolean,
   startPageIndex: number,
-): { pageCount: number; dests: DestMap } {
+): { pageCount: number; dests: DestMap; cmds: LaidCmd[] } {
   const dests: DestMap = {};
+  const cmds: LaidCmd[] = [];
   let pageIndex = startPageIndex;
   let y = PAGE_H - 56;
   const ensure = (need: number) => {
@@ -319,17 +358,42 @@ function paginateFlow(
     if (block.kind === "heading") {
       ensure(block.size + 16);
       dests[block.destId] = { pageIndex, y };
+      cmds.push({ pageIndex, y, block, line: block.text });
       y -= block.size + 10;
       continue;
     }
     const lines = wrapLines(block.text, font, 10, PAGE_W - MARGIN * 2, unicodeFont);
-    for (const _line of lines) {
+    for (const line of lines) {
       ensure(14);
+      cmds.push({ pageIndex, y, block, line });
       y -= LINE;
     }
     y -= 4;
   }
-  return { pageCount: pageIndex + 1, dests };
+  return { pageCount: pageIndex + 1, dests, cmds };
+}
+
+export function layoutSchoolPackage(
+  snapshot: SchoolPackageRenderSnapshot,
+  font: PDFFont,
+  bold: PDFFont,
+  unicodeFont: boolean,
+) {
+  let pageByDest: Record<string, number> = { cover: 1 };
+  let laid = paginateFlow(assembleDocumentFlow(snapshot, pageByDest), font, bold, unicodeFont, 1);
+  for (let i = 0; i < 3; i++) {
+    laid = paginateFlow(assembleDocumentFlow(snapshot, pageByDest), font, bold, unicodeFont, 1);
+    pageByDest = { cover: 1 };
+    for (const [id, dest] of Object.entries({ toc: laid.dests.toc, ...laid.dests })) {
+      if (dest) pageByDest[id] = dest.pageIndex + 1;
+    }
+  }
+  const dests: DestMap = {
+    cover: { pageIndex: 0, y: PAGE_H - 80 },
+    ...laid.dests,
+  };
+  pageByDest.cover = 1;
+  return { dests, pageByDest, cmds: laid.cmds, pageCount: laid.pageCount };
 }
 
 export async function renderPcsPackagePdf(snapshot: SchoolPackageRenderSnapshot): Promise<Buffer> {
@@ -418,76 +482,27 @@ export async function renderPcsPackagePdf(snapshot: SchoolPackageRenderSnapshot)
   }
   page.drawRectangle({ x: 0, y: 0, width: PAGE_W, height: 18, color: GOLD });
 
-  const flow = snapshotFlow(snapshot);
-  const tocIntro = wrapLines(
-    "Package status: PROPOSED - NOT APPROVED. Sections below are Founder-saved HQ text, not agency exhibits. Page numbers match this PDF.",
-    font,
-    10,
-    PAGE_W - MARGIN * 2,
-    unicodeFont,
-  );
-  const tocLineCount = 2 + tocIntro.length + snapshot.tableOfContents.length;
-  const tocPages = Math.max(1, Math.ceil((tocLineCount * LINE + 40) / (PAGE_H - 120)));
-  const bodyStart = 1 + tocPages;
-  const layout = paginateFlow(flow, font, bold, unicodeFont, bodyStart);
-  const dests: DestMap = {
-    cover: { pageIndex: 0, y: PAGE_H - 80 },
-    toc: { pageIndex: 1, y: PAGE_H - 56 },
-    ...layout.dests,
-  };
-
-  let y = 0;
-  const tocPage = newPage();
-  page = tocPage;
-  y = PAGE_H - 56;
-  const heading = (text: string, size = 14, destId?: string) => {
-    if (y - (size + 16) < 48) {
-      page = newPage();
-      y = PAGE_H - 56;
-    }
-    if (destId) dests[destId] = { pageIndex: pages.length - 1, y };
-    page.drawText(safe(text), { x: MARGIN, y, size, font: bold, color: BLACK });
-    y -= size + 10;
-  };
-  const body = (text: string, size = 10, color = MUTED) => {
-    const lines = wrapLines(text, font, size, PAGE_W - MARGIN * 2, unicodeFont);
-    for (const line of lines) {
-      if (y - 14 < 48) {
-        page = newPage();
-        y = PAGE_H - 56;
-      }
-      if (line) page.drawText(safe(line), { x: MARGIN, y, size, font, color });
-      y -= LINE;
-    }
-    y -= 4;
-  };
-
-  heading("Table of contents", 14, "toc");
-  body("Package status: PROPOSED - NOT APPROVED. Sections below are Founder-saved HQ text, not agency exhibits. Page numbers match this PDF.");
+  const layout = layoutSchoolPackage(snapshot, font, bold, unicodeFont);
+  snapshot.tocPageByDestId = layout.pageByDest;
+  const needed = Math.max(layout.pageCount, 2);
+  while (pages.length < needed) newPage();
   const tocLinkRects: Array<{ page: PDFPage; x: number; y: number; w: number; h: number; destId: string }> = [];
-  for (const item of snapshot.tableOfContents) {
-    const dest = dests[item.destId] ?? dests.cover;
-    const pageNo = (dest?.pageIndex ?? 0) + 1;
-    const label = `${item.number}. ${item.title}`;
-    const dots = ".".repeat(Math.max(4, 70 - label.length - String(pageNo).length));
-    const line = `${label} ${dots} ${pageNo}`;
-    if (y - 14 < 48) {
-      page = newPage();
-      y = PAGE_H - 56;
+  for (const cmd of layout.cmds) {
+    const target = pages[cmd.pageIndex];
+    if (!target) continue;
+    if (cmd.block.kind === "heading") {
+      target.drawText(safe(cmd.line), { x: MARGIN, y: cmd.y, size: cmd.block.size, font: bold, color: BLACK });
+      continue;
     }
-    page.drawText(safe(line), { x: MARGIN, y, size: 10, font, color: MUTED });
-    tocLinkRects.push({ page, x: MARGIN, y: y - 2, w: PAGE_W - MARGIN * 2, h: 14, destId: item.destId });
-    y -= LINE;
-  }
-  y -= 8;
-
-  for (const block of flow) {
-    if (block.kind === "heading") heading(block.text, block.size, block.destId);
-    else body(block.text, 10, block.text.startsWith("(Empty") ? MUTED : BLACK);
+    const color = cmd.line.startsWith("(Empty") ? MUTED : cmd.block.kind === "toc" ? MUTED : BLACK;
+    if (cmd.line) target.drawText(safe(cmd.line), { x: MARGIN, y: cmd.y, size: 10, font, color });
+    if (cmd.block.kind === "toc") {
+      tocLinkRects.push({ page: target, x: MARGIN, y: cmd.y - 2, w: PAGE_W - MARGIN * 2, h: 14, destId: cmd.block.destId });
+    }
   }
 
   for (const link of tocLinkRects) {
-    const dest = dests[link.destId];
+    const dest = layout.dests[link.destId];
     const destPage = pages[dest?.pageIndex ?? 0];
     if (!destPage) continue;
     addLink(link.page, destPage, dest?.y ?? PAGE_H - 56, link.x, link.y, link.w, link.h);
@@ -533,10 +548,10 @@ function bodyPara(text: string, opts?: { heading?: (typeof HeadingLevel)[keyof t
   });
 }
 
-function listItem(text: string, numbered = false) {
+function listItem(text: string, numbered = false, numberingRef = "pcs-numbers") {
   return new Paragraph({
     style: "ListParagraph",
-    numbering: { reference: numbered ? "pcs-numbers" : "pcs-bullets", level: 0 },
+    numbering: { reference: numbered ? numberingRef : "pcs-bullets", level: 0 },
     spacing: { after: 80, line: 276 },
     children: [
       new TextRun({
@@ -549,15 +564,20 @@ function listItem(text: string, numbered = false) {
   });
 }
 
-function paragraphsFromText(text: string): Paragraph[] {
+function paragraphsFromText(text: string, numberingRef = "pcs-numbers"): Paragraph[] {
   return splitRichTextBlocks(text).map((block) => {
     if (block.type === "ul") return listItem(block.text, false);
-    if (block.type === "ol") return listItem(block.text, true);
+    if (block.type === "ol") return listItem(block.text, true, numberingRef);
     return bodyPara(block.text);
   });
 }
 
 export async function renderPcsPackageDocx(snapshot: SchoolPackageRenderSnapshot): Promise<Buffer> {
+  if (!snapshot.tocPageByDestId) {
+    const probe = await PDFDocument.create();
+    const fonts = await embedUnicodeFonts(probe);
+    snapshot.tocPageByDestId = layoutSchoolPackage(snapshot, fonts.font, fonts.bold, fonts.unicodeFont).pageByDest;
+  }
   const branding = brandingOf(snapshot);
   const versionLabel = `Version ${snapshot.versionNumber}`;
   const children: FileChild[] = [
@@ -583,9 +603,9 @@ export async function renderPcsPackageDocx(snapshot: SchoolPackageRenderSnapshot
       ],
     }),
     new TableOfContents("Table of Contents", { hyperlink: true, headingStyleRange: "1-1" }),
-    ...snapshot.tableOfContents.map((item, index) => {
-      const approxPage = index <= 1 ? 1 : index + 1;
-      return bodyPara(`${item.number}. ${item.title} .......... ${approxPage}`);
+    ...snapshot.tableOfContents.map((item) => {
+      const pageNo = snapshot.tocPageByDestId?.[item.destId] ?? snapshot.tocPageByDestId?.cover ?? "";
+      return bodyPara(`${item.number}. ${item.title} .......... ${pageNo}`);
     }),
     bodyPara("Supporting-document checklist", { heading: HeadingLevel.HEADING_1 }),
     bodyPara("Status is missing / uploaded-unverified / founder-attested / independently-verified. Founder-saved text is not independently verified."),
@@ -600,7 +620,9 @@ export async function renderPcsPackageDocx(snapshot: SchoolPackageRenderSnapshot
       ? snapshot.planGaps.map((gap) => listItem(`${gap.number}. ${gap.label} - ${gap.reason}`))
       : [bodyPara("No empty or Unknown flags detected in saved section bodies. This still does not mean approval.")]),
     bodyPara("Grant research input (not an award)", { heading: HeadingLevel.HEADING_1 }),
-    bodyPara(`${snapshot.grantResearchInput.mode}. Auto-apply forbidden. Proposed planning is not awarded Grant Center money.`),
+    bodyPara(
+      `${snapshot.grantResearchInput.mode}. Auto-apply forbidden. Proposed planning is not awarded Grant Center money. ${RESTRICTED_GRANT_PAYROLL_SENTENCE}`,
+    ),
     ...snapshot.grantResearchInput.categories.map((cat) => listItem(`${cat.priority}. ${cat.label} - ${cat.note}`)),
     ...snapshot.grantResearchInput.proposedPlanningBudget.categories.map((cat) =>
       listItem(
@@ -624,10 +646,19 @@ export async function renderPcsPackageDocx(snapshot: SchoolPackageRenderSnapshot
     children.push(
       ...paragraphsFromText(
         section.body.trim() ? section.body : "(Empty in HQ database - not filled from markdown fixtures.)",
+        `pcs-numbers-section-${section.id}`,
       ),
     );
   }
 
+  const decimalLevel = {
+    level: 0,
+    format: LevelFormat.DECIMAL,
+    text: "%1.",
+    alignment: AlignmentType.LEFT,
+    start: 1,
+    style: { paragraph: { indent: { left: 720, hanging: 360 } } },
+  };
   const doc = new Document({
     numbering: {
       config: [
@@ -645,16 +676,12 @@ export async function renderPcsPackageDocx(snapshot: SchoolPackageRenderSnapshot
         },
         {
           reference: "pcs-numbers",
-          levels: [
-            {
-              level: 0,
-              format: LevelFormat.DECIMAL,
-              text: "%1.",
-              alignment: AlignmentType.LEFT,
-              style: { paragraph: { indent: { left: 720, hanging: 360 } } },
-            },
-          ],
+          levels: [decimalLevel],
         },
+        ...snapshot.sections.map((section) => ({
+          reference: `pcs-numbers-section-${section.id}`,
+          levels: [{ ...decimalLevel }],
+        })),
       ],
     },
     sections: [
