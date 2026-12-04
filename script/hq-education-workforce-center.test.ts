@@ -628,6 +628,7 @@ test("school admin portals: clickable routes, Founder save/reload, 401/403, flag
   assert.match(adminPage, /PCS Application Package/);
   assert.match(adminPage, /Save PCS package/);
   assert.match(adminPage, /Export Complete PCS Package \(PDF \+ DOCX\)/);
+  assert.match(adminPage, /Export Complete Barbering School Package \(PDF \+ Word\)/);
   assert.match(adminPage, /ON HOLD/);
   const app = readFileSync(fileURLToPath(new URL("../client/src/App.tsx", import.meta.url)), "utf8");
   assert.match(app, /\/hq\/education\/schools\/:schoolKey/);

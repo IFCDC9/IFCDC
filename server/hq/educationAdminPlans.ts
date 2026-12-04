@@ -15,6 +15,12 @@ import {
 import { educationId, ensureEducationTables } from "./educationSchema";
 import { PCS_PACKAGE_SCHOOL, pcsWorkspacePayload, sanitizePcsPackage } from "./educationPcsPackage";
 import type { PcsPackageSectionId } from "./educationPcsPackage";
+import {
+  ADMIN_PACKAGE_SECTIONS,
+  BARBERS_APP_SUPPLEMENTAL_RESOURCE,
+  SCHOOL_PACKAGE_PATHWAY,
+  boardPackageHold,
+} from "./educationSchoolPackage";
 
 export const EDUCATION_SCHOOL_KEYS = ["technology", "barbering", "cosmetology"] as const;
 
@@ -262,6 +268,18 @@ export async function getSchoolAdminPortal(schoolKey: EducationSchoolSlug, role 
     compliance,
     plan,
     pcsWorkspace: pcsWorkspacePayload(schoolKey, await getStoredPcsPackage(schoolKey)),
+    schoolPackage: {
+      enabled: schoolKey === "barbering",
+      schoolKey,
+      pathway: SCHOOL_PACKAGE_PATHWAY[schoolKey],
+      watermark: EDUCATION_WATERMARK,
+      submitted: false,
+      approved: false,
+      sections: schoolKey === "technology" ? [] : ADMIN_PACKAGE_SECTIONS.map((s) => ({ ...s })),
+      hold: boardPackageHold(schoolKey),
+      engineAcceptsCosmetology: true,
+    },
+    barbersAppResource: schoolKey === "barbering" ? BARBERS_APP_SUPPLEMENTAL_RESOURCE : null,
     liveOps: {
       publicEnrollment: false,
       liveTuition: false,

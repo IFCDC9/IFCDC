@@ -13,6 +13,7 @@ import { EDUCATION_WATERMARK } from "./educationRegulatory";
 import { getStoredPcsPackage } from "./educationAdminPlans";
 import { PCS_PACKAGE_SCHOOL, PCS_PACKAGE_SECTIONS, type PcsPackageSectionId } from "./educationPcsPackage";
 import { renderPcsPackageDocx, renderPcsPackagePdf } from "./educationPcsDocuments";
+import { packageBranding } from "./educationSchoolPackage";
 import { readGrantCenterEducationRows } from "./educationGrantFramework";
 import {
   classifySupportingDocument,
@@ -66,6 +67,8 @@ export type PcsExportSnapshot = {
   submitted: false;
   approved: false;
   schoolKey: typeof PCS_EXPORT_SCHOOL;
+  pathway: "pcs";
+  branding: ReturnType<typeof packageBranding>;
   versionNumber: number;
   exportedAt: string;
   identity: typeof EDUCATION_LEGAL_IDENTITY;
@@ -331,6 +334,8 @@ export async function buildPcsExportSnapshot(opts: { versionNumber: number; expo
     submitted: false,
     approved: false,
     schoolKey: PCS_EXPORT_SCHOOL,
+    pathway: "pcs",
+    branding: packageBranding("technology"),
     versionNumber: opts.versionNumber,
     exportedAt: opts.exportedAt ?? new Date().toISOString(),
     identity: EDUCATION_LEGAL_IDENTITY,

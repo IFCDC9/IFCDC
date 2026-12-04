@@ -30,8 +30,75 @@ import {
   type PDFPage,
 } from "pdf-lib";
 import { EDUCATION_WATERMARK } from "./educationRegulatory";
-import type { PcsExportSnapshot } from "./educationPcsExport";
 import { pdfSafeText, splitRichTextBlocks } from "./educationPcsText";
+import type { EducationSchoolSlug } from "./educationRegulatory";
+import type { SchoolPackagePathway } from "./educationSchoolPackage";
+import { packageBranding } from "./educationSchoolPackage";
+
+export type SchoolPackageRenderSnapshot = {
+  watermark: string;
+  submitted?: false;
+  approved?: false;
+  schoolKey: EducationSchoolSlug | string;
+  pathway?: SchoolPackagePathway;
+  versionNumber: number;
+  exportedAt: string;
+  identity: {
+    legalName: string;
+    ein: string;
+    njEntityId: string;
+    formed: string;
+    brc: string;
+    sam: string;
+  };
+  branding?: ReturnType<typeof packageBranding>;
+  tableOfContents: Array<{ number: string; title: string; destId: string }>;
+  sections: Array<{ id: string; number: number; label: string; body: string }>;
+  supportingDocuments: Array<{
+    item: string;
+    status: string;
+    statusLabel: string;
+    complete: boolean;
+  }>;
+  outstandingRequirements: Array<{ group: string; text: string; complete: boolean }>;
+  planGaps: Array<{ id: string; number: number; label: string; reason: string }>;
+  grantResearchInput: {
+    mode: string;
+    autoApply: false;
+    inventedAwardsForbidden: true;
+    categories: Array<{ id: string; label: string; priority: number; note: string }>;
+    grantCenterListingsAsStored: Array<{ id: string; title: string; awarded: boolean; received: boolean }>;
+    proposedPlanningBudget: {
+      awarded: false;
+      received: false;
+      notGrantCenterAwardedDollars: true;
+      proposedPlanningTotal: number | null;
+      amounts: number[];
+      categories: Array<{
+        label: string;
+        amount: number | null;
+        amountUnknown?: boolean;
+        awarded: false;
+        received: false;
+        proposedPlanning: true;
+      }>;
+    };
+  };
+  auraReadiness: {
+    readable: true;
+    autoSubmit: false;
+    auraExecutiveTasksEnabled: false;
+    completeCount: number;
+    incompleteCount: number;
+    items: Array<{ group: string; text: string; complete: boolean }>;
+  };
+  hoursNote?: string;
+  barbersAppNote?: string;
+};
+
+function brandingOf(snapshot: SchoolPackageRenderSnapshot) {
+  return snapshot.branding ?? packageBranding((snapshot.schoolKey as EducationSchoolSlug) || "technology");
+}
 
 const BLACK = rgb(10 / 255, 10 / 255, 10 / 255);
 const GOLD = rgb(245 / 255, 200 / 255, 66 / 255);
@@ -81,11 +148,12 @@ function drawPageChrome(
   pageCount: number,
   versionLabel: string,
   unicodeFont: boolean,
+  headerLine: string,
 ) {
   const safe = (value: string) => pdfSafeText(value, { unicodeFont });
   page.drawRectangle({ x: 0, y: PAGE_H - 28, width: PAGE_W, height: 28, color: BLACK });
   page.drawRectangle({ x: 0, y: PAGE_H - 32, width: PAGE_W, height: 4, color: GOLD });
-  page.drawText(safe("IFCDC  ·  School of Technology  ·  NJ PCS package"), {
+  page.drawText(safe(headerLine), {
     x: MARGIN,
     y: PAGE_H - 20,
     size: 9,
@@ -155,7 +223,7 @@ type FlowBlock =
   | { kind: "heading"; text: string; destId: string; size: number }
   | { kind: "body"; text: string };
 
-function snapshotFlow(snapshot: PcsExportSnapshot): FlowBlock[] {
+function snapshotFlow(snapshot: SchoolPackageRenderSnapshot): FlowBlock[] {
   const blocks: FlowBlock[] = [
     { kind: "heading", text: "Supporting-document checklist", destId: "supporting", size: 14 },
     {
@@ -169,12 +237,21 @@ function snapshotFlow(snapshot: PcsExportSnapshot): FlowBlock[] {
     { kind: "heading", text: "Outstanding regulatory requirements", destId: "outstanding", size: 14 },
     {
       kind: "body",
-      text: "Source: Documents/products/ifcdc-school/pcs-online/11-outstanding-requirements.md plus empty/Unknown/UNVERIFIED fields in the saved plan. School approved: false. Founder-saved text is not a complete regulatory filing.",
+      text:
+        snapshot.pathway === "board_cosmetology"
+          ? "Source: N.J.A.C. 13:28-6.2 Board school-license application items plus empty/Unknown/UNVERIFIED fields in the saved plan. School approved: false. Founder-saved text is not Board approval."
+          : "Source: Documents/products/ifcdc-school/pcs-online/11-outstanding-requirements.md plus empty/Unknown/UNVERIFIED fields in the saved plan. School approved: false. Founder-saved text is not a complete regulatory filing.",
     },
     ...snapshot.outstandingRequirements.map((row) => ({
       kind: "body" as const,
       text: `* [${row.complete ? "x" : " "}] ${row.group}: ${row.text}`,
     })),
+    ...(snapshot.hoursNote
+      ? ([
+          { kind: "heading" as const, text: "Clock-hour validation (PROPOSED)", destId: "hours", size: 14 },
+          { kind: "body" as const, text: snapshot.hoursNote },
+        ] as FlowBlock[])
+      : []),
     { kind: "heading", text: "Plan field gaps (empty or Unknown)", destId: "gaps", size: 14 },
     ...(snapshot.planGaps.length
       ? snapshot.planGaps.map((gap) => ({
@@ -205,6 +282,12 @@ function snapshotFlow(snapshot: PcsExportSnapshot): FlowBlock[] {
       kind: "body",
       text: `Checklist readable by AURA: ${String(snapshot.auraReadiness.readable)}. Auto-submit: ${String(snapshot.auraReadiness.autoSubmit)}. Incomplete items: ${snapshot.auraReadiness.incompleteCount}. Complete items: ${snapshot.auraReadiness.completeCount}.`,
     },
+    ...(snapshot.barbersAppNote
+      ? ([
+          { kind: "heading" as const, text: "Barbers App supplemental educational resource", destId: "barbers-app", size: 14 },
+          { kind: "body" as const, text: snapshot.barbersAppNote },
+        ] as FlowBlock[])
+      : []),
     ...snapshot.sections.flatMap((section) => [
       { kind: "heading" as const, text: `${section.number}. ${section.label}`, destId: `section-${section.id}`, size: 13 },
       {
@@ -249,11 +332,12 @@ function paginateFlow(
   return { pageCount: pageIndex + 1, dests };
 }
 
-export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<Buffer> {
+export async function renderPcsPackagePdf(snapshot: SchoolPackageRenderSnapshot): Promise<Buffer> {
+  const branding = brandingOf(snapshot);
   const doc = await PDFDocument.create();
-  doc.setTitle("IFCDC School of Technology - NJ PCS complete package");
+  doc.setTitle(branding.pdfTitle);
   doc.setSubject(EDUCATION_WATERMARK);
-  doc.setKeywords([EDUCATION_WATERMARK, "not submitted", "not approved", "Technology only"]);
+  doc.setKeywords(branding.keywords);
   doc.setProducer("IFCDC HQ Education Center");
   const { font, bold, unicodeFont } = await embedUnicodeFonts(doc);
   const safe = (value: string) => pdfSafeText(value, { unicodeFont });
@@ -276,27 +360,29 @@ export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<
     font: bold,
     color: GOLD,
   });
-  page.drawText("IFCDC School of Technology", {
+  page.drawText(branding.schoolName, {
     x: MARGIN,
     y: PAGE_H - 160,
     size: 26,
     font: bold,
     color: CREAM,
   });
-  page.drawText(safe("NJ Private Career School - complete application package"), {
+  page.drawText(safe(branding.coverSubtitle), {
     x: MARGIN,
     y: PAGE_H - 190,
     size: 12,
     font,
     color: GOLD_DIM,
   });
-  page.drawText("100% online instructional model (proposed)", {
-    x: MARGIN,
-    y: PAGE_H - 210,
-    size: 11,
-    font,
-    color: CREAM,
-  });
+  if (snapshot.schoolKey === "technology") {
+    page.drawText("100% online instructional model (proposed)", {
+      x: MARGIN,
+      y: PAGE_H - 210,
+      size: 11,
+      font,
+      color: CREAM,
+    });
+  }
   page.drawText(safe(EDUCATION_WATERMARK), {
     x: MARGIN,
     y: PAGE_H - 280,
@@ -304,14 +390,14 @@ export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<
     font: bold,
     color: GOLD,
   });
-  page.drawText("Not submitted to NJDOL, NJDOE, or ETPL. Not a Certificate of Approval.", {
+  page.drawText(safe(branding.coverDisclaimers[0] ?? ""), {
     x: MARGIN,
     y: PAGE_H - 310,
     size: 10,
     font,
     color: CREAM,
   });
-  page.drawText("Not Board of Cosmetology approval. Barbering and Cosmetology remain ON HOLD.", {
+  page.drawText(safe(branding.coverDisclaimers[1] ?? ""), {
     x: MARGIN,
     y: PAGE_H - 326,
     size: 10,
@@ -420,7 +506,7 @@ export async function renderPcsPackagePdf(snapshot: PcsExportSnapshot): Promise<
       });
       return;
     }
-    drawPageChrome(p, font, bold, i + 1, pageCount, versionLabel, unicodeFont);
+    drawPageChrome(p, font, bold, i + 1, pageCount, versionLabel, unicodeFont, branding.headerLine);
   });
 
   const bytes = await doc.save({ useObjectStreams: false });
@@ -471,14 +557,15 @@ function paragraphsFromText(text: string): Paragraph[] {
   });
 }
 
-export async function renderPcsPackageDocx(snapshot: PcsExportSnapshot): Promise<Buffer> {
+export async function renderPcsPackageDocx(snapshot: SchoolPackageRenderSnapshot): Promise<Buffer> {
+  const branding = brandingOf(snapshot);
   const versionLabel = `Version ${snapshot.versionNumber}`;
   const children: FileChild[] = [
     bodyPara("Imperial Foundation Community Development Center", { gold: true }),
-    bodyPara("IFCDC School of Technology", { heading: HeadingLevel.TITLE }),
-    bodyPara("NJ Private Career School - complete application package (100% online proposed)"),
+    bodyPara(branding.schoolName, { heading: HeadingLevel.TITLE }),
+    bodyPara(branding.coverSubtitle),
     bodyPara(EDUCATION_WATERMARK, { heading: HeadingLevel.HEADING_1, gold: true }),
-    bodyPara("Not submitted to NJDOL, NJDOE, or ETPL. Not a Certificate of Approval. Not Board of Cosmetology approval."),
+    bodyPara(branding.coverDisclaimers.join(" ")),
     bodyPara(
       `EIN ${snapshot.identity.ein} · NJ entity ${snapshot.identity.njEntityId} · formed ${snapshot.identity.formed}. No second corporation. BRC ${snapshot.identity.brc}. SAM ${snapshot.identity.sam}.`,
     ),
@@ -505,6 +592,9 @@ export async function renderPcsPackageDocx(snapshot: PcsExportSnapshot): Promise
     ...snapshot.supportingDocuments.map((row) => listItem(`${row.item} [${row.status}] ${row.statusLabel}`)),
     bodyPara("Outstanding regulatory requirements", { heading: HeadingLevel.HEADING_1 }),
     ...snapshot.outstandingRequirements.map((row) => listItem(`[ ] ${row.group}: ${row.text}`)),
+    ...(snapshot.hoursNote
+      ? [bodyPara("Clock-hour validation (PROPOSED)", { heading: HeadingLevel.HEADING_1 }), bodyPara(snapshot.hoursNote)]
+      : []),
     bodyPara("Plan field gaps (empty or Unknown)", { heading: HeadingLevel.HEADING_1 }),
     ...(snapshot.planGaps.length
       ? snapshot.planGaps.map((gap) => listItem(`${gap.number}. ${gap.label} - ${gap.reason}`))
@@ -521,6 +611,12 @@ export async function renderPcsPackageDocx(snapshot: PcsExportSnapshot): Promise
     bodyPara(
       `Readable: ${String(snapshot.auraReadiness.readable)}. Auto-submit: ${String(snapshot.auraReadiness.autoSubmit)}. Incomplete: ${snapshot.auraReadiness.incompleteCount}.`,
     ),
+    ...(snapshot.barbersAppNote
+      ? [
+          bodyPara("Barbers App supplemental educational resource", { heading: HeadingLevel.HEADING_1 }),
+          bodyPara(snapshot.barbersAppNote),
+        ]
+      : []),
   ];
 
   for (const section of snapshot.sections) {
@@ -572,7 +668,7 @@ export async function renderPcsPackageDocx(snapshot: PcsExportSnapshot): Promise
               new Paragraph({
                 border: { bottom: { style: BorderStyle.SINGLE, size: 12, color: "D4AF37", space: 8 } },
                 children: [
-                  goldRun("IFCDC  ·  School of Technology  ·  NJ PCS package  ·  ", 18),
+                  goldRun(`${branding.headerLine}  ·  `, 18),
                   goldRun(EDUCATION_WATERMARK, 18),
                 ],
               }),

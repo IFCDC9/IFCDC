@@ -6,7 +6,7 @@
 **Route:** `/hq/education` (Founder-only internal preview with HQ auth; flag stays off)  
 **School portals:** `/hq/education/schools/technology` · `/hq/education/schools/barbering` · `/hq/education/schools/cosmetology`  
 **Technology PCS workspace:** `/hq/education/schools/technology` → **PCS Application Package** (Founder save into `hq_edu_admin_plans.pcsPackage`). **Export Complete PCS Package** writes versioned PDF/DOCX only (`hq_edu_pcs_exports`). **100% online proposed.** Not submitted.  
-**Barbering / Cosmetology:** **ON HOLD** (hold banner only; no portal expansion).  
+**Barbering:** Board-pathway **proposed package export** (nine Founder-saved admin sections → versioned PDF/Word). Still **ON HOLD** for Board submission. Cosmetology export UI remains **ON HOLD**; engine accepts `schoolKey=cosmetology`.  
 **Legal identity:** Imperial Foundation Community Development Center, NJ Entity ID **0400724318**, formed **2015-02-13**, EIN **47-3125994**. No second corporation. No second EIN.  
 **Founder-verified:** NJ **2027 annual report filed 2026-12-02**. **BRC, certified standing, and SAM remain UNVERIFIED** (not implied by the annual report).
 
@@ -44,8 +44,10 @@ Freeze-safe: no new `@ifcdc/*` packages, microservices, or top-level folders.
 | UI | `client/src/pages/hq/EducationWorkforcePage.tsx` · `EducationSchoolAdminPage.tsx` |
 | School plan API | `GET/PUT /api/hq/education/schools/:schoolKey/plan` (Founder mutate) |
 | Plan table | `hq_edu_admin_plans` (existing education schema; Technology `pcsPackage` JSON) |
-| PCS export table | `hq_edu_pcs_exports` (versioned snapshots + file paths; never deletes prior versions) |
+| PCS export table | `hq_edu_pcs_exports` (Technology only; never deletes prior versions) |
+| Board package table | `hq_edu_school_package_exports` (`pathway=board_cosmetology`; Barbering versions independent of PCS) |
 | PCS export API | `POST /api/hq/education/schools/technology/pcs-package/export` · `GET .../pcs-package/exports` · `GET .../exports/:versionId/{pdf\|docx}` |
+| Barbering export API | `POST /api/hq/education/schools/barbering/package/export` · `GET .../package/exports/:versionId/{pdf\|docx}` |
 | RBAC | `hq.education` (operate) · Founder/owner only to save proposed plans |
 
 Reuse: `@ifcdc/auth` via HQ JWT, notifications (audit/held — no public enrollment mail), Grant Center read, HR/people links, finance categories, compliance module links, documents, intake **privacy-separated** (no medical/intake table joins), AURA org memory, Founder approvals.
@@ -70,7 +72,7 @@ Reuse: `@ifcdc/auth` via HQ JWT, notifications (audit/held — no public enrollm
 | Finance | Budget **categories**; no live tuition collection |
 | Compliance / Documents | Linked from UI; no filings |
 | Intake | Isolated; student SIS is not public intake and not medical |
-| Barbers App | **Read-only educational resource label**. Booking, payments, storefront **not modified** |
+| Barbers App | **Supplemental educational resource** linked from Barbering portal (`/app/barbershop`, `Apps/IFCDC-BARBERS-APP/`). Booking, payments, storefront **not modified** |
 | Payments / Stripe | **Not invoked** for tuition |
 | Render yaml | **Not modified** |
 
