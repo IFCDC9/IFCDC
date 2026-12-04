@@ -253,7 +253,7 @@ export async function buildBoardExportSnapshot(opts: {
   const supporting = buildBoardSupportingChecklist(pkg, outstanding, evidence);
   const grantResearchInput = await buildBoardGrantResearchInput(schoolKey, pkg);
   const auraReadiness = buildAuraBoardReadiness(outstanding, planGaps, supporting, schoolKey);
-  const hoursValidation = schoolKey === "barbering" ? validateBarberingHours(pkg) : null;
+  const hoursValidation = schoolKey === "barbering" ? validateBarberingHours(pkg) : undefined;
   const sections = ADMIN_PACKAGE_SECTIONS.map((section) => ({
     id: section.id,
     number: section.number,
