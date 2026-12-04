@@ -12,7 +12,7 @@ Founder button on `/hq/education/schools/technology` → **PCS Application Packa
 - Does **not** overwrite Founder plan JSON. Markdown fixtures are not used as export source.
 - Writes a **new** versioned snapshot + PDF + DOCX under `IFCDC_DATA_DIR/education-pcs-exports/{versionId}/` and `hq_edu_pcs_exports`. Prior versions are never deleted.
 - Every page/header: **PROPOSED — NOT APPROVED**. Cover, table of contents, supporting-document checklist, outstanding requirements (`11-outstanding-requirements.md` + empty/Unknown plan fields).
-- Authenticated HQ download (`Content-Disposition: attachment`). Unauth **401**. Non-founder mutate/download **403** when the module is reachable; Barbering/Cosmetology export **403** (ON HOLD).
+- Authenticated HQ download (`Content-Disposition: attachment`). Unauth **401**. Non-founder mutate/download **403** when the module is reachable; Barbering **PCS** export remains **403** (Board package uses `/package/export` instead). Cosmetology package UI remains ON HOLD.
 
 ## API
 

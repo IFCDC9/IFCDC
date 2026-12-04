@@ -272,12 +272,26 @@ export async function buildEducationFundingFramework() {
           return null;
         }
       })(),
+      barberingGrantResearchInput: await (async () => {
+        try {
+          const { getProposedAdminPlan } = await import("./educationAdminPlans");
+          const { buildBoardGrantResearchInput } = await import("./educationSchoolPackageExport");
+          const plan = await getProposedAdminPlan("barbering");
+          return await buildBoardGrantResearchInput("barbering", plan.domains);
+        } catch {
+          return null;
+        }
+      })(),
       proposedPlanningIsNotAnAward: true,
     };
   }
   const grantCenter = await readGrantCenterEducationRows();
   const { buildTechnologyPcsGrantResearchInput } = await import("./educationPcsExport");
+  const { getProposedAdminPlan } = await import("./educationAdminPlans");
+  const { buildBoardGrantResearchInput } = await import("./educationSchoolPackageExport");
   const pcsGrantResearchInput = await buildTechnologyPcsGrantResearchInput();
+  const barberingPlan = await getProposedAdminPlan("barbering");
+  const barberingGrantResearchInput = await buildBoardGrantResearchInput("barbering", barberingPlan.domains);
   const opportunities = [...PACKET_ROWS, ...grantCenter.rows];
   const assessments = opportunities.map((opp) => {
     const recovery = evaluateGrantAllowableCostRecovery({
@@ -331,6 +345,7 @@ export async function buildEducationFundingFramework() {
     neverAutoSubmit: true,
     schemaAwareGrantSelect: GRANT_CENTER_OPPORTUNITY_SQL,
     pcsGrantResearchInput,
+    barberingGrantResearchInput,
     proposedPlanningIsNotAnAward: true,
   };
 }

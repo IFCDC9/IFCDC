@@ -9,6 +9,7 @@ import {
 } from "./educationSisSecurity";
 import { getDb } from "../db";
 import { readAuraPcsReadinessFromHq } from "./educationPcsExport";
+import { readAuraBoardReadinessFromHq } from "./educationSchoolPackageExport";
 
 const SIS_LEAK_RE = /\bSYN-\d{3}\b|student_code|hq_edu_students|synthetic student/i;
 
@@ -108,6 +109,7 @@ export async function buildEducationAuraIntelligence(query = "education workforc
   const fakeAwards = funding.opportunities.filter((o) => o.awarded || o.received);
   const publicQuery = maySis || !SIS_LEAK_RE.test(query) ? query : "education workforce";
   const pcsReadiness = await readAuraPcsReadinessFromHq();
+  const boardReadiness = await readAuraBoardReadinessFromHq("barbering");
   return {
     watermark: EDUCATION_WATERMARK,
     productionReady: false,
@@ -126,6 +128,12 @@ export async function buildEducationAuraIntelligence(query = "education workforc
       ...pcsReadiness,
       autoSubmit: false,
       auraExecutiveTasksEnabled: false,
+    },
+    boardReadiness: {
+      ...boardReadiness,
+      autoSubmit: false,
+      auraExecutiveTasksEnabled: false,
+      pathway: "board_cosmetology",
     },
     gates: {
       officialTranscripts: gates.officialTranscripts,

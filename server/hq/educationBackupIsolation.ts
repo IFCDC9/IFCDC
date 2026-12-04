@@ -35,9 +35,10 @@ export const EDUCATION_BACKUP_TABLES = [
   "hq_edu_audit",
   "hq_edu_admin_plans",
   "hq_edu_pcs_exports",
+  "hq_edu_school_package_exports",
 ] as const;
 
-const OPTIONAL_BACKUP_TABLES = new Set(["hq_edu_pcs_exports"]);
+const OPTIONAL_BACKUP_TABLES = new Set(["hq_edu_pcs_exports", "hq_edu_school_package_exports"]);
 
 const BACKUP_NAME = /^edu-\d{4}-\d{2}-\d{2}T[\d-]+Z\.json$/;
 const IDENT = /^[a-z][a-z0-9_]*$/i;

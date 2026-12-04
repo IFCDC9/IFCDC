@@ -99,6 +99,20 @@ const EducationSchoolAdminPage: React.FC = () => {
       void qc.invalidateQueries({ queryKey: exportQueryKey });
     },
   });
+  const barbExportQueryKey = ["education-school-package-exports", schoolKey];
+  const barbExportsQuery = useQuery({
+    queryKey: barbExportQueryKey,
+    queryFn: () => educationApi.schoolPackageVersions(schoolKey),
+    enabled: valid && schoolKey === "barbering",
+    staleTime: 10_000,
+  });
+  const barbExportMut = useMutation({
+    mutationFn: () => educationApi.exportSchoolPackage(schoolKey),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: barbExportQueryKey });
+    },
+  });
+  const barbersApp = asRecord(data.barbersAppResource);
 
   const schoolName = String(data.schoolName ?? `IFCDC School of ${schoolKey}`);
   const title = valid ? schoolName : "Unknown proposed school";
@@ -347,6 +361,18 @@ const EducationSchoolAdminPage: React.FC = () => {
                     >
                       {saveMut.isPending ? "Saving…" : "Save proposed plan"}
                     </button>
+                    {schoolKey === "barbering" ? (
+                      <button
+                        type="button"
+                        className="hq-btn hq-btn-sm hq-btn-ghost"
+                        onClick={() => barbExportMut.mutate()}
+                        disabled={barbExportMut.isPending}
+                      >
+                        {barbExportMut.isPending
+                          ? "Exporting…"
+                          : "Export Complete Barbering School Package (PDF + Word)"}
+                      </button>
+                    ) : null}
                   </div>
                   {saveMut.isError ? (
                     <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>Save failed. Confirm Founder HQ session.</p>
@@ -356,6 +382,48 @@ const EducationSchoolAdminPage: React.FC = () => {
                   ) : null}
                   {asRecord(saveMut.data).error ? (
                     <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>{String(asRecord(saveMut.data).error)}</p>
+                  ) : null}
+                  {barbExportMut.isError ? (
+                    <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>Export failed. Founder HQ session required.</p>
+                  ) : null}
+                  {barbExportMut.isSuccess ? (
+                    <p style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>
+                      Version {String(asRecord(barbExportMut.data).versionNumber ?? "")} stored. PROPOSED — NOT APPROVED. Not submitted to the Board.
+                    </p>
+                  ) : null}
+                  {schoolKey === "barbering" &&
+                  Array.isArray(asRecord(barbExportsQuery.data).versions) &&
+                  (asRecord(barbExportsQuery.data).versions as unknown[]).length > 0 ? (
+                    <div style={{ marginTop: "0.85rem" }}>
+                      <p style={{ color: "var(--hq-text-muted)", fontSize: "0.8rem" }}>
+                        Barbering version history (independent of Technology PCS). Prior copies kept.
+                      </p>
+                      <ul style={{ margin: "0.35rem 0 0", paddingLeft: "1.1rem" }}>
+                        {(asRecord(barbExportsQuery.data).versions as Record<string, unknown>[]).map((v) => (
+                          <li key={String(v.versionId)} style={{ marginBottom: "0.35rem", fontSize: "0.85rem" }}>
+                            v{String(v.versionNumber)} · {String(v.createdAt)} · {String(v.watermark)}{" "}
+                            <button
+                              type="button"
+                              className="hq-btn hq-btn-sm hq-btn-ghost"
+                              onClick={() =>
+                                void educationApi.downloadSchoolPackageExport(schoolKey, String(v.versionId), "pdf")
+                              }
+                            >
+                              PDF
+                            </button>
+                            <button
+                              type="button"
+                              className="hq-btn hq-btn-sm hq-btn-ghost"
+                              onClick={() =>
+                                void educationApi.downloadSchoolPackageExport(schoolKey, String(v.versionId), "docx")
+                              }
+                            >
+                              Word
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   ) : null}
                 </HqPanel>
 
@@ -380,6 +448,26 @@ const EducationSchoolAdminPage: React.FC = () => {
                           </li>
                         ))}
                       </ul>
+                    </>
+                  ) : null}
+                  {schoolKey === "barbering" && barbersApp.product ? (
+                    <>
+                      <h3 style={{ color: "var(--hq-gold)", marginTop: "1rem" }}>Barbers App (supplemental resource)</h3>
+                      <p style={{ color: "var(--hq-text-muted)", fontSize: "0.85rem" }}>
+                        {String(barbersApp.label ?? "")} Booking, payments, and storefront remain untouched.
+                      </p>
+                      <p style={{ fontSize: "0.85rem" }}>
+                        <Link to={String(barbersApp.hqEmbedPath ?? "/app/barbershop")} style={{ color: "var(--hq-gold)" }}>
+                          Open IFCDC Barbers App
+                        </Link>
+                        {" · "}
+                        <Link to={String(barbersApp.softwareDivisionPath ?? "/hq/software")} style={{ color: "var(--hq-gold)" }}>
+                          Software Division
+                        </Link>
+                      </p>
+                      <p style={{ color: "var(--hq-text-muted)", fontSize: "0.75rem" }}>
+                        Workspace path: {String(barbersApp.workspacePath ?? "Apps/IFCDC-BARBERS-APP/")}
+                      </p>
                     </>
                   ) : null}
                 </HqPanel>

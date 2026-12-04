@@ -284,6 +284,24 @@ export async function ensureEducationTables(dbHandle?: Database): Promise<void> 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_edu_pcs_exports_version
       ON hq_edu_pcs_exports(school_slug, version_number);
 
+    CREATE TABLE IF NOT EXISTS hq_edu_school_package_exports (
+      id TEXT PRIMARY KEY,
+      school_slug TEXT NOT NULL,
+      pathway TEXT NOT NULL,
+      version_number INTEGER NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      pdf_path TEXT NOT NULL,
+      docx_path TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      created_by_role TEXT,
+      watermark TEXT NOT NULL,
+      submitted INTEGER NOT NULL DEFAULT 0,
+      approved INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_edu_school_pkg_exports_version
+      ON hq_edu_school_package_exports(school_slug, pathway, version_number);
+
     CREATE INDEX IF NOT EXISTS idx_edu_students_school ON hq_edu_students(school_id);
     CREATE INDEX IF NOT EXISTS idx_edu_enroll_student ON hq_edu_enrollments(student_id);
     CREATE INDEX IF NOT EXISTS idx_edu_attend_student ON hq_edu_attendance(student_id);

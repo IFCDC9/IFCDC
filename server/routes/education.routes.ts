@@ -41,18 +41,38 @@ import {
   type PcsExportFormat,
 } from "../hq/educationPcsExport";
 import { readAuraPcsReadinessFromHq } from "../hq/educationPcsExport";
+import {
+  exportBoardSchoolPackage,
+  listSchoolPackageExports,
+  readAuraBoardReadinessFromHq,
+  readSchoolPackageExportFile,
+} from "../hq/educationSchoolPackageExport";
+import type { EducationSchoolSlug } from "../hq/educationRegulatory";
 
 const router = Router();
 
-const FOUNDER_PREVIEW_GET_PATHS = new Set(["/dashboard", "/grants", "/aura", "/aura/pcs-readiness"]);
+const FOUNDER_PREVIEW_GET_PATHS = new Set([
+  "/dashboard",
+  "/grants",
+  "/aura",
+  "/aura/pcs-readiness",
+  "/aura/board-readiness",
+]);
 const SCHOOL_PORTAL_PATH = /^\/schools\/(technology|barbering|cosmetology)(\/plan)?$/;
 const PCS_EXPORT_GET = /^\/schools\/(technology|barbering|cosmetology)\/pcs-package\/exports(\/[^/]+\/(pdf|docx))?$/;
+const SCHOOL_PACKAGE_GET =
+  /^\/schools\/(technology|barbering|cosmetology)\/package\/exports(\/[^/]+\/(pdf|docx))?$/;
+const AURA_BOARD_GET = /^\/aura\/board-readiness$/;
 
 function isFounderPreviewAllowed(req: Request): boolean {
   if (!isEducationFounderPreviewActor(req.hqUser?.role)) return false;
   if (
     req.method === "GET" &&
-    (FOUNDER_PREVIEW_GET_PATHS.has(req.path) || SCHOOL_PORTAL_PATH.test(req.path) || PCS_EXPORT_GET.test(req.path))
+    (FOUNDER_PREVIEW_GET_PATHS.has(req.path) ||
+      SCHOOL_PORTAL_PATH.test(req.path) ||
+      PCS_EXPORT_GET.test(req.path) ||
+      SCHOOL_PACKAGE_GET.test(req.path) ||
+      AURA_BOARD_GET.test(req.path))
   ) {
     return true;
   }
@@ -60,6 +80,9 @@ function isFounderPreviewAllowed(req: Request): boolean {
     return true;
   }
   if (req.method === "POST" && /^\/schools\/(technology|barbering|cosmetology)\/pcs-package\/export$/.test(req.path)) {
+    return true;
+  }
+  if (req.method === "POST" && /^\/schools\/(technology|barbering|cosmetology)\/package\/export$/.test(req.path)) {
     return true;
   }
   return false;
@@ -195,9 +218,100 @@ router.get("/schools/:schoolKey/pcs-package/exports/:versionId/:format", require
   }
 });
 
+router.post("/schools/:schoolKey/package/export", requireFounderPlanMutation, async (req, res) => {
+  try {
+    const schoolKey = resolveEducationSchoolKey(req.params.schoolKey);
+    if (!schoolKey) {
+      return res.status(404).json({ error: "Unknown proposed school", code: "unknown_school" });
+    }
+    if (schoolKey === "technology") {
+      return res.status(403).json({
+        error: "Technology uses PCS package export, not the Board package route.",
+        code: "use_pcs_package_export",
+        watermark: "PROPOSED — NOT APPROVED",
+      });
+    }
+    if (schoolKey === "cosmetology") {
+      return res.status(403).json({
+        error: "Cosmetology package export UI remains ON HOLD. Engine accepts schoolKey=cosmetology.",
+        code: "board_export_cosmetology_hold",
+        watermark: "PROPOSED — NOT APPROVED",
+        engineAcceptsSchoolKey: true,
+        pathway: "board_cosmetology",
+      });
+    }
+    res.json(await exportBoardSchoolPackage(schoolKey, req.hqUser?.role ?? "founder"));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.get("/schools/:schoolKey/package/exports", requireFounderPlanMutation, async (req, res) => {
+  try {
+    const schoolKey = resolveEducationSchoolKey(req.params.schoolKey);
+    if (!schoolKey || schoolKey === "technology") {
+      return res.status(schoolKey === "technology" ? 403 : 404).json({
+        error: schoolKey === "technology" ? "Technology uses PCS package export." : "Unknown proposed school",
+        code: schoolKey === "technology" ? "use_pcs_package_export" : "unknown_school",
+        watermark: "PROPOSED — NOT APPROVED",
+      });
+    }
+    if (schoolKey === "cosmetology") {
+      return res.status(403).json({
+        error: "Cosmetology package export UI remains ON HOLD.",
+        code: "board_export_cosmetology_hold",
+        watermark: "PROPOSED — NOT APPROVED",
+      });
+    }
+    res.json(await listSchoolPackageExports(schoolKey));
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.get("/schools/:schoolKey/package/exports/:versionId/:format", requireFounderPlanMutation, async (req, res) => {
+  try {
+    const schoolKey = resolveEducationSchoolKey(req.params.schoolKey);
+    if (schoolKey !== "barbering") {
+      return res.status(403).json({
+        error: "Board package download is Barbering-only until Cosmetology export UI is enabled.",
+        code: "board_export_barbering_only",
+        watermark: "PROPOSED — NOT APPROVED",
+      });
+    }
+    const format = String(req.params.format ?? "").toLowerCase();
+    if (format !== "pdf" && format !== "docx") {
+      return res.status(400).json({ error: "format must be pdf or docx" });
+    }
+    const file = await readSchoolPackageExportFile(schoolKey, String(req.params.versionId), format as "pdf" | "docx");
+    if (!file) return res.status(404).json({ error: "Export version not found", code: "school_package_export_missing" });
+    res.setHeader("Content-Type", file.mime);
+    res.setHeader("Content-Disposition", `attachment; filename="${file.filename}"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.send(file.body);
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
 router.get("/aura/pcs-readiness", async (_req, res) => {
   try {
     res.json(await readAuraPcsReadinessFromHq());
+  } catch (error) {
+    mapEducationError(res, error);
+  }
+});
+
+router.get("/aura/board-readiness", async (req, res) => {
+  try {
+    const schoolKey = resolveEducationSchoolKey(String(req.query.school ?? "barbering")) ?? "barbering";
+    if (schoolKey === "technology") {
+      return res.status(400).json({
+        error: "Board readiness is not the PCS pathway. Use /aura/pcs-readiness.",
+        code: "use_pcs_readiness",
+      });
+    }
+    res.json(await readAuraBoardReadinessFromHq(schoolKey as EducationSchoolSlug));
   } catch (error) {
     mapEducationError(res, error);
   }

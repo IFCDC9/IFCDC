@@ -142,8 +142,10 @@ export function pcsWorkspacePayload(schoolKey: string, savedPackage: unknown) {
     liveTuition: false,
     instructionalModel: enabled ? "100_percent_online_proposed" : null,
     hold:
-      schoolKey === "barbering" || schoolKey === "cosmetology"
-        ? "ON HOLD — Founder directed no expansion of Barbering or Cosmetology portals except this banner. NJ Board of Cosmetology pathway is separate from Technology PCS."
+      schoolKey === "barbering"
+        ? "ON HOLD for Board submission — not a school license. Founder may export the proposed administrative package. Pathway is N.J.A.C. 13:28 Board of Cosmetology and Hairstyling, not NJDOL TEU/PCS."
+        : schoolKey === "cosmetology"
+          ? "ON HOLD — Cosmetology package export UI is not enabled. The shared exporter accepts schoolKey=cosmetology (pathway board_cosmetology). Not submitted."
         : null,
     sections: enabled ? PCS_PACKAGE_SECTIONS.map((s) => ({ id: s.id, number: s.number, label: s.label })) : [],
     package: enabled ? mergePcsPackage(savedPackage, undefined) : emptyPackage(),

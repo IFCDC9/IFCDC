@@ -103,7 +103,7 @@ export const BOARD_COSMO_REGULATOR = {
     "School bond; bulletin; certificate of incorporation or partnership; personnel data; floor plan; one-year supervising teacher contract; hour-by-hour course breakdown; sample enrollment agreement; sample certificate of completion; sample advertisements; certified-audited financial data; licensing fee (13:28-6.2(b)).",
   njconsumeraffairsBoardIndex: "https://www.njconsumeraffairs.gov/cos",
   njconsumeraffairsNote:
-    "Board landing page returned a browser check during this session; application PDF and N.J.A.C. 13:28 (LII) were used as official texts.",
+    "Board home fetched 2026-12-04 at https://dca.njoag.gov/cos/ (njconsumeraffairs.gov/cos redirects). School-license procedure N.J.A.C. 13:28-6.2 and 900-hour curriculum N.J.A.C. 13:28-6.29B (LII). Not Board approval.",
   submitted: false,
   pcsDoesNotCover: true,
 };
