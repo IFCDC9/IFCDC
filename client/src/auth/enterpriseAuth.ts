@@ -23,6 +23,7 @@ export type Permission =
   | "hq.education.compliance"
   | "hq.education.student_records"
   | "hq.education.approve"
+  | "hq.marketing"
   | "app.barbers" | "app.music" | "app.radio" | "app.tapis"
   | "app.inclusive" | "app.swiftware" | "app.cryptocoin";
 
@@ -67,6 +68,7 @@ export const ROUTE_PERMISSIONS: Record<string, Permission> = {
   "/hq/intake": "hq.intake",
   "/hq/intellectual-property": "hq.ip",
   "/hq/education": "hq.education",
+  "/hq/marketing/seo": "hq.marketing",
   "/hq/donations": "hq.donations",
   "/hq/programs": "hq.programs",
   "/hq/clients": "hq.clients",

@@ -443,6 +443,30 @@ button.hq-kpi-card--link { border-radius: var(--hq-radius); padding: 1.1rem 1.25
 .hq-btn-ghost { background: transparent; border: 1px solid rgba(255,255,255,0.08); color: var(--hq-text-muted); }
 .hq-btn-ghost:hover { border-color: var(--hq-gold-border); color: var(--hq-gold); }
 
+.hq-marketing-seo-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 1rem;
+  align-items: center;
+}
+@media (max-width: 768px) {
+  .hq-marketing-seo-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .hq-marketing-seo-toolbar select,
+  .hq-marketing-seo-toolbar .hq-btn {
+    width: 100%;
+    justify-content: center;
+  }
+}
+@media (min-width: 769px) {
+  .hq-marketing-seo-toolbar {
+    flex-direction: row;
+  }
+}
+
 @media (max-width: 768px) {
   .hq-module-grid { grid-template-columns: repeat(2, 1fr); }
   .hq-command-trigger .hq-command-kbd { display: none; }

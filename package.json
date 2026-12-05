@@ -26,6 +26,7 @@
     "test:hq-education-workforce-center": "node --import tsx --test --test-concurrency=1 script/hq-education-workforce-center.test.ts",
     "test:hq-education-pcs-package-export": "node --import tsx --test --test-concurrency=1 script/hq-education-pcs-package-export.test.ts",
     "test:hq-education-barbering-package-export": "node --import tsx --test --test-concurrency=1 script/hq-education-barbering-package-export.test.ts",
+    "test:hq-marketing-seo": "node --import tsx --test --test-concurrency=1 script/hq-marketing-seo-command-center.test.ts",
     "test:aura-executive-tasks": "node --import tsx --test --test-concurrency=1 script/hq-aura-executive-task-engine.test.ts",
     "build:client": "vite build",
     "people:readiness": "node script/people-phase3-readiness.mjs",

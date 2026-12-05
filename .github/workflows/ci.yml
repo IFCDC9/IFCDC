@@ -55,6 +55,9 @@ jobs:
       - name: HQ Education & Workforce Center
         run: node --import tsx --test --test-concurrency=1 script/hq-education-workforce-center.test.ts script/hq-education-pcs-package-export.test.ts script/hq-education-barbering-package-export.test.ts
 
+      - name: HQ Marketing SEO Command Center
+        run: npm run test:hq-marketing-seo
+
       - name: Run Tests
         run: npm test
 
