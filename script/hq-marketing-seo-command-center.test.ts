@@ -46,6 +46,7 @@ const {
   attemptAuthenticatedSync,
   buildAuraSeoRecommendations,
   getMarketingSeoDashboard,
+  listKeywords,
   markAccountRegistered,
   monitoringTick,
   probePublicDiscovery,
@@ -60,8 +61,11 @@ app.use("/api/hq/marketing/seo", router);
 const server = app.listen(0, "127.0.0.1");
 await new Promise<void>((resolve) => server.once("listening", resolve));
 const base = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/api/hq/marketing/seo`;
-const founder = jwt.sign({ id: "owner", role: "owner", email: "service@ifcdc.org" }, JWT_SECRET);
+const founderOwner = jwt.sign({ id: "owner", role: "owner", email: "service@ifcdc.org" }, JWT_SECRET);
+const founder = jwt.sign({ id: "founder", role: "founder", email: "founder@ifcdc.org" }, JWT_SECRET);
 const finance = jwt.sign({ id: "fin", role: "finance", email: "finance@example.test" }, JWT_SECRET);
+const executive = jwt.sign({ id: "exec", role: "executive", email: "exec@example.test" }, JWT_SECRET);
+const barber = jwt.sign({ id: "barber1", role: "barber", email: "barber@example.test" }, JWT_SECRET);
 
 async function http(pathName: string, opts: { method?: string; token?: string; body?: unknown } = {}) {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -136,18 +140,29 @@ test("unauthenticated HTTP is 401", async () => {
   assert.equal(dash.status, 401);
 });
 
-test("flag off: Founder preview dashboard; finance denied; connections disconnected", async () => {
+test("flag off: Founder preview dashboard; other roles denied; connections disconnected", async () => {
   process.env.HQ_MARKETING_SEO_ENABLED = "";
   assert.equal(hasPermission("founder", "hq.marketing"), true);
+  assert.equal(hasPermission("owner", "hq.marketing"), true);
   assert.equal(hasPermission("finance", "hq.marketing"), false);
+  assert.equal(hasPermission("executive", "hq.marketing"), false);
   assert.equal(canAccessModule("finance", "marketing"), false);
+  assert.equal(canAccessModule("executive", "marketing"), false);
   assert.equal(canAccessRoute("barber", "/hq/marketing/seo"), false);
   assert.equal(canAccessRoute("founder", "/hq/marketing/seo"), true);
+  assert.equal(canAccessRoute("owner", "/hq/marketing/seo"), true);
 
   const financeDash = await http("/dashboard", { token: finance });
-  assert.ok(financeDash.status === 403 || financeDash.status === 404);
+  assert.equal(financeDash.status, 403);
+  const executiveDash = await http("/dashboard", { token: executive });
+  assert.equal(executiveDash.status, 403);
+  const barberDash = await http("/dashboard", { token: barber });
+  assert.ok(barberDash.status === 403 || barberDash.status === 401);
 
-  const founderDash = await http("/dashboard", { token: founder });
+  const founderRoleDash = await http("/dashboard", { token: founder });
+  assert.equal(founderRoleDash.status, 200);
+
+  const founderDash = await http("/dashboard", { token: founderOwner });
   assert.equal(founderDash.status, 200);
   assert.equal(founderDash.json.enabled, false);
   assert.equal(founderDash.json.founderPreview, true);
@@ -202,6 +217,61 @@ test("authenticated sync HTTP 200 with env material sets verified; non-200 does 
   });
   assert.equal(ok.verified, true);
   assert.equal(ok.officialApiHttpStatus, 200);
+  process.env.GA4_PROPERTY_ID = "properties/000000000";
+  process.env.GA4_CLIENT_ID = "ga4-client-id";
+  process.env.GA4_CLIENT_SECRET = "ga4-not-a-real-secret";
+  process.env.GA4_REFRESH_TOKEN = "ga4-refresh";
+  const ga4Denied = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: async () => new Response("no", { status: 403 }),
+  });
+  assert.equal(ga4Denied.verified, false);
+  const ga4Ok = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: async () => new Response("{}", { status: 200 }),
+  });
+  assert.equal(ga4Ok.verified, true);
+  assert.equal(ga4Ok.officialApiHttpStatus, 200);
+  delete process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_ID;
+  delete process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET;
+  delete process.env.GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN;
+  delete process.env.GA4_PROPERTY_ID;
+  delete process.env.GA4_CLIENT_ID;
+  delete process.env.GA4_CLIENT_SECRET;
+  delete process.env.GA4_REFRESH_TOKEN;
+});
+
+test("tenant isolation: barbers keyword rows do not leak into education", async () => {
+  process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_ID = "test-client-id";
+  process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET = "test-not-a-real-secret";
+  process.env.GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN = "test-refresh";
+  const barbersSync = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: async () => new Response("{}", { status: 200 }),
+  });
+  assert.equal(barbersSync.verified, true);
+  const barbers = await listKeywords("barbers");
+  assert.equal(Array.isArray(barbers), true);
+  assert.ok(barbers.some((row) => row.query === "IFCDC Barbers"));
+  assert.equal(barbers.some((row) => /education/i.test(row.query)), false);
+
+  const education = await listKeywords("education");
+  assert.equal(Array.isArray(education), true);
+  assert.equal(education.some((row) => row.query === "IFCDC Barbers"), false);
+  assert.ok(education.every((row) => row.source === "not_connected"));
+  assert.ok(education.some((row) => row.query === "IFCDC Education"));
+
+  const educationDash = await getMarketingSeoDashboard({ productKey: "education", role: "founder" });
+  const educationQueries = (educationDash.keywords as Array<{ query: string }>).map((row) => row.query);
+  assert.equal(educationQueries.includes("IFCDC Barbers"), false);
+  assert.equal(educationDash.connections.gsc.flags.authenticatedSynchronizationVerified, false);
+
+  const barbersDash = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
+  assert.equal(barbersDash.connections.gsc.flags.authenticatedSynchronizationVerified, true);
+  assert.ok((barbersDash.keywords as Array<{ query: string }>).some((row) => row.query === "IFCDC Barbers"));
   delete process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_ID;
   delete process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET;
   delete process.env.GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN;
@@ -240,8 +310,14 @@ test("AURA recommendations read stored data and never auto-publish", () => {
 });
 
 test("Founder sitemap submit with indexing flag off does not call Google", async () => {
+  const denied = await http("/sitemaps/submit", {
+    token: finance,
+    method: "POST",
+    body: { productKey: "barbers", loc: "https://ifcdc.org/", confirm: true },
+  });
+  assert.equal(denied.status, 403);
   const submit = await http("/sitemaps/submit", {
-    token: founder,
+    token: founderOwner,
     method: "POST",
     body: { productKey: "barbers", loc: "https://ifcdc.org/", confirm: true },
   });
@@ -260,6 +336,11 @@ test("route, flag, env names, and render.yaml stay freeze-safe", () => {
   assert.match(page, /Public Discovery Connected/);
   assert.match(page, /Authenticated Synchronization Verified/);
   assert.match(page, /HQ_MARKETING_SEO_ENABLED remains false/);
+  assert.match(page, /hq-marketing-seo-toolbar/);
+  const css = readFileSync(fileURLToPath(new URL("../client/src/styles/hq.css", import.meta.url)), "utf8");
+  assert.match(css, /hq-marketing-seo-toolbar/);
+  assert.match(css, /@media \(max-width: 768px\) \{[\s\S]*hq-marketing-seo-toolbar/);
+  assert.match(css, /@media \(min-width: 769px\) \{[\s\S]*hq-marketing-seo-toolbar/);
   const renderYaml = readFileSync(fileURLToPath(new URL("../render.yaml", import.meta.url)), "utf8");
   assert.equal(renderYaml.includes("HQ_MARKETING_SEO_ENABLED"), false);
   assert.match(renderYaml, /AURA_EXECUTIVE_TASKS_ENABLED/);

@@ -44,10 +44,19 @@ Do not claim verified without that HTTP 200.
 | Apple App Store analytics | **UNVERIFIED** official **free** API. Read-only placeholder. App Store Connect requires paid Developer Program. |
 | Google Play Developer API | Official API exists for Play Console; **not called**. Placeholder until HTTP 200. |
 
-OAuth env names (never commit values):
+OAuth / service-account setup (env names only — never commit values):
 
-- `GOOGLE_SEARCH_CONSOLE_CLIENT_ID` / `_CLIENT_SECRET` / `_REFRESH_TOKEN` / `_SITE_URL` / `_SERVICE_ACCOUNT_JSON`
+- `GOOGLE_SEARCH_CONSOLE_CLIENT_ID` / `GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET` / `GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN` / `GOOGLE_SEARCH_CONSOLE_SITE_URL`
+- `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` (JSON string or path; HQ never writes this to git)
 - `GA4_PROPERTY_ID` / `GA4_CLIENT_ID` / `GA4_CLIENT_SECRET` / `GA4_REFRESH_TOKEN`
+
+Connection requirements:
+
+1. Founder already owns the Search Console property and GA4 property. Do **not** create Google Cloud billing or spend for this HQ module.
+2. Enable Search Console API and Analytics Data API on that existing project.
+3. OAuth installed-app/web client: store client id, secret, and refresh token in HQ env. Service-account alternative for GSC: `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON`.
+4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200** with that material. HTTP 401/403, missing env, or public `ifcdc.org` 200 is not verified.
+5. `HQ_MARKETING_SEO_ENABLED` defaults **false**. Preview is Founder/owner only.
 
 Do **not** create Google Cloud billing for this module. Use properties the Founder already owns.
 

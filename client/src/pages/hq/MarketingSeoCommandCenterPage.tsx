@@ -145,7 +145,7 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
             <KpiCard label="App store APIs" value="UNVERIFIED" icon={Smartphone} />
           </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", marginBottom: "1rem" }}>
+          <div className="hq-marketing-seo-toolbar">
             <label style={{ color: "var(--hq-gold)", fontSize: "0.85rem" }}>
               Tenant
               <select

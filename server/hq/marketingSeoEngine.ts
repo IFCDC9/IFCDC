@@ -62,6 +62,37 @@ const LOCAL_MARKETS = [
   { market: "United States (national brand query)", status: "objective", source: "Founder directive" },
 ];
 
+export type MarketingKeywordRow = {
+  query: string;
+  position: string;
+  clicks: string;
+  impressions: string;
+  source: string;
+};
+
+export type MarketingSitemapRow = {
+  loc: string;
+  label: string;
+  last_submit_at: string | null;
+  last_submit_status: string;
+};
+
+function asRowArray<T>(value: T[] | T | undefined | null): T[] {
+  if (Array.isArray(value)) return value;
+  if (value == null) return [];
+  return [value];
+}
+
+function brandKeywordPlaceholders(productKey: MarketingProductKey, source: "not_connected" | "gsc_empty"): MarketingKeywordRow[] {
+  return BRAND_KEYWORDS[productKey].map((query) => ({
+    query,
+    position: "Unknown",
+    clicks: "Unknown",
+    impressions: "Unknown",
+    source,
+  }));
+}
+
 export function envConfigured(name: string): boolean {
   const v = process.env[name];
   return typeof v === "string" && v.trim().length > 0;
@@ -389,43 +420,32 @@ async function persistUnknownKeywordsUntilMetrics(productKey: MarketingProductKe
   }
 }
 
-export async function listKeywords(productKey: MarketingProductKey) {
+export async function listKeywords(productKey: MarketingProductKey): Promise<MarketingKeywordRow[]> {
   const db = await getDb();
   const gsc = await getConnection(productKey, "gsc");
   if (!gsc.flags.authenticatedSynchronizationVerified) {
-    return BRAND_KEYWORDS[productKey].map((query) => ({
-      query,
-      position: "Unknown",
-      clicks: "Unknown",
-      impressions: "Unknown",
-      source: "not_connected",
-    }));
+    return brandKeywordPlaceholders(productKey, "not_connected");
   }
-  const rows = await db.all<{
-    query: string;
-    position: string;
-    clicks: string;
-    impressions: string;
-    source: string;
-  }>("SELECT query, position, clicks, impressions, source FROM hq_marketing_seo_keywords WHERE product_key = ?", productKey);
-  if (!rows.length) {
-    return BRAND_KEYWORDS[productKey].map((query) => ({
-      query,
-      position: "Unknown",
-      clicks: "Unknown",
-      impressions: "Unknown",
-      source: "gsc_empty",
-    }));
+  const rows = asRowArray(
+    await db.all<MarketingKeywordRow[]>(
+      "SELECT query, position, clicks, impressions, source FROM hq_marketing_seo_keywords WHERE product_key = ?",
+      productKey,
+    ),
+  );
+  if (rows.length === 0) {
+    return brandKeywordPlaceholders(productKey, "gsc_empty");
   }
   return rows;
 }
 
-export async function listSitemaps(productKey: MarketingProductKey) {
+export async function listSitemaps(productKey: MarketingProductKey): Promise<MarketingSitemapRow[]> {
   await seedSitemaps(productKey);
   const db = await getDb();
-  return db.all<{ loc: string; label: string; last_submit_at: string | null; last_submit_status: string }>(
-    "SELECT loc, label, last_submit_at, last_submit_status FROM hq_marketing_seo_sitemaps WHERE product_key = ?",
-    productKey,
+  return asRowArray(
+    await db.all<MarketingSitemapRow[]>(
+      "SELECT loc, label, last_submit_at, last_submit_status FROM hq_marketing_seo_sitemaps WHERE product_key = ?",
+      productKey,
+    ),
   );
 }
 
@@ -471,7 +491,7 @@ export async function founderSubmitSitemap(opts: {
 export function buildAuraSeoRecommendations(input: {
   productKey: MarketingProductKey;
   gscVerified: boolean;
-  keywords: { query: string; position: string }[];
+  keywords: Array<Pick<MarketingKeywordRow, "query" | "position">>;
 }) {
   const recs = [
     `Do not auto-publish. Keep ${input.productKey} brand query "${BRAND_KEYWORDS[input.productKey][0]}" as the primary organic objective.`,
@@ -535,8 +555,8 @@ export async function getMarketingSeoDashboard(opts: { productKey?: string; role
   const ga4 = await getConnection(productKey, "ga4");
   const apple = await getConnection(productKey, "apple_app_store");
   const play = await getConnection(productKey, "google_play");
-  const keywords = await listKeywords(productKey);
-  const sitemaps = await listSitemaps(productKey);
+  const keywords: MarketingKeywordRow[] = await listKeywords(productKey);
+  const sitemaps: MarketingSitemapRow[] = await listSitemaps(productKey);
   const recs = buildAuraSeoRecommendations({
     productKey,
     gscVerified: gsc.flags.authenticatedSynchronizationVerified,
