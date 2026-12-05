@@ -139,6 +139,7 @@ export type Permission =
   | "hq.education.compliance"
   | "hq.education.student_records"
   | "hq.education.approve"
+  | "hq.marketing"
   | "app.barbers"
   | "app.music"
   | "app.radio"
@@ -155,6 +156,7 @@ export const ROLE_PERMISSIONS: Record<EnterpriseRole, Permission[]> = {
     "hq.intake", "hq.intake.department", "hq.intake.clinical", "hq.intake.medical", "hq.ip",
     "hq.education", "hq.education.admin", "hq.education.faculty", "hq.education.admissions",
     "hq.education.finance", "hq.education.compliance", "hq.education.student_records", "hq.education.approve",
+    "hq.marketing",
     "app.barbers", "app.music", "app.radio", "app.tapis", "app.inclusive", "app.swiftware", "app.cryptocoin",
   ],
   executive: [
@@ -256,6 +258,7 @@ export const HQ_MODULE_PERMISSIONS: Record<string, EnterpriseRole[]> = {
   intake_medical: ["founder", "billing"],
   intake: ["founder", "intake_coordinator", "department_staff", "clinical_referral_staff", "billing"],
   education: ["founder", "executive", "administrator", "hr", "finance", "program_director"],
+  marketing: ["founder"],
 };
 
 /** Route path → required permission */
@@ -290,6 +293,7 @@ export const ROUTE_PERMISSIONS: Record<string, Permission> = {
   "/hq/detroit": "hq.programs",
   "/hq/intellectual-property": "hq.ip",
   "/hq/education": "hq.education",
+  "/hq/marketing/seo": "hq.marketing",
   "/hq/clients": "hq.clients",
   "/hq/housing": "hq.programs",
   "/hq/scholarships": "hq.programs",
