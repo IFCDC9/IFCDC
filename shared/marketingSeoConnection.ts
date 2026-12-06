@@ -40,11 +40,16 @@ export const AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX =
 export const AURA_MARKETING_WIF_PROVIDER_RESOURCE =
   `projects/${AURA_MARKETING_GCP_PROJECT_NUMBER}/${AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX}`;
 
-/** Official Google STS / IAM Credentials hosts. HTTPS only. Exact hostname match. */
+/** Official Google API hosts. HTTPS, default port 443, exact hostname, expected paths. */
 export const GOOGLE_STS_ALLOWED_HOST = "sts.googleapis.com";
 export const GOOGLE_IAM_CREDENTIALS_ALLOWED_HOST = "iamcredentials.googleapis.com";
+export const GOOGLE_SEARCHCONSOLE_ALLOWED_HOST = "searchconsole.googleapis.com";
+export const GOOGLE_ANALYTICS_DATA_ALLOWED_HOST = "analyticsdata.googleapis.com";
+export const GOOGLE_OAUTH2_ALLOWED_HOST = "oauth2.googleapis.com";
 
 export const GOOGLE_STS_TOKEN_URL = "https://sts.googleapis.com/v1/token";
+export const GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
+export const GOOGLE_SEARCHCONSOLE_SITES_URL = "https://searchconsole.googleapis.com/webmasters/v3/sites";
 
 /** Render managed OIDC issuer template (official Render docs). */
 export const RENDER_OIDC_ISSUER_TEMPLATE = "https://oidc.render.com/{WORKSPACE_ID}";
@@ -77,6 +82,8 @@ function parseHttpsUrl(raw: string): URL | null {
     const u = new URL(String(raw || "").trim());
     if (u.protocol !== "https:") return null;
     if (u.username || u.password) return null;
+    if (u.port && u.port !== "443") return null;
+    if (u.hash) return null;
     return u;
   } catch {
     return null;
@@ -87,16 +94,56 @@ function hostnameIsExact(url: URL, allowedHost: string): boolean {
   return url.hostname === allowedHost;
 }
 
-/** Reject spoofed STS hosts. Exact hostname sts.googleapis.com, https only. */
-export function isOfficialGoogleStsHttpsUrl(raw: string): boolean {
+function officialGoogleHttpsUrl(raw: string, allowedHost: string, pathOk: (pathname: string) => boolean): boolean {
   const u = parseHttpsUrl(raw);
-  return Boolean(u && hostnameIsExact(u, GOOGLE_STS_ALLOWED_HOST));
+  if (!u || !hostnameIsExact(u, allowedHost)) return false;
+  return pathOk(u.pathname);
 }
 
-/** Reject spoofed IAM Credentials hosts. Exact hostname iamcredentials.googleapis.com, https only. */
+/** Reject spoofed STS hosts. Exact hostname sts.googleapis.com, https, default 443, path /v1/token. */
+export function isOfficialGoogleStsHttpsUrl(raw: string): boolean {
+  return officialGoogleHttpsUrl(raw, GOOGLE_STS_ALLOWED_HOST, (pathname) => pathname === "/v1/token");
+}
+
+/** Reject spoofed IAM Credentials hosts. HTTPS, default 443, generateAccessToken path. */
 export function isOfficialGoogleIamCredentialsHttpsUrl(raw: string): boolean {
-  const u = parseHttpsUrl(raw);
-  return Boolean(u && hostnameIsExact(u, GOOGLE_IAM_CREDENTIALS_ALLOWED_HOST));
+  return officialGoogleHttpsUrl(raw, GOOGLE_IAM_CREDENTIALS_ALLOWED_HOST, (pathname) =>
+    /^\/v1\/projects\/-\/serviceAccounts\/[^/]+:generateAccessToken$/.test(pathname),
+  );
+}
+
+/** Official Search Console sites list or searchAnalytics/query. */
+export function isOfficialGoogleSearchConsoleHttpsUrl(raw: string): boolean {
+  return officialGoogleHttpsUrl(raw, GOOGLE_SEARCHCONSOLE_ALLOWED_HOST, (pathname) => {
+    if (pathname === "/webmasters/v3/sites") return true;
+    return /^\/webmasters\/v3\/sites\/.+\/searchAnalytics\/query$/.test(pathname);
+  });
+}
+
+/** Official GA4 Data API metadata or runReport. */
+export function isOfficialGoogleAnalyticsDataHttpsUrl(raw: string): boolean {
+  return officialGoogleHttpsUrl(raw, GOOGLE_ANALYTICS_DATA_ALLOWED_HOST, (pathname) => {
+    return (
+      /^\/v1beta\/properties\/[^/]+\/metadata$/.test(pathname) ||
+      /^\/v1beta\/properties\/[^/]+:runReport$/.test(pathname)
+    );
+  });
+}
+
+export function isOfficialGoogleOAuthTokenHttpsUrl(raw: string): boolean {
+  return officialGoogleHttpsUrl(raw, GOOGLE_OAUTH2_ALLOWED_HOST, (pathname) => pathname === "/token");
+}
+
+export function officialGscSearchAnalyticsQueryUrl(siteUrl: string): string {
+  return `${GOOGLE_SEARCHCONSOLE_SITES_URL}/${encodeURIComponent(siteUrl)}/searchAnalytics/query`;
+}
+
+export function officialGa4MetadataUrl(propertyId: string): string {
+  return `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}/metadata`;
+}
+
+export function officialGa4RunReportUrl(propertyId: string): string {
+  return `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`;
 }
 
 export function auraMarketingImpersonationUrl(
@@ -190,12 +237,37 @@ export const PRODUCT_GSC_PROPERTY_HOSTS: Record<MarketingProductKey, string[]> =
   ifcdc_org: [],
 };
 
+export type GscRowAttribution = {
+  gscScope: "search_console_property";
+  gscPropertyHost: string | null;
+  departmentSpecific: false;
+  label: string;
+};
+
+export function gscRowAttribution(productKey: MarketingProductKey): GscRowAttribution {
+  const host = PRODUCT_GSC_PROPERTY_HOSTS[productKey][0] ?? null;
+  if (productKey === "barbers" && host) {
+    return {
+      gscScope: "search_console_property",
+      gscPropertyHost: host,
+      departmentSpecific: false,
+      label: `Search Console property-level (${host}) · barbers product only`,
+    };
+  }
+  return {
+    gscScope: "search_console_property",
+    gscPropertyHost: null,
+    departmentSpecific: false,
+    label: "No dedicated Search Console property. Domain-wide GSC is not department performance.",
+  };
+}
+
 export const GOOGLE_API_INVESTIGATION = {
   searchConsole: {
     officialApi: true,
     freeOwnerProperty: true,
     docs: "https://developers.google.com/webmaster-tools",
-    note: "Owner Search Console API. Authenticated Synchronization Verified requires HTTP 200 with OAuth, WIF, or service-account auth AND exact property match. Do not create Google Cloud billing.",
+    note: "Owner Search Console API. Keyword metrics are verified only after official searchanalytics/query HTTP 200 for sc-domain:ifcdcbarbersapp.com. Sites list 200 alone is not keyword verification. Do not create Google Cloud billing.",
   },
   analyticsData: {
     officialApi: true,

@@ -106,11 +106,12 @@ Render writes `GOOGLE_APPLICATION_CREDENTIALS` when WIF env is present. Do not s
 
 No `webmasters` (write), `analytics` (full), Indexing API.
 
-**Verified** only when official HTTP **200** **and** exact property match:
+**Verified keyword metrics** only when official Search Console **searchanalytics/query** returns HTTP **200** for `sc-domain:ifcdcbarbersapp.com` (Barbers only). Sites list 200 is **not** keyword verification.
 
-- GSC site list includes `sc-domain:ifcdcbarbersapp.com` for product **barbers**.
-- GA4 metadata name matches `567621292` for product **barbers** via `GA4_PROPERTY_ID_BARBERS`.
-- Education / Beauty / ifcdc.org **do not** inherit this GA4 id.
+- Empty Search Analytics 200 stores `gsc_empty` Unknown rows — no fake rankings/clicks.
+- Keyword/GA4 rows older than 48h are flagged stale; mapping change is unverified.
+- Education / Beauty / ifcdc.org **do not** inherit Barbers Search Analytics queries or GA4 `567621292`.
+- Credential exchange (STS / IAM Credentials / OAuth token) is HTTPS, default 443, expected paths only, and **rejects 3xx** (`redirect: "error"`; no follow).
 
 SA must already be Restricted on GSC `sc-domain:ifcdcbarbersapp.com` and Viewer on GA4 `567621292`.
 
@@ -126,7 +127,8 @@ SA must already be Restricted on GSC `sc-domain:ifcdcbarbersapp.com` and Viewer 
 - Exact service identity (`ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com`)
 - Exact WIF resource `projects/959424837728/locations/global/workloadIdentityPools/ifcdc-aura-render/providers/ifcdc-hq`; wrong project number / provider id fails closed
 - Readonly scopes only
-- HTTP 200 + exact GSC `sc-domain:ifcdcbarbersapp.com` (URL-prefix form does not match) and GA4 `567621292` for barbers
+- Search Analytics `searchanalytics/query` HTTP 200 for `sc-domain:ifcdcbarbersapp.com` (sites list 200 is not keyword verification); GA4 `567621292` for barbers
+- Credential-exchange 3xx rejected; spoofed STS/IAM/Search Console/Analytics Data hosts rejected before token send
 - Mock WIF/STS **200 vs 401** (401 stays unverified)
 - Negative tests: spoofed STS/IAM endpoints, wrong project number, altered provider id, wrong SA email, wrong GSC property
 

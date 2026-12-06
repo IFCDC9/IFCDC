@@ -209,11 +209,11 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
           )}
 
           {tab === "keywords" && (
-            <HqPanel title="Keyword ranking" subtitle="Unknown until GSC Authenticated Synchronization Verified">
+            <HqPanel title="Keyword ranking" subtitle="Verified only after official Search Analytics HTTP 200 on sc-domain:ifcdcbarbersapp.com">
               <div style={{ overflowX: "auto" }}>
                 <table className="hq-table" style={{ width: "100%", color: "var(--hq-text)" }}>
                   <thead>
-                    <tr><th>Query</th><th>Position</th><th>Clicks</th><th>Impressions</th><th>Source</th></tr>
+                    <tr><th>Query</th><th>Position</th><th>Clicks</th><th>Impressions</th><th>CTR</th><th>Source</th><th>Stale</th></tr>
                   </thead>
                   <tbody>
                     {keywords.map((k) => (
@@ -222,7 +222,9 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
                         <td>{String(k.position)}</td>
                         <td>{String(k.clicks)}</td>
                         <td>{String(k.impressions)}</td>
+                        <td>{String(k.ctr ?? "Unknown")}</td>
                         <td>{String(k.source)}</td>
+                        <td>{k.stale === true ? "stale (>48h)" : "fresh"}</td>
                       </tr>
                     ))}
                   </tbody>

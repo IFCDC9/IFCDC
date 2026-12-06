@@ -60,8 +60,13 @@ const {
   RENDER_METADATA_VERIFICATION,
   auraMarketingImpersonationUrl,
   impersonationUrlTargetsAuraMarketingSa,
+  isOfficialGoogleAnalyticsDataHttpsUrl,
   isOfficialGoogleIamCredentialsHttpsUrl,
+  isOfficialGoogleOAuthTokenHttpsUrl,
+  isOfficialGoogleSearchConsoleHttpsUrl,
   isOfficialGoogleStsHttpsUrl,
+  officialGa4RunReportUrl,
+  officialGscSearchAnalyticsQueryUrl,
   wifProviderMatchesAuraMarketing,
   assertReadonlyMarketingScopesOnly,
   extraGoogleMarketingScopes,
@@ -119,6 +124,8 @@ function googleFetchMock(opts: {
   impersonateStatus?: number;
   sitesStatus?: number;
   sites?: string[];
+  analyticsStatus?: number;
+  analyticsRows?: Array<{ keys: string[]; clicks: number; impressions: number; position: number; ctr?: number }>;
   ga4MetadataStatus?: number;
   ga4MetadataName?: string;
   ga4ReportStatus?: number;
@@ -141,7 +148,15 @@ function googleFetchMock(opts: {
       }
       return jsonResponse({ accessToken: "test-wif-access-token", expireTime: new Date(Date.now() + 3600_000).toISOString() });
     }
-    if (url.includes("/webmasters/v3/sites")) {
+    if (url.includes("searchAnalytics")) {
+      if ((opts.analyticsStatus ?? 200) !== 200) return jsonResponse({ error: "no" }, opts.analyticsStatus);
+      return jsonResponse({
+        rows: opts.analyticsRows ?? [
+          { keys: ["IFCDC Barbers"], clicks: 4, impressions: 40, position: 2.1, ctr: 0.1 },
+        ],
+      });
+    }
+    if (url.endsWith("/webmasters/v3/sites") || url.includes("/webmasters/v3/sites?")) {
       if ((opts.sitesStatus ?? 200) !== 200) return jsonResponse({ error: "no" }, opts.sitesStatus);
       const sites = opts.sites ?? [BARBERS_SITE];
       return jsonResponse({ siteEntry: sites.map((siteUrl) => ({ siteUrl })) });
@@ -312,6 +327,15 @@ test("connection statuses stay distinct and never collapse", () => {
   assert.equal(gscPropertyMatchesProduct("sc-domain:ifcdcbarbersapp.com", "barbers"), true);
   assert.equal(gscPropertyMatchesProduct("https://ifcdcbarbersapp.com/", "barbers"), false);
   assert.equal(gscPropertyMatchesProduct("https://ifcdc.org/", "barbers"), false);
+  assert.equal(isOfficialGoogleStsHttpsUrl(GOOGLE_STS_TOKEN_URL), true);
+  assert.equal(isOfficialGoogleStsHttpsUrl("https://sts.googleapis.com:443/v1/token"), true);
+  assert.equal(isOfficialGoogleStsHttpsUrl("https://sts.googleapis.com:8443/v1/token"), false);
+  assert.equal(isOfficialGoogleOAuthTokenHttpsUrl(GOOGLE_OAUTH_TOKEN_URL), true);
+  assert.equal(
+    isOfficialGoogleSearchConsoleHttpsUrl(officialGscSearchAnalyticsQueryUrl("sc-domain:ifcdcbarbersapp.com")),
+    true,
+  );
+  assert.equal(isOfficialGoogleAnalyticsDataHttpsUrl(officialGa4RunReportUrl(BARBERS_GA4_PROPERTY_ID)), true);
   assert.equal(ga4PropertyMatches(BARBERS_GA4_PROPERTY_ID, `properties/${BARBERS_GA4_PROPERTY_ID}/metadata`), true);
   assert.equal(PRODUCT_GA4_PROPERTY_ENV.barbers, "GA4_PROPERTY_ID_BARBERS");
   assert.equal(PRODUCT_GA4_PROPERTY_ENV.education, null);
@@ -405,6 +429,12 @@ test("authenticated sync HTTP 200 with env material sets verified; non-200 does 
   assert.equal(ok.propertyMatched, true);
   assert.equal(assertNoSecretLeak(ok), true);
   assert.equal(JSON.stringify(ok).includes("test-access-token"), false);
+  const persisted = await listKeywords("barbers");
+  assert.equal(persisted[0].query, "IFCDC Barbers");
+  assert.equal(persisted[0].clicks, "4");
+  assert.equal(persisted[0].impressions, "40");
+  assert.equal(persisted[0].ctr, "10.0%");
+  assert.equal(persisted[0].source, "gsc_search_analytics");
   setGa4OAuthEnv();
   resetGoogleMarketingTokenCache();
   const ga4Denied = await attemptAuthenticatedSync({
@@ -536,6 +566,11 @@ test("route, flag, env names, and render.yaml stay freeze-safe", () => {
   assert.equal(/AIzaSy|sk_live_|ya29\.[A-Za-z0-9_-]{10,}/.test(engine), false);
   assert.equal(/Authorization:\s*["'`]Bearer env-only/.test(engine), false);
   assert.equal(engine.includes("gtag("), false);
+  assert.equal(engine.includes("persistUnknownKeywordsUntilMetrics"), false);
+  assert.match(engine, /officialGscSearchAnalyticsQueryUrl/);
+  assert.match(engine, /gsc_search_analytics/);
+  const connectionSrc = readFileSync(fileURLToPath(new URL("../shared/marketingSeoConnection.ts", import.meta.url)), "utf8");
+  assert.match(connectionSrc, /searchAnalytics\/query/);
   assert.equal(GOOGLE_MARKETING_ENV_NAMES.ga4PropertyIdBarbers, "GA4_PROPERTY_ID_BARBERS");
   assert.equal(GOOGLE_MARKETING_ENV_NAMES.gscServiceAccountJson, "GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON");
   const pageHtml = readFileSync(fileURLToPath(new URL("../client/src/pages/hq/MarketingSeoCommandCenterPage.tsx", import.meta.url)), "utf8");
@@ -861,6 +896,153 @@ test("WIF rejects spoofed STS/IAM endpoints before transmitting tokens", async (
   assert.equal(iamRejected.reason, "wif_unofficial_iam_endpoint");
   assert.equal(iamRecord.urls.length, 0);
   rmSync(spoofedIam.tmp, { recursive: true, force: true });
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("Search Analytics HTTP 200 persists rankings; 401 unverified; empty 200 is empty verified", async () => {
+  setGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+  const withRows = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({
+      analyticsRows: [{ keys: ["IFCDC Barbers App"], clicks: 7, impressions: 70, position: 3.4, ctr: 0.1 }],
+    }),
+  });
+  assert.equal(withRows.verified, true);
+  assert.equal(withRows.officialApiHttpStatus, 200);
+  const rows = await listKeywords("barbers");
+  assert.equal(rows[0].query, "IFCDC Barbers App");
+  assert.equal(rows[0].clicks, "7");
+  assert.equal(rows[0].impressions, "70");
+  assert.equal(rows[0].position, "3.4");
+  assert.equal(rows[0].ctr, "10.0%");
+  assert.equal(rows[0].source, "gsc_search_analytics");
+  assert.equal(rows[0].gscPropertyHost, "ifcdcbarbersapp.com");
+  assert.equal(rows[0].departmentSpecific, false);
+
+  resetGoogleMarketingTokenCache();
+  const deniedAnalytics = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({ sitesStatus: 200, analyticsStatus: 401 }),
+  });
+  assert.equal(deniedAnalytics.verified, false);
+  assert.equal(deniedAnalytics.officialApiHttpStatus, 401);
+  assert.match(String(deniedAnalytics.reason), /http_denied/);
+
+  resetGoogleMarketingTokenCache();
+  const emptyOk = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({ analyticsRows: [] }),
+  });
+  assert.equal(emptyOk.verified, true);
+  assert.equal(emptyOk.officialApiHttpStatus, 200);
+  const emptyRows = await listKeywords("barbers");
+  assert.ok(emptyRows.every((row) => row.source === "gsc_empty"));
+  assert.ok(emptyRows.every((row) => row.clicks === "Unknown" && row.impressions === "Unknown" && row.ctr === "Unknown"));
+  assert.equal(emptyRows.some((row) => row.clicks === "7"), false);
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("education does not inherit barbers Search Analytics queries", async () => {
+  setGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+  const barbersSync = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({
+      analyticsRows: [{ keys: ["IFCDC Barbers"], clicks: 9, impressions: 90, position: 1.2, ctr: 0.1 }],
+    }),
+  });
+  assert.equal(barbersSync.verified, true);
+  const educationSync = await attemptAuthenticatedSync({
+    productKey: "education",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({
+      analyticsRows: [{ keys: ["IFCDC Barbers"], clicks: 9, impressions: 90, position: 1.2, ctr: 0.1 }],
+    }),
+  });
+  assert.equal(educationSync.verified, false);
+  assert.match(String(educationSync.reason), /no_product_gsc_property/);
+  const education = await listKeywords("education");
+  assert.equal(education.some((row) => row.query === "IFCDC Barbers"), false);
+  assert.ok(education.every((row) => row.source === "not_connected"));
+  const educationDash = await getMarketingSeoDashboard({ productKey: "education", role: "founder" });
+  assert.equal(educationDash.connections.gsc.flags.authenticatedSynchronizationVerified, false);
+  assert.match(String(educationDash.gscAttribution?.label), /not department performance/);
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("stale keyword records older than 48h are flagged and not deleted", async () => {
+  setGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+  const ok = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({
+      analyticsRows: [{ keys: ["IFCDC Barbers"], clicks: 2, impressions: 11, position: 4, ctr: 0.18 }],
+    }),
+  });
+  assert.equal(ok.verified, true);
+  const db = await getDb();
+  const old = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
+  await db.run("UPDATE hq_marketing_seo_keywords SET updated_at = ? WHERE product_key = ?", old, "barbers");
+  const keywords = await listKeywords("barbers");
+  assert.ok(keywords.some((row) => row.query === "IFCDC Barbers" && row.stale === true && row.asOf === old));
+  const remaining = await db.get<{ c: number }>(
+    "SELECT COUNT(*) as c FROM hq_marketing_seo_keywords WHERE product_key = ?",
+    "barbers",
+  );
+  assert.ok((remaining?.c ?? 0) > 0);
+  assert.equal(marketingRecordFreshness(old).stale, true);
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("WIF STS 3xx redirect is rejected and spoof hosts still rejected", async () => {
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
+  const { tmp, credFile } = writeRenderWifAdc();
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = credFile;
+  resetGoogleMarketingTokenCache();
+  const redirects: Array<RequestRedirect | undefined> = [];
+  const urls: string[] = [];
+  const redirectFetch: typeof fetch = async (input, init) => {
+    urls.push(String(input));
+    redirects.push(init?.redirect);
+    if (String(input) === GOOGLE_STS_TOKEN_URL) {
+      return new Response("", { status: 302, headers: { Location: "https://evil.example/token" } });
+    }
+    return googleFetchMock({})(input, init);
+  };
+  const redirected = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: redirectFetch,
+  });
+  assert.equal(redirected.verified, false);
+  assert.equal(redirected.reason, "wif_redirect_rejected");
+  assert.ok(redirects.includes("error"));
+  assert.equal(urls.some((url) => url.includes("searchAnalytics")), false);
+  rmSync(tmp, { recursive: true, force: true });
+
+  const spoofedSts = writeRenderWifAdc({ tokenUrl: "https://sts.googleapis.com.evil.test/v1/token" });
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = spoofedSts.credFile;
+  resetGoogleMarketingTokenCache();
+  const stsRecord = recordingFetch(googleFetchMock({}));
+  const stsRejected = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: stsRecord.fetchImpl,
+  });
+  assert.equal(stsRejected.verified, false);
+  assert.equal(stsRejected.reason, "wif_unofficial_sts_endpoint");
+  assert.equal(stsRecord.urls.length, 0);
+  rmSync(spoofedSts.tmp, { recursive: true, force: true });
   clearGscOAuthEnv();
   resetGoogleMarketingTokenCache();
 });

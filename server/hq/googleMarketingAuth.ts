@@ -11,16 +11,17 @@ import {
   assertReadonlyMarketingScopesOnly,
   auraMarketingImpersonationUrl,
   GOOGLE_MARKETING_ENV_NAMES,
+  GOOGLE_OAUTH_TOKEN_URL,
   GOOGLE_READONLY_SCOPES,
   GOOGLE_STS_TOKEN_URL,
   impersonationUrlTargetsAuraMarketingSa,
   isOfficialGoogleIamCredentialsHttpsUrl,
+  isOfficialGoogleOAuthTokenHttpsUrl,
   isOfficialGoogleStsHttpsUrl,
   wifProviderMatchesAuraMarketing,
 } from "../../shared/marketingSeoConnection";
 
-export const GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
-export { GOOGLE_STS_TOKEN_URL };
+export { GOOGLE_OAUTH_TOKEN_URL, GOOGLE_STS_TOKEN_URL };
 const SKEW_MS = 90_000;
 
 type TokenSource = "wif" | "service_account" | "oauth";
@@ -191,14 +192,36 @@ type InternalTokenResult =
   | { ok: true; source: TokenSource; refreshed: boolean; token: string; expiresIn: number }
   | { ok: false; reason: string; httpStatus: number | null };
 
+function isCredentialExchangeRedirectError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const msg = error.message || "";
+  return /credential_exchange_redirect_rejected/i.test(msg) || /redirect/i.test(msg);
+}
+
+/** Token/STS/IAM credential exchange must not follow 3xx. */
+async function fetchCredentialExchange(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  const res = await fetchImpl(url, { ...init, redirect: "error" });
+  if (res.redirected || (res.status >= 300 && res.status < 400)) {
+    throw new Error("credential_exchange_redirect_rejected");
+  }
+  return res;
+}
+
 async function exchangeRefreshToken(
   fetchImpl: typeof fetch,
   clientId: string,
   clientSecret: string,
   refreshToken: string,
 ): Promise<InternalTokenResult> {
+  if (!isOfficialGoogleOAuthTokenHttpsUrl(GOOGLE_OAUTH_TOKEN_URL)) {
+    return { ok: false, reason: "oauth_unofficial_token_endpoint", httpStatus: null };
+  }
   try {
-    const res = await fetchImpl(GOOGLE_OAUTH_TOKEN_URL, {
+    const res = await fetchCredentialExchange(fetchImpl, GOOGLE_OAUTH_TOKEN_URL, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
@@ -225,7 +248,10 @@ async function exchangeRefreshToken(
       token: accessToken,
       expiresIn: Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600,
     };
-  } catch {
+  } catch (error) {
+    if (isCredentialExchangeRedirectError(error)) {
+      return { ok: false, reason: "oauth_redirect_rejected", httpStatus: null };
+    }
     return { ok: false, reason: "oauth_network_error", httpStatus: null };
   }
 }
@@ -258,8 +284,11 @@ async function exchangeServiceAccount(
   } catch {
     return { ok: false, reason: "service_account_jwt_sign_failed", httpStatus: null };
   }
+  if (!isOfficialGoogleOAuthTokenHttpsUrl(GOOGLE_OAUTH_TOKEN_URL)) {
+    return { ok: false, reason: "oauth_unofficial_token_endpoint", httpStatus: null };
+  }
   try {
-    const res = await fetchImpl(GOOGLE_OAUTH_TOKEN_URL, {
+    const res = await fetchCredentialExchange(fetchImpl, GOOGLE_OAUTH_TOKEN_URL, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
@@ -284,7 +313,10 @@ async function exchangeServiceAccount(
       token: accessToken,
       expiresIn: Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600,
     };
-  } catch {
+  } catch (error) {
+    if (isCredentialExchangeRedirectError(error)) {
+      return { ok: false, reason: "service_account_redirect_rejected", httpStatus: null };
+    }
     return { ok: false, reason: "service_account_network_error", httpStatus: null };
   }
 }
@@ -322,7 +354,7 @@ async function exchangeWorkloadIdentity(
     return { ok: false, reason: "wif_wrong_service_identity", httpStatus: null };
   }
   try {
-    const stsRes = await fetchImpl(stsUrl, {
+    const stsRes = await fetchCredentialExchange(fetchImpl, stsUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -343,7 +375,7 @@ async function exchangeWorkloadIdentity(
         httpStatus: stsRes.status,
       };
     }
-    const impRes = await fetchImpl(impersonationUrl, {
+    const impRes = await fetchCredentialExchange(fetchImpl, impersonationUrl, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${federated}`,
@@ -367,7 +399,10 @@ async function exchangeWorkloadIdentity(
       if (Number.isFinite(t)) expiresIn = Math.max(60, Math.floor((t - Date.now()) / 1000));
     }
     return { ok: true, source: "wif", refreshed: true, token: accessToken, expiresIn };
-  } catch {
+  } catch (error) {
+    if (isCredentialExchangeRedirectError(error)) {
+      return { ok: false, reason: "wif_redirect_rejected", httpStatus: null };
+    }
     return { ok: false, reason: "wif_network_error", httpStatus: null };
   }
 }
