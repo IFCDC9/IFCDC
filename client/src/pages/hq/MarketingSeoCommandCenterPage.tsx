@@ -68,6 +68,7 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
   const play = (dash.googleApis as Record<string, Record<string, unknown>> | undefined)?.googlePlayConsole;
   const acquisition = (dash.barbersAcquisition as Record<string, unknown>) ?? {};
   const monitoring = (dash.monitoring as Record<string, unknown>) ?? {};
+  const ga4Report = (dash.ga4Report as Record<string, unknown>) ?? {};
 
   const invalidate = () => void qc.invalidateQueries({ queryKey: ["marketing-seo-dashboard", productKey] });
   const registerMut = useMutation({
@@ -139,6 +140,7 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
           <div className="hq-kpi-grid" style={{ marginBottom: "1rem" }}>
             <KpiCard label="Flag" value={dash.enabled ? "on" : "off"} icon={Shield} variant="gold" />
             <KpiCard label="GSC verified" value={String((connections.gsc as { flags?: { authenticatedSynchronizationVerified?: boolean } })?.flags?.authenticatedSynchronizationVerified ? "yes" : "no")} icon={Search} />
+            <KpiCard label="GA4 sessions" value={String(ga4Report.sessions ?? "Unknown")} icon={BarChart3} />
             <KpiCard label="Keywords" value={keywords.length} icon={LineChart} />
             <KpiCard label="Sitemap URLs" value={sitemaps.length} icon={Globe} />
             <KpiCard label="Paid SEO SaaS" value="None" icon={BarChart3} />
@@ -177,7 +179,7 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
                 is never claimed without HTTP 200 from an authenticated Google API. No production deploy, no extra
                 Google Cloud billing, no paid SEO tools.
               </p>
-              <StatusBadge label="PHASE 1 — DISCONNECTED UNTIL AUTHENTICATED HTTP 200" variant="gold" />
+              <StatusBadge label="PHASE 2 — READ-ONLY GOOGLE AUTH; NOT PRODUCTION-READY" variant="gold" />
             </HqPanel>
           ) : null}
 
@@ -190,11 +192,11 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
               {connectionPanel("Google Analytics 4", "ga4")}
               <HqPanel title="OAuth setup (env only)" subtitle="Names, never secret values">
                 <ul style={{ color: "var(--hq-text-muted)", fontSize: "0.85rem" }}>
-                  <li>Create a Google Cloud project the Founder already owns. Do not enable paid billing for this HQ module.</li>
-                  <li>Enable Search Console API and Analytics Data API on that project.</li>
-                  <li>Put OAuth client id/secret and refresh token in HQ env: GOOGLE_SEARCH_CONSOLE_* and GA4_*.</li>
-                  <li>Optional: GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON for a service account JSON path/value.</li>
-                  <li>Secrets stay in env. This screen only shows present/absent.</li>
+                  <li>Use the existing corporate Google Cloud project. Do not create a new billing account.</li>
+                  <li>OAuth refresh-token flow (webmasters.readonly + analytics.readonly) or GSC service-account JSON path.</li>
+                  <li>Render env names: GOOGLE_SEARCH_CONSOLE_* and GA4_*. Fallback client: GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET.</li>
+                  <li>Barbers GSC property must be ifcdcbarbersapp.com or sc-domain:ifcdcbarbersapp.com.</li>
+                  <li>Secrets stay in Render env. This screen only shows present/absent.</li>
                 </ul>
               </HqPanel>
             </div>
@@ -311,6 +313,9 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
               <p>Daily monitoring: {String(monitoring.daily ?? false)}</p>
               <p>Weekly executive reports: {String(monitoring.weeklyReports ?? false)}</p>
               <p>Notifications: {String(monitoring.notifications ?? "flag_off")}</p>
+              <p>GA4 sessions: {String(ga4Report.sessions ?? "Unknown")}</p>
+              <p>GA4 users: {String(ga4Report.users ?? "Unknown")}</p>
+              <p>GA4 page views: {String(ga4Report.pageViews ?? "Unknown")}</p>
             </HqPanel>
           )}
         </>

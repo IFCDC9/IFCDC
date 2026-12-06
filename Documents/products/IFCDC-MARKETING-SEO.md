@@ -1,6 +1,6 @@
 # IFCDC Digital Marketing & SEO Command Center
 
-**Status:** Phase 1 HQ scaffold. **Not production-ready.**  
+**Status:** Phase 2 read-only Google auth (GSC + GA4). **Not production-ready. Not deployed.**  
 **Flag:** `HQ_MARKETING_SEO_ENABLED` default **false** — do not enable in production  
 **Monitoring flag:** `HQ_MARKETING_SEO_MONITORING_ENABLED` default **false**  
 **Indexing submit flag:** `HQ_MARKETING_SEO_INDEXING_SUBMIT_ENABLED` default **false** (no auto-submit)  
@@ -17,6 +17,7 @@ Freeze-safe: no new `@ifcdc/*` packages, microservices, or top-level folders.
 |---|---|
 | Flag | `server/hq/marketingSeoFlag.ts` |
 | Engine | `server/hq/marketingSeoEngine.ts` |
+| Google auth | `server/hq/googleMarketingAuth.ts` (OAuth refresh + GSC service-account JWT) |
 | Routes | `server/routes/marketingSeo.routes.ts` mounted at `/api/hq/marketing/seo` |
 | Statuses | `shared/marketingSeoConnection.ts` |
 | UI | `client/src/pages/hq/MarketingSeoCommandCenterPage.tsx` |
@@ -30,16 +31,16 @@ Same model as CFNJ Grant Center:
 
 1. **Account Registered** — Founder attestation only  
 2. **Public Discovery Connected** — public HTTP 200 on listed ifcdc.org URLs  
-3. **Authenticated Synchronization Verified** — official Google API **HTTP 200** with OAuth or service-account auth only  
+3. **Authenticated Synchronization Verified** — official Google API **HTTP 200** with a real access token **and** property match (barbers GSC = `ifcdcbarbersapp.com` / `sc-domain:ifcdcbarbersapp.com`; GA4 = configured `GA4_PROPERTY_ID`)
 
-Do not claim verified without that HTTP 200.
+Do not claim verified without HTTP 200 **and** property match. HTTP 401/403 stays unverified.
 
 ## Google / App Store APIs
 
-| Surface | Phase 1 |
+| Surface | Phase 2 |
 |---|---|
-| Google Search Console API | **Real official owner API** scaffolded. Env names only. Verified only after authenticated HTTP 200. |
-| GA4 Data API | **Real official owner API** scaffolded. Same rule. |
+| Google Search Console API | **Functional** read-only OAuth refresh or service-account JWT. Sites list + Search Analytics. Property must match. |
+| GA4 Data API | **Functional** read-only OAuth refresh. Metadata + runReport (sessions, users, page views). Property ID must match. |
 | Google Indexing API | Documented; Founder-gated; **default no submit**. Limited to JobPosting/BroadcastEvent per Google docs. |
 | Apple App Store analytics | **UNVERIFIED** official **free** API. Read-only placeholder. App Store Connect requires paid Developer Program. |
 | Google Play Developer API | Official API exists for Play Console; **not called**. Placeholder until HTTP 200. |
@@ -55,16 +56,16 @@ Connection requirements:
 1. Founder already owns the Search Console property and GA4 property. Do **not** create Google Cloud billing or spend for this HQ module.
 2. Enable Search Console API and Analytics Data API on that existing project.
 3. OAuth installed-app/web client: store client id, secret, and refresh token in HQ env. Service-account alternative for GSC: `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON`.
-4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200** with that material. HTTP 401/403, missing env, or public `ifcdc.org` 200 is not verified.
-5. `HQ_MARKETING_SEO_ENABLED` defaults **false**. Preview is Founder/owner only.
+4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200** with a refreshed access token **and** the configured property. HTTP 401/403, missing env, property mismatch, or public URL 200 is not verified.
+5. `HQ_MARKETING_SEO_ENABLED` defaults **false**. Preview is Founder/owner only. Keyword/GA4 sync is Founder-gated and does **not** run on a timer while `HQ_MARKETING_SEO_MONITORING_ENABLED` is false.
 
 Do **not** create Google Cloud billing for this module. Use properties the Founder already owns.
 
 ## What is real vs placeholder
 
-- **Real HQ UI + SQLite store** for connections, sitemap list, keyword Unknown rows, AURA recommendations from stored data.  
+- **Real HQ UI + SQLite store** for connections, GSC keyword rows, GA4 sessions/users/page views (Unknown until verified).  
 - **Placeholder** App Store / Play analytics panels.  
-- **Unknown** rankings until GSC verified.  
+- **Unknown** rankings until GSC verified for the matching property.  
 - **Read-only** Barbers acquisition via existing operations snapshot if token is configured. Booking/payments/storefront not modified.  
 - **Notifications** via existing `@ifcdc/notifications` only when monitoring flag is later turned on.
 

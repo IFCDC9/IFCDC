@@ -41,7 +41,7 @@ export function marketingSeoStatusPayload() {
     productionReady: false,
     paidSeoSaas: false,
     googleCloudBillingCreated: false,
-    watermark: "PHASE 1 — DISCONNECTED UNTIL AUTHENTICATED HTTP 200",
+    watermark: "PHASE 2 — READ-ONLY GOOGLE AUTH; NOT PRODUCTION-READY",
     primaryObjective: "Position IFCDC Barbers as #1 organic Google result for brand name; increase national visibility",
   };
 }
