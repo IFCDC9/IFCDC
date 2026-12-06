@@ -17,6 +17,7 @@ Freeze-safe: no new `@ifcdc/*` packages, microservices, or top-level folders.
 |---|---|
 | Flag | `server/hq/marketingSeoFlag.ts` |
 | Engine | `server/hq/marketingSeoEngine.ts` |
+| Google auth | `server/hq/googleMarketingAuth.ts` (WIF preferred, SA JWT for GSC+GA4, OAuth refresh) |
 | Routes | `server/routes/marketingSeo.routes.ts` mounted at `/api/hq/marketing/seo` |
 | Statuses | `shared/marketingSeoConnection.ts` |
 | UI | `client/src/pages/hq/MarketingSeoCommandCenterPage.tsx` |
@@ -30,9 +31,9 @@ Same model as CFNJ Grant Center:
 
 1. **Account Registered** — Founder attestation only  
 2. **Public Discovery Connected** — public HTTP 200 on listed ifcdc.org URLs  
-3. **Authenticated Synchronization Verified** — official Google API **HTTP 200** with OAuth or service-account auth only  
+3. **Authenticated Synchronization Verified** — official Google API **HTTP 200** with WIF, service-account JWT, or OAuth **and** exact property match (Barbers GSC `sc-domain:ifcdcbarbersapp.com`; GA4 `GA4_PROPERTY_ID_BARBERS=567621292` only)  
 
-Do not claim verified without that HTTP 200.
+Do not claim verified without HTTP 200 **and** property match. HQ does not inject gtag; Barbers website GTM is [PR #37](https://github.com/IFCDC9/ifcdc-barbers-backend696/pull/37) (`GTM-KQRMQ6JT`).
 
 ## Google / App Store APIs
 
@@ -47,15 +48,16 @@ Do not claim verified without that HTTP 200.
 OAuth / service-account setup (env names only — never commit values):
 
 - `GOOGLE_SEARCH_CONSOLE_CLIENT_ID` / `GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET` / `GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN` / `GOOGLE_SEARCH_CONSOLE_SITE_URL`
-- `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` (JSON string or path; HQ never writes this to git)
-- `GA4_PROPERTY_ID` / `GA4_CLIENT_ID` / `GA4_CLIENT_SECRET` / `GA4_REFRESH_TOKEN`
+- `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` (JSON string or path **later**; HQ never writes this to git; prefer Render WIF)
+- `GA4_PROPERTY_ID_BARBERS` (Barbers only; Founder-verified `567621292`) / `GA4_CLIENT_ID` / `GA4_CLIENT_SECRET` / `GA4_REFRESH_TOKEN`
+- Deprecated `GA4_PROPERTY_ID` is ignored as a verification key
 
 Connection requirements:
 
 1. Founder already owns the Search Console property and GA4 property. Do **not** create Google Cloud billing or spend for this HQ module.
 2. Enable Search Console API and Analytics Data API on that existing project.
-3. OAuth installed-app/web client: store client id, secret, and refresh token in HQ env. Service-account alternative for GSC: `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON`.
-4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200** with that material. HTTP 401/403, missing env, or public `ifcdc.org` 200 is not verified.
+3. Prefer Render WIF (Pro+) impersonating the AURA SA. JSON key in `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` is a later Founder step if WIF is unavailable. OAuth refresh remains valid.
+4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200** **and** exact Barbers property match. HTTP 401/403, missing env, property mismatch, or public `ifcdc.org` 200 is not verified.
 5. `HQ_MARKETING_SEO_ENABLED` defaults **false**. Preview is Founder/owner only.
 
 Do **not** create Google Cloud billing for this module. Use properties the Founder already owns.
@@ -75,3 +77,5 @@ AT-30 soak, PR #93 unmerged, `AURA_EXECUTIVE_TASKS_ENABLED` false. Do **not** se
 **Production (post PR #105):** Render `/api/health` reports commit `41ecaba` (`41ecaba00893ecc022adeff21df34393292d3234`). Flag remains default **false**.
 
 **Founder GSC/GA4 walkthrough:** `Documents/products/IFCDC-MARKETING-SEO-GSC-GA4-FOUNDER-WALKTHROUGH.md` (read-only scopes `webmasters.readonly` / `analytics.readonly`; env names only; no secrets in git).
+
+**AURA dedicated SA + Render WIF evaluation:** `Documents/products/IFCDC-MARKETING-SEO-AURA-GOOGLE-SA-AUTH.md`. Prefer keyless WIF on Render Pro; JSON key only if Founder later authorizes. Do not generate keys. Do not merge PR #107. AT-30 / PR #93 preserved.

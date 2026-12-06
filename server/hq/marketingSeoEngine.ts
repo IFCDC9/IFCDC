@@ -13,15 +13,26 @@ import {
 } from "./marketingSeoFlag";
 import {
   connectionStatusList,
-  emptyConnectionFlags,
+  ga4PropertyIdForProduct,
+  ga4PropertyMatches,
   GOOGLE_API_INVESTIGATION,
   GOOGLE_MARKETING_ENV_NAMES,
+  gscPropertyMatchesProduct,
+  gscSiteListIncludes,
   isAuthenticatedSynchronizationVerified,
   isMarketingProductKey,
   MARKETING_PRODUCT_KEYS,
+  normalizeGscSiteUrl,
+  PRODUCT_GA4_PROPERTY_ENV,
+  PRODUCT_GSC_PROPERTY_HOSTS,
   type MarketingProductKey,
   type MarketingProvider,
 } from "../../shared/marketingSeoConnection";
+import {
+  getGoogleMarketingAccessToken,
+  hasGa4AuthMaterial,
+  hasGscAuthMaterial,
+} from "./googleMarketingAuth";
 
 export const DEFAULT_SITEMAP_URLS: Record<MarketingProductKey, { loc: string; label: string }[]> = {
   barbers: [
@@ -106,24 +117,32 @@ export function googleCredentialPresence() {
       refreshToken: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscRefreshToken),
       siteUrl: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscSiteUrl),
       serviceAccountJson: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscServiceAccountJson),
+      wif: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gcpWorkloadIdentityProvider) ||
+        envConfigured(GOOGLE_MARKETING_ENV_NAMES.googleApplicationCredentials),
     },
     ga4: {
-      propertyId: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4PropertyId),
+      propertyIdBarbers: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4PropertyIdBarbers),
       clientId: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4ClientId),
       clientSecret: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4ClientSecret),
       refreshToken: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4RefreshToken),
+      serviceAccountJson: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscServiceAccountJson),
+      wif: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gcpWorkloadIdentityProvider) ||
+        envConfigured(GOOGLE_MARKETING_ENV_NAMES.googleApplicationCredentials),
     },
   };
 }
 
-function hasGscAuthMaterial(): boolean {
-  const p = googleCredentialPresence().gsc;
-  return (p.clientId && p.clientSecret && p.refreshToken) || p.serviceAccountJson;
+function jsonFromResponse(text: string): Record<string, unknown> {
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
-function hasGa4AuthMaterial(): boolean {
-  const p = googleCredentialPresence().ga4;
-  return Boolean(p.propertyId && p.clientId && p.clientSecret && p.refreshToken);
+function configuredGscSiteUrl(): string {
+  return String(process.env[GOOGLE_MARKETING_ENV_NAMES.gscSiteUrl] || "").trim();
 }
 
 export async function ensureMarketingSeoTables(): Promise<void> {
@@ -336,6 +355,108 @@ export async function probePublicDiscovery(opts: {
   }
 }
 
+async function syncGsc(opts: {
+  productKey: MarketingProductKey;
+  fetchImpl: typeof fetch;
+  token: string;
+}) {
+  if (PRODUCT_GSC_PROPERTY_HOSTS[opts.productKey].length === 0) {
+    return {
+      officialApiHttpStatus: null as number | null,
+      propertyMatched: false,
+      reason: "no_product_gsc_property",
+      note: `${opts.productKey} has no dedicated Search Console property in this Barbers-only mapping.`,
+    };
+  }
+  const sitesRes = await opts.fetchImpl("https://searchconsole.googleapis.com/webmasters/v3/sites", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${opts.token}` },
+  });
+  const sitesText = await sitesRes.text();
+  if (sitesRes.status !== 200) {
+    return {
+      officialApiHttpStatus: sitesRes.status,
+      propertyMatched: false,
+      reason: sitesRes.status === 401 || sitesRes.status === 403 ? "http_denied" : "non_200",
+      note: `Authenticated sync not verified (HTTP ${sitesRes.status})`,
+    };
+  }
+  const sitesBody = jsonFromResponse(sitesText);
+  const siteUrls = (Array.isArray(sitesBody.siteEntry) ? sitesBody.siteEntry : [])
+    .map((entry) => String((entry as { siteUrl?: string })?.siteUrl || "").trim())
+    .filter(Boolean);
+  const configured = configuredGscSiteUrl();
+  const candidate = configured || siteUrls.find((url) => gscPropertyMatchesProduct(url, opts.productKey)) || "";
+  const inList = candidate ? gscSiteListIncludes(siteUrls, candidate) : false;
+  const productMatch = candidate ? gscPropertyMatchesProduct(candidate, opts.productKey) : false;
+  const propertyMatched = inList && productMatch;
+  if (!propertyMatched) {
+    return {
+      officialApiHttpStatus: 200,
+      propertyMatched: false,
+      reason: "property_mismatch",
+      note: "Property mismatch: GOOGLE_SEARCH_CONSOLE_SITE_URL is not sc-domain:ifcdcbarbersapp.com for barbers (or not in the GSC site list)",
+    };
+  }
+  await persistUnknownKeywordsUntilMetrics(opts.productKey);
+  return {
+    officialApiHttpStatus: 200,
+    propertyMatched: true,
+    reason: "http_200",
+    note: `Authenticated Synchronization Verified (HTTP 200, property ${normalizeGscSiteUrl(candidate)})`,
+  };
+}
+
+async function syncGa4(opts: {
+  productKey: MarketingProductKey;
+  fetchImpl: typeof fetch;
+  token: string;
+}) {
+  const propertyId = ga4PropertyIdForProduct(opts.productKey);
+  const envName = PRODUCT_GA4_PROPERTY_ENV[opts.productKey];
+  if (!envName || !propertyId) {
+    return {
+      officialApiHttpStatus: null as number | null,
+      propertyMatched: false,
+      reason: "missing_property",
+      note: `${envName || "GA4_PROPERTY_ID_*"} missing for ${opts.productKey}. This mapping is Barbers-only (GA4_PROPERTY_ID_BARBERS).`,
+    };
+  }
+  const metadataRes = await opts.fetchImpl(
+    `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}/metadata`,
+    {
+      method: "GET",
+      headers: { Authorization: `Bearer ${opts.token}` },
+    },
+  );
+  const metadataText = await metadataRes.text();
+  if (metadataRes.status !== 200) {
+    return {
+      officialApiHttpStatus: metadataRes.status,
+      propertyMatched: false,
+      reason: metadataRes.status === 401 || metadataRes.status === 403 ? "http_denied" : "non_200",
+      note: `GA4 metadata not verified (HTTP ${metadataRes.status})`,
+    };
+  }
+  const metadata = jsonFromResponse(metadataText);
+  const reportedIdentity = String(metadata.name || metadata.property || "").trim();
+  const propertyMatched = Boolean(reportedIdentity) && ga4PropertyMatches(propertyId, reportedIdentity);
+  if (!propertyMatched) {
+    return {
+      officialApiHttpStatus: 200,
+      propertyMatched: false,
+      reason: "property_mismatch",
+      note: `Property mismatch: GA4 metadata is not ${envName} for ${opts.productKey}. HTTP 200 is not verification.`,
+    };
+  }
+  return {
+    officialApiHttpStatus: 200,
+    propertyMatched: true,
+    reason: "http_200",
+    note: `Authenticated Synchronization Verified (HTTP 200, GA4 property ${propertyId} matched ${opts.productKey})`,
+  };
+}
+
 export async function attemptAuthenticatedSync(opts: {
   productKey: MarketingProductKey;
   provider: "gsc" | "ga4";
@@ -347,46 +468,62 @@ export async function attemptAuthenticatedSync(opts: {
     await upsertConnection(opts.productKey, opts.provider, {
       authenticatedSynchronizationVerified: false,
       lastOfficialHttpStatus: null,
-      lastNote: "No Google OAuth/service-account env present. Authenticated Synchronization Verified remains false.",
+      lastNote: "No Google OAuth/service-account/WIF env present. Authenticated Synchronization Verified remains false.",
     });
     return {
       ok: false as const,
       verified: false,
       officialApiHttpStatus: null as number | null,
       usedOfficialAuth: false,
+      propertyMatched: false,
+      tokenRefreshed: false,
+      authSource: null as string | null,
       reason: "missing_credentials",
     };
   }
-  const endpoint =
-    opts.provider === "gsc"
-      ? "https://searchconsole.googleapis.com/webmasters/v3/sites"
-      : `https://analyticsdata.googleapis.com/v1beta/properties/${process.env.GA4_PROPERTY_ID}:runReport`;
   const fetchImpl = opts.fetchImpl ?? fetch;
-  try {
-    const res = await fetchImpl(endpoint, {
-      method: opts.provider === "ga4" ? "POST" : "GET",
-      headers: { Authorization: "Bearer env-only" },
+  const tokenResult = await getGoogleMarketingAccessToken({ provider: opts.provider, fetchImpl });
+  if (!tokenResult.ok) {
+    await upsertConnection(opts.productKey, opts.provider, {
+      authenticatedSynchronizationVerified: false,
+      lastOfficialHttpStatus: tokenResult.httpStatus,
+      lastNote: "Google token refresh failed. Authenticated Synchronization Verified remains false.",
     });
-    const verified = isAuthenticatedSynchronizationVerified({
-      officialApiHttpStatus: res.status,
+    return {
+      ok: false as const,
+      verified: false,
+      officialApiHttpStatus: tokenResult.httpStatus,
       usedOfficialAuth: true,
+      propertyMatched: false,
+      tokenRefreshed: false,
+      authSource: null as string | null,
+      reason: tokenResult.reason,
+    };
+  }
+  try {
+    const result =
+      opts.provider === "gsc"
+        ? await syncGsc({ productKey: opts.productKey, fetchImpl, token: tokenResult.token })
+        : await syncGa4({ productKey: opts.productKey, fetchImpl, token: tokenResult.token });
+    const verified = isAuthenticatedSynchronizationVerified({
+      officialApiHttpStatus: result.officialApiHttpStatus,
+      usedOfficialAuth: true,
+      propertyMatched: result.propertyMatched,
     });
     await upsertConnection(opts.productKey, opts.provider, {
       authenticatedSynchronizationVerified: verified,
-      lastOfficialHttpStatus: res.status,
-      lastNote: verified
-        ? `Authenticated Synchronization Verified (HTTP ${res.status})`
-        : `Authenticated sync not verified (HTTP ${res.status})`,
+      lastOfficialHttpStatus: result.officialApiHttpStatus,
+      lastNote: result.note,
     });
-    if (verified && opts.provider === "gsc") {
-      await persistUnknownKeywordsUntilMetrics(opts.productKey);
-    }
     return {
       ok: verified,
       verified,
-      officialApiHttpStatus: res.status,
+      officialApiHttpStatus: result.officialApiHttpStatus,
       usedOfficialAuth: true,
-      reason: verified ? "http_200" : "non_200",
+      propertyMatched: result.propertyMatched,
+      tokenRefreshed: tokenResult.refreshed,
+      authSource: tokenResult.source,
+      reason: result.reason,
     };
   } catch (error) {
     await upsertConnection(opts.productKey, opts.provider, {
@@ -399,6 +536,9 @@ export async function attemptAuthenticatedSync(opts: {
       verified: false,
       officialApiHttpStatus: null as number | null,
       usedOfficialAuth: true,
+      propertyMatched: false,
+      tokenRefreshed: tokenResult.refreshed,
+      authSource: tokenResult.source,
       reason: "network_error",
     };
   }

@@ -59,7 +59,9 @@ From `GOOGLE_MARKETING_ENV_NAMES` in `shared/marketingSeoConnection.ts`:
 |---|---|---|
 | GSC OAuth | `GOOGLE_SEARCH_CONSOLE_CLIENT_ID`, `GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET`, `GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN`, `GOOGLE_SEARCH_CONSOLE_SITE_URL` | Installed-app or web OAuth; refresh token from Founder corporate Google |
 | GSC service account | `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` | JSON string or path. **Alternative to** GSC OAuth. Add the SA email as a user on each Search Console property. |
-| GA4 OAuth | `GA4_PROPERTY_ID`, `GA4_CLIENT_ID`, `GA4_CLIENT_SECRET`, `GA4_REFRESH_TOKEN` | OAuth only in current HQ scaffold (no GA4 SA env name yet) |
+| GA4 OAuth | `GA4_PROPERTY_ID_BARBERS` (Barbers: `567621292`), `GA4_CLIENT_ID`, `GA4_CLIENT_SECRET`, `GA4_REFRESH_TOKEN` | OAuth still valid. Global `GA4_PROPERTY_ID` is ignored. |
+| GSC + GA4 service account | `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` | Same SA JSON/path for **both** GSC (`webmasters.readonly`) and GA4 Data API (`analytics.readonly`). Prefer Render WIF (see AURA SA doc). |
+| WIF (keyless) | `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT_EMAIL` | Render Pro+ OIDC. Impersonate `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com`. |
 
 `GOOGLE_SEARCH_CONSOLE_SITE_URL` must be the **exact** Search Console property URL (URL-prefix or Domain property as shown in GSC).  
 `GA4_PROPERTY_ID` is the numeric property id (not a Measurement ID like `G-XXXX`). **Do not invent IDs.** If the corporation has no GA4 property yet, leave GA4 env unset; HQ must stay unverified for GA4.
@@ -83,7 +85,7 @@ Where they go **later** (Founder-only, **not now**): Render service `ifcdc-hq` e
 3. In Search Console → Settings → Users: add `…@….iam.gserviceaccount.com` with **Full** or at least property access sufficient to read (`webmasters.readonly` via SA).  
 4. Domain-property vs URL-prefix: the SA must be added on **each** property you will query (`ifcdc.org` and `ifcdcbarbersapp.com` are separate).
 
-GA4 service-account JSON is **not** a named HQ env yet. Do not invent `GA4_SERVICE_ACCOUNT_JSON`. Use GA4 OAuth until a later Founder-authorized change.
+The same `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` (or Render WIF impersonating `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com`) now covers **GA4 Data API** with `analytics.readonly`. Do **not** invent `GA4_SERVICE_ACCOUNT_JSON`. See `Documents/products/IFCDC-MARKETING-SEO-AURA-GOOGLE-SA-AUTH.md`.
 
 ---
 

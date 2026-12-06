@@ -3,11 +3,12 @@
  * Temp SQLite. No Google Cloud, no paid SEO SaaS, no production DB.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { generateKeyPairSync as generateKeyPair } from "node:crypto";
 import jwt from "jsonwebtoken";
 import express from "express";
 
@@ -34,7 +35,25 @@ const {
   isAuthenticatedSynchronizationVerified,
   GOOGLE_API_INVESTIGATION,
   GOOGLE_MARKETING_ENV_NAMES,
+  GOOGLE_READONLY_SCOPES,
+  PRODUCT_GA4_PROPERTY_ENV,
+  PRODUCT_GSC_PROPERTY_HOSTS,
+  ga4PropertyIdForProduct,
+  ga4PropertyMatches,
+  gscPropertyMatchesProduct,
+  BARBERS_GA4_PROPERTY_ID,
+  AURA_MARKETING_SERVICE_ACCOUNT_EMAIL,
+  assertReadonlyMarketingScopesOnly,
+  extraGoogleMarketingScopes,
+  requestedGoogleMarketingScopes,
 } = await import("../shared/marketingSeoConnection.ts");
+const {
+  GOOGLE_OAUTH_TOKEN_URL,
+  GOOGLE_STS_TOKEN_URL,
+  googleMarketingJwtScope,
+  resetGoogleMarketingTokenCache,
+  seedGoogleMarketingTokenCache,
+} = await import("../server/hq/googleMarketingAuth.ts");
 const {
   isMarketingSeoEnabled,
   isMarketingSeoMonitoringEnabled,
@@ -66,6 +85,96 @@ const founder = jwt.sign({ id: "founder", role: "founder", email: "founder@ifcdc
 const finance = jwt.sign({ id: "fin", role: "finance", email: "finance@example.test" }, JWT_SECRET);
 const executive = jwt.sign({ id: "exec", role: "executive", email: "exec@example.test" }, JWT_SECRET);
 const barber = jwt.sign({ id: "barber1", role: "barber", email: "barber@example.test" }, JWT_SECRET);
+
+const BARBERS_SITE = "sc-domain:ifcdcbarbersapp.com";
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+
+function googleFetchMock(opts: {
+  tokenStatus?: number;
+  tokenBody?: unknown;
+  stsStatus?: number;
+  impersonateStatus?: number;
+  sitesStatus?: number;
+  sites?: string[];
+  ga4MetadataStatus?: number;
+  ga4MetadataName?: string;
+  onToken?: () => void;
+} = {}) {
+  return async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === GOOGLE_OAUTH_TOKEN_URL || url === GOOGLE_STS_TOKEN_URL || url.includes("sts.googleapis.com")) {
+      opts.onToken?.();
+      if ((opts.tokenStatus ?? opts.stsStatus ?? 200) !== 200) {
+        return jsonResponse({ error: "denied" }, opts.tokenStatus ?? opts.stsStatus ?? 401);
+      }
+      return jsonResponse(opts.tokenBody ?? { access_token: "test-access-token", expires_in: 3600 });
+    }
+    if (url.includes("iamcredentials.googleapis.com") && url.includes("generateAccessToken")) {
+      opts.onToken?.();
+      if ((opts.impersonateStatus ?? 200) !== 200) {
+        return jsonResponse({ error: "denied" }, opts.impersonateStatus);
+      }
+      return jsonResponse({ accessToken: "test-wif-access-token", expireTime: new Date(Date.now() + 3600_000).toISOString() });
+    }
+    if (url.includes("/webmasters/v3/sites")) {
+      if ((opts.sitesStatus ?? 200) !== 200) return jsonResponse({ error: "no" }, opts.sitesStatus);
+      const sites = opts.sites ?? [BARBERS_SITE];
+      return jsonResponse({ siteEntry: sites.map((siteUrl) => ({ siteUrl })) });
+    }
+    if (url.includes("/metadata")) {
+      if ((opts.ga4MetadataStatus ?? 200) !== 200) return jsonResponse({ error: "no" }, opts.ga4MetadataStatus);
+      return jsonResponse({
+        name: opts.ga4MetadataName ?? `properties/${process.env.GA4_PROPERTY_ID_BARBERS || BARBERS_GA4_PROPERTY_ID}/metadata`,
+      });
+    }
+    return jsonResponse({ error: `unexpected ${url} ${init?.method || ""}` }, 500);
+  };
+}
+
+function setGscOAuthEnv() {
+  process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_ID = "test-client-id";
+  process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET = "test-not-a-real-secret";
+  process.env.GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN = "test-refresh";
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
+}
+
+function clearGscOAuthEnv() {
+  delete process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_ID;
+  delete process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET;
+  delete process.env.GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN;
+  delete process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL;
+  delete process.env.GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON;
+  delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  delete process.env.GCP_WORKLOAD_IDENTITY_PROVIDER;
+  delete process.env.GCP_SERVICE_ACCOUNT_EMAIL;
+}
+
+function setGa4OAuthEnv() {
+  process.env.GA4_PROPERTY_ID_BARBERS = BARBERS_GA4_PROPERTY_ID;
+  process.env.GA4_CLIENT_ID = "ga4-client-id";
+  process.env.GA4_CLIENT_SECRET = "ga4-not-a-real-secret";
+  process.env.GA4_REFRESH_TOKEN = "ga4-refresh";
+  delete process.env.GA4_PROPERTY_ID;
+}
+
+function clearGa4OAuthEnv() {
+  delete process.env.GA4_PROPERTY_ID;
+  delete process.env.GA4_PROPERTY_ID_BARBERS;
+  delete process.env.GA4_CLIENT_ID;
+  delete process.env.GA4_CLIENT_SECRET;
+  delete process.env.GA4_REFRESH_TOKEN;
+}
+
+function testServiceAccountJson() {
+  const { privateKey } = generateKeyPair("rsa", { modulusLength: 2048 });
+  return JSON.stringify({
+    client_email: AURA_MARKETING_SERVICE_ACCOUNT_EMAIL,
+    private_key: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+  });
+}
 
 async function http(pathName: string, opts: { method?: string; token?: string; body?: unknown } = {}) {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -129,8 +238,22 @@ test("connection statuses stay distinct and never collapse", () => {
   );
   assert.equal(
     isAuthenticatedSynchronizationVerified({ officialApiHttpStatus: 200, usedOfficialAuth: true }),
+    false,
+  );
+  assert.equal(
+    isAuthenticatedSynchronizationVerified({
+      officialApiHttpStatus: 200,
+      usedOfficialAuth: true,
+      propertyMatched: true,
+    }),
     true,
   );
+  assert.equal(gscPropertyMatchesProduct("sc-domain:ifcdcbarbersapp.com", "barbers"), true);
+  assert.equal(gscPropertyMatchesProduct("https://ifcdc.org/", "barbers"), false);
+  assert.equal(ga4PropertyMatches(BARBERS_GA4_PROPERTY_ID, `properties/${BARBERS_GA4_PROPERTY_ID}/metadata`), true);
+  assert.equal(PRODUCT_GA4_PROPERTY_ENV.barbers, "GA4_PROPERTY_ID_BARBERS");
+  assert.equal(PRODUCT_GA4_PROPERTY_ENV.education, null);
+  assert.equal(PRODUCT_GSC_PROPERTY_HOSTS.barbers[0], "ifcdcbarbersapp.com");
 });
 
 test("unauthenticated HTTP is 401", async () => {
@@ -200,57 +323,54 @@ test("authenticated sync without credentials stays unverified and does not inven
 });
 
 test("authenticated sync HTTP 200 with env material sets verified; non-200 does not", async () => {
-  process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_ID = "test-client-id";
-  process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET = "test-not-a-real-secret";
-  process.env.GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN = "test-refresh";
+  setGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
   const denied = await attemptAuthenticatedSync({
     productKey: "barbers",
     provider: "gsc",
-    fetchImpl: async () => new Response("no", { status: 401 }),
+    fetchImpl: googleFetchMock({ tokenStatus: 401 }),
   });
   assert.equal(denied.verified, false);
   assert.equal(denied.officialApiHttpStatus, 401);
+  resetGoogleMarketingTokenCache();
   const ok = await attemptAuthenticatedSync({
     productKey: "barbers",
     provider: "gsc",
-    fetchImpl: async () => new Response("{}", { status: 200 }),
+    fetchImpl: googleFetchMock({}),
   });
   assert.equal(ok.verified, true);
   assert.equal(ok.officialApiHttpStatus, 200);
-  process.env.GA4_PROPERTY_ID = "properties/000000000";
-  process.env.GA4_CLIENT_ID = "ga4-client-id";
-  process.env.GA4_CLIENT_SECRET = "ga4-not-a-real-secret";
-  process.env.GA4_REFRESH_TOKEN = "ga4-refresh";
+  assert.equal(ok.propertyMatched, true);
+  assert.equal(assertNoSecretLeak(ok), true);
+  assert.equal(JSON.stringify(ok).includes("test-access-token"), false);
+  setGa4OAuthEnv();
+  resetGoogleMarketingTokenCache();
   const ga4Denied = await attemptAuthenticatedSync({
     productKey: "barbers",
     provider: "ga4",
-    fetchImpl: async () => new Response("no", { status: 403 }),
+    fetchImpl: googleFetchMock({ ga4MetadataStatus: 403 }),
   });
   assert.equal(ga4Denied.verified, false);
+  resetGoogleMarketingTokenCache();
   const ga4Ok = await attemptAuthenticatedSync({
     productKey: "barbers",
     provider: "ga4",
-    fetchImpl: async () => new Response("{}", { status: 200 }),
+    fetchImpl: googleFetchMock({}),
   });
   assert.equal(ga4Ok.verified, true);
   assert.equal(ga4Ok.officialApiHttpStatus, 200);
-  delete process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_ID;
-  delete process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET;
-  delete process.env.GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN;
-  delete process.env.GA4_PROPERTY_ID;
-  delete process.env.GA4_CLIENT_ID;
-  delete process.env.GA4_CLIENT_SECRET;
-  delete process.env.GA4_REFRESH_TOKEN;
+  clearGscOAuthEnv();
+  clearGa4OAuthEnv();
+  resetGoogleMarketingTokenCache();
 });
 
 test("tenant isolation: barbers keyword rows do not leak into education", async () => {
-  process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_ID = "test-client-id";
-  process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET = "test-not-a-real-secret";
-  process.env.GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN = "test-refresh";
+  setGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
   const barbersSync = await attemptAuthenticatedSync({
     productKey: "barbers",
     provider: "gsc",
-    fetchImpl: async () => new Response("{}", { status: 200 }),
+    fetchImpl: googleFetchMock({}),
   });
   assert.equal(barbersSync.verified, true);
   const barbers = await listKeywords("barbers");
@@ -272,9 +392,8 @@ test("tenant isolation: barbers keyword rows do not leak into education", async 
   const barbersDash = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
   assert.equal(barbersDash.connections.gsc.flags.authenticatedSynchronizationVerified, true);
   assert.ok((barbersDash.keywords as Array<{ query: string }>).some((row) => row.query === "IFCDC Barbers"));
-  delete process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_ID;
-  delete process.env.GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET;
-  delete process.env.GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN;
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
 });
 
 test("public discovery uses public HTTP 200 only", async () => {
@@ -350,4 +469,193 @@ test("route, flag, env names, and render.yaml stay freeze-safe", () => {
   assert.equal(GOOGLE_API_INVESTIGATION.appleAppStoreAnalytics.officialFreeApi, "UNVERIFIED");
   const engine = readFileSync(fileURLToPath(new URL("../server/hq/marketingSeoEngine.ts", import.meta.url)), "utf8");
   assert.equal(/AIzaSy|sk_live_|ya29\.[A-Za-z0-9_-]{10,}/.test(engine), false);
+  assert.equal(/Authorization:\s*["'`]Bearer env-only/.test(engine), false);
+  assert.equal(engine.includes("gtag("), false);
+  assert.equal(GOOGLE_MARKETING_ENV_NAMES.ga4PropertyIdBarbers, "GA4_PROPERTY_ID_BARBERS");
+  assert.equal(GOOGLE_MARKETING_ENV_NAMES.gscServiceAccountJson, "GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON");
+  const pageHtml = readFileSync(fileURLToPath(new URL("../client/src/pages/hq/MarketingSeoCommandCenterPage.tsx", import.meta.url)), "utf8");
+  assert.equal(pageHtml.includes("GTM-KQRMQ6JT"), false);
+  assert.equal(pageHtml.includes("gtag/js"), false);
+  const pkg = readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8");
+  assert.match(pkg, /"bufferutil"/);
+});
+
+test("SA JWT path mocked 200/401 for GSC and GA4", async () => {
+  process.env.GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON = testServiceAccountJson();
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
+  process.env.GA4_PROPERTY_ID_BARBERS = BARBERS_GA4_PROPERTY_ID;
+  resetGoogleMarketingTokenCache();
+  const denied = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({ tokenStatus: 401 }),
+  });
+  assert.equal(denied.verified, false);
+  assert.equal(denied.reason, "service_account_denied");
+  resetGoogleMarketingTokenCache();
+  const gscOk = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({}),
+  });
+  assert.equal(gscOk.verified, true);
+  assert.equal(gscOk.authSource, "service_account");
+  assert.equal(assertNoSecretLeak(gscOk), true);
+  assert.equal(JSON.stringify(gscOk).includes("BEGIN PRIVATE KEY"), false);
+  resetGoogleMarketingTokenCache();
+  const ga4Denied = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({ tokenStatus: 401 }),
+  });
+  assert.equal(ga4Denied.verified, false);
+  resetGoogleMarketingTokenCache();
+  const ga4Ok = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({}),
+  });
+  assert.equal(ga4Ok.verified, true);
+  assert.equal(ga4Ok.propertyMatched, true);
+  assert.equal(ga4Ok.authSource, "service_account");
+  clearGscOAuthEnv();
+  clearGa4OAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("property mismatch stays unverified even on HTTP 200", async () => {
+  setGscOAuthEnv();
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = "https://ifcdc.org/";
+  resetGoogleMarketingTokenCache();
+  const mismatch = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({ sites: ["https://ifcdc.org/"] }),
+  });
+  assert.equal(mismatch.verified, false);
+  assert.equal(mismatch.propertyMatched, false);
+  assert.equal(mismatch.officialApiHttpStatus, 200);
+  assert.match(String(mismatch.reason), /property_mismatch/);
+  setGa4OAuthEnv();
+  resetGoogleMarketingTokenCache();
+  const ga4Mismatch = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({ ga4MetadataName: "properties/999999/metadata" }),
+  });
+  assert.equal(ga4Mismatch.verified, false);
+  assert.equal(ga4Mismatch.propertyMatched, false);
+  clearGscOAuthEnv();
+  clearGa4OAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("GA4 567621292 only maps to barbers", () => {
+  process.env.GA4_PROPERTY_ID_BARBERS = BARBERS_GA4_PROPERTY_ID;
+  process.env.GA4_PROPERTY_ID = BARBERS_GA4_PROPERTY_ID;
+  assert.equal(ga4PropertyIdForProduct("barbers"), BARBERS_GA4_PROPERTY_ID);
+  assert.equal(ga4PropertyIdForProduct("education"), "");
+  assert.equal(ga4PropertyIdForProduct("beauty_store"), "");
+  assert.equal(ga4PropertyIdForProduct("ifcdc_org"), "");
+  delete process.env.GA4_PROPERTY_ID_BARBERS;
+  delete process.env.GA4_PROPERTY_ID;
+});
+
+test("token cache refreshes before expiry; tokens omitted from payloads", async () => {
+  setGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+  let tokenCalls = 0;
+  const fetchImpl = googleFetchMock({
+    onToken: () => {
+      tokenCalls += 1;
+    },
+  });
+  const first = await attemptAuthenticatedSync({ productKey: "barbers", provider: "gsc", fetchImpl });
+  assert.equal(first.verified, true);
+  assert.equal(first.tokenRefreshed, true);
+  assert.equal(tokenCalls, 1);
+  const second = await attemptAuthenticatedSync({ productKey: "barbers", provider: "gsc", fetchImpl });
+  assert.equal(second.tokenRefreshed, false);
+  assert.equal(tokenCalls, 1);
+  seedGoogleMarketingTokenCache({
+    provider: "gsc",
+    source: "oauth",
+    token: "stale-access-token",
+    expiresAt: Date.now() + 10_000,
+  });
+  const third = await attemptAuthenticatedSync({ productKey: "barbers", provider: "gsc", fetchImpl });
+  assert.equal(third.tokenRefreshed, true);
+  assert.equal(tokenCalls, 2);
+  assert.equal(JSON.stringify(first).includes("test-access-token"), false);
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("WIF/OIDC path mocked 200 without private key JSON", async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "wif-"));
+  const tokenFile = path.join(tmp, "oidc");
+  const credFile = path.join(tmp, "adc.json");
+  writeFileSync(tokenFile, "render-oidc-token", "utf8");
+  writeFileSync(
+    credFile,
+    JSON.stringify({
+      type: "external_account",
+      audience: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/render",
+      subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+      token_url: GOOGLE_STS_TOKEN_URL,
+      service_account_impersonation_url: `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${AURA_MARKETING_SERVICE_ACCOUNT_EMAIL}:generateAccessToken`,
+      credential_source: { file: tokenFile },
+    }),
+    "utf8",
+  );
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = credFile;
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
+  resetGoogleMarketingTokenCache();
+  const ok = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({}),
+  });
+  assert.equal(ok.verified, true);
+  assert.equal(ok.authSource, "wif");
+  assert.equal(JSON.stringify(ok).includes("render-oidc-token"), false);
+  rmSync(tmp, { recursive: true, force: true });
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("readonly scopes only; HQ does not inject gtag", () => {
+  assert.deepEqual(requestedGoogleMarketingScopes(), [
+    "https://www.googleapis.com/auth/webmasters.readonly",
+    "https://www.googleapis.com/auth/analytics.readonly",
+  ]);
+  assert.equal(googleMarketingJwtScope("gsc"), GOOGLE_READONLY_SCOPES.gsc);
+  assert.equal(googleMarketingJwtScope("ga4"), GOOGLE_READONLY_SCOPES.ga4);
+  assert.throws(
+    () => assertReadonlyMarketingScopesOnly("https://www.googleapis.com/auth/webmasters"),
+    /write Google marketing scopes|extra Google marketing scopes/,
+  );
+  assert.deepEqual(extraGoogleMarketingScopes("https://www.googleapis.com/auth/indexing"), [
+    "https://www.googleapis.com/auth/indexing",
+  ]);
+  const auth = readFileSync(fileURLToPath(new URL("../server/hq/googleMarketingAuth.ts", import.meta.url)), "utf8");
+  const scopeHits = [...auth.matchAll(/https:\/\/www\.googleapis\.com\/auth\/[A-Za-z.]+/g)].map((m) => m[0]);
+  for (const scope of scopeHits) {
+    assert.ok(
+      scope === GOOGLE_READONLY_SCOPES.gsc ||
+        scope === GOOGLE_READONLY_SCOPES.ga4 ||
+        scope === "https://www.googleapis.com/auth/iam",
+      `unexpected scope in googleMarketingAuth.ts: ${scope}`,
+    );
+  }
+  const walkthrough = readFileSync(
+    fileURLToPath(new URL("../Documents/products/IFCDC-MARKETING-SEO-AURA-GOOGLE-SA-AUTH.md", import.meta.url)),
+    "utf8",
+  );
+  assert.match(walkthrough, /ifcdc-aura-marketing@formal-era-458421-u7\.iam\.gserviceaccount.com/);
+  assert.match(walkthrough, /GA4_PROPERTY_ID_BARBERS=567621292/);
+  assert.match(walkthrough, /sc-domain:ifcdcbarbersapp.com/);
+  assert.match(walkthrough, /Workload Identity Federation/);
+  assert.match(walkthrough, /GTM-KQRMQ6JT/);
+  assert.match(walkthrough, /ifcdc-barbers-backend696\/pull\/37/);
 });
