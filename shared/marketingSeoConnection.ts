@@ -22,6 +22,9 @@ export const AURA_MARKETING_SERVICE_ACCOUNT_EMAIL =
 
 export const AURA_MARKETING_GCP_PROJECT_ID = "formal-era-458421-u7";
 
+/** Founder-verified GCP project number. Public ID, not a secret. */
+export const AURA_MARKETING_GCP_PROJECT_NUMBER = "959424837728";
+
 /** Founder-confirmed WIF pool in formal-era-458421-u7. Not a secret. */
 export const AURA_MARKETING_WIF_POOL_ID = "ifcdc-aura-render";
 
@@ -29,16 +32,72 @@ export const AURA_MARKETING_WIF_POOL_ID = "ifcdc-aura-render";
 export const AURA_MARKETING_WIF_PROVIDER_ID = "ifcdc-hq";
 
 /**
- * Resource-name suffix. GCP WIF audiences use project *number* (UNVERIFIED in-repo),
- * then this pool/provider path. Do not invent a project number.
+ * Exact WIF provider resource. GCP audiences use project *number*, then this path.
  */
 export const AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX =
   `locations/global/workloadIdentityPools/${AURA_MARKETING_WIF_POOL_ID}/providers/${AURA_MARKETING_WIF_PROVIDER_ID}`;
 
-/** Render managed OIDC issuer template. Workspace ID is UNVERIFIED in-repo. */
+export const AURA_MARKETING_WIF_PROVIDER_RESOURCE =
+  `projects/${AURA_MARKETING_GCP_PROJECT_NUMBER}/${AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX}`;
+
+/** Official Google STS / IAM Credentials hosts. HTTPS only. Exact hostname match. */
+export const GOOGLE_STS_ALLOWED_HOST = "sts.googleapis.com";
+export const GOOGLE_IAM_CREDENTIALS_ALLOWED_HOST = "iamcredentials.googleapis.com";
+
+export const GOOGLE_STS_TOKEN_URL = "https://sts.googleapis.com/v1/token";
+
+/** Render managed OIDC issuer template (official Render docs). */
 export const RENDER_OIDC_ISSUER_TEMPLATE = "https://oidc.render.com/{WORKSPACE_ID}";
 
-export const RENDER_WORKSPACE_ID_IN_REPO = "UNVERIFIED";
+/** Founder-transcribed Render workspace ID (tea-…). Public ID, not a secret. */
+export const RENDER_WORKSPACE_ID_FOUNDER_TRANSCRIBED = "tea-d69ppqbh46gs7383lb40";
+
+/** Founder-transcribed HQ Render service ID. Public ID, not a secret. */
+export const RENDER_HQ_SERVICE_ID_FOUNDER_TRANSCRIBED = "srv-d8ut5bg0697c73eu6v5g";
+
+/**
+ * Render API verification of workspace/service metadata.
+ * Workspace issuer was confirmed via public OIDC discovery (no RENDER_API_KEY).
+ * Service ID remains Founder-transcribed only.
+ */
+export const RENDER_WORKSPACE_ID_IN_REPO = RENDER_WORKSPACE_ID_FOUNDER_TRANSCRIBED;
+export const RENDER_OIDC_ISSUER_FOUNDER_TRANSCRIBED =
+  `https://oidc.render.com/${RENDER_WORKSPACE_ID_FOUNDER_TRANSCRIBED}`;
+export const RENDER_METADATA_VERIFICATION = {
+  workspaceId: "OIDC_DISCOVERY_VERIFIED",
+  hqServiceId: "FOUNDER_TRANSCRIBED_RENDER_API_UNVERIFIED",
+  renderApiKey: "ABSENT",
+} as const;
+
+/** Exact Barbers Search Console domain property. URL-prefix form must not match. */
+export const BARBERS_GSC_SITE_URL = "sc-domain:ifcdcbarbersapp.com";
+
+function parseHttpsUrl(raw: string): URL | null {
+  try {
+    const u = new URL(String(raw || "").trim());
+    if (u.protocol !== "https:") return null;
+    if (u.username || u.password) return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
+
+function hostnameIsExact(url: URL, allowedHost: string): boolean {
+  return url.hostname === allowedHost;
+}
+
+/** Reject spoofed STS hosts. Exact hostname sts.googleapis.com, https only. */
+export function isOfficialGoogleStsHttpsUrl(raw: string): boolean {
+  const u = parseHttpsUrl(raw);
+  return Boolean(u && hostnameIsExact(u, GOOGLE_STS_ALLOWED_HOST));
+}
+
+/** Reject spoofed IAM Credentials hosts. Exact hostname iamcredentials.googleapis.com, https only. */
+export function isOfficialGoogleIamCredentialsHttpsUrl(raw: string): boolean {
+  const u = parseHttpsUrl(raw);
+  return Boolean(u && hostnameIsExact(u, GOOGLE_IAM_CREDENTIALS_ALLOWED_HOST));
+}
 
 export function auraMarketingImpersonationUrl(
   email: string = AURA_MARKETING_SERVICE_ACCOUNT_EMAIL,
@@ -46,20 +105,24 @@ export function auraMarketingImpersonationUrl(
   return `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${email}:generateAccessToken`;
 }
 
+export function normalizeWifProviderResource(providerResource: string): string {
+  return String(providerResource || "")
+    .trim()
+    .replace(/^https:\/\/iam\.googleapis\.com\//, "")
+    .replace(/^\/\/iam\.googleapis\.com\//, "")
+    .replace(/^\/+/, "");
+}
+
+/** Exact WIF provider resource only (project number + pool + provider). */
 export function wifProviderMatchesAuraMarketing(providerResource: string): boolean {
-  const n = String(providerResource || "").trim();
-  if (!n) return false;
-  return (
-    n.includes(`/workloadIdentityPools/${AURA_MARKETING_WIF_POOL_ID}/`) &&
-    (n.endsWith(`/providers/${AURA_MARKETING_WIF_PROVIDER_ID}`) ||
-      n.includes(`/providers/${AURA_MARKETING_WIF_PROVIDER_ID}`) ||
-      n.includes(`/providers/${AURA_MARKETING_WIF_PROVIDER_ID}/`))
-  );
+  return normalizeWifProviderResource(providerResource) === AURA_MARKETING_WIF_PROVIDER_RESOURCE;
 }
 
 export function impersonationUrlTargetsAuraMarketingSa(url: string): boolean {
-  const n = String(url || "").trim();
-  return n.includes(`serviceAccounts/${AURA_MARKETING_SERVICE_ACCOUNT_EMAIL}:generateAccessToken`);
+  if (!isOfficialGoogleIamCredentialsHttpsUrl(url)) return false;
+  const u = parseHttpsUrl(url);
+  if (!u) return false;
+  return u.pathname === `/v1/projects/-/serviceAccounts/${AURA_MARKETING_SERVICE_ACCOUNT_EMAIL}:generateAccessToken`;
 }
 
 /** Founder-verified Barbers GA4 numeric property. Not a Measurement ID. */
@@ -228,6 +291,9 @@ export function normalizeGscSiteUrl(siteUrl: string): string {
 }
 
 export function gscPropertyMatchesProduct(siteUrl: string, productKey: MarketingProductKey): boolean {
+  if (productKey === "barbers") {
+    return String(siteUrl || "").trim() === BARBERS_GSC_SITE_URL;
+  }
   const host = gscSiteHost(siteUrl);
   return PRODUCT_GSC_PROPERTY_HOSTS[productKey].includes(host);
 }

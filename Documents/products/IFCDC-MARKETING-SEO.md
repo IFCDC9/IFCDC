@@ -56,7 +56,7 @@ Connection requirements:
 
 1. Founder already owns the Search Console property and GA4 property. Do **not** create Google Cloud billing or spend for this HQ module.
 2. Enable Search Console API and Analytics Data API on that existing project.
-3. Prefer Render WIF (Pro, pool `ifcdc-aura-render`, OIDC provider `ifcdc-hq`) impersonating `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com`. Issuer `https://oidc.render.com/{WORKSPACE_ID}` (workspace ID UNVERIFIED in-repo). JSON key in `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` is a later Founder step if WIF is unavailable. OAuth refresh remains valid. Do not set Render env in this PR.
+3. Prefer Render WIF (Pro, pool `ifcdc-aura-render`, OIDC provider `ifcdc-hq`) impersonating `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com`. Issuer `https://oidc.render.com/tea-d69ppqbh46gs7383lb40` (official pattern `https://oidc.render.com/{WORKSPACE_ID}`; workspace OIDC discovery verified; HQ service ID Founder-transcribed / Render API UNVERIFIED). Exact GSC property `sc-domain:ifcdcbarbersapp.com`. JSON key in `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` is a later Founder step if WIF is unavailable. OAuth refresh remains valid. Do not set Render env in this PR.
 4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200** **and** exact Barbers property match. HTTP 401/403, missing env, property mismatch, or public `ifcdc.org` 200 is not verified. Removing or changing `GA4_PROPERTY_ID_BARBERS` marks stored metrics **stale-unverified** and does not treat them as live sessions.
 5. `HQ_MARKETING_SEO_ENABLED` defaults **false**. Preview is Founder/owner only.
 

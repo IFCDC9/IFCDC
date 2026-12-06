@@ -44,15 +44,24 @@ const {
   gscPropertyMatchesProduct,
   marketingRecordFreshness,
   BARBERS_GA4_PROPERTY_ID,
+  BARBERS_GSC_SITE_URL,
   AURA_MARKETING_SERVICE_ACCOUNT_EMAIL,
   AURA_MARKETING_GCP_PROJECT_ID,
+  AURA_MARKETING_GCP_PROJECT_NUMBER,
   AURA_MARKETING_WIF_POOL_ID,
   AURA_MARKETING_WIF_PROVIDER_ID,
+  AURA_MARKETING_WIF_PROVIDER_RESOURCE,
   AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX,
   RENDER_OIDC_ISSUER_TEMPLATE,
+  RENDER_OIDC_ISSUER_FOUNDER_TRANSCRIBED,
   RENDER_WORKSPACE_ID_IN_REPO,
+  RENDER_WORKSPACE_ID_FOUNDER_TRANSCRIBED,
+  RENDER_HQ_SERVICE_ID_FOUNDER_TRANSCRIBED,
+  RENDER_METADATA_VERIFICATION,
   auraMarketingImpersonationUrl,
   impersonationUrlTargetsAuraMarketingSa,
+  isOfficialGoogleIamCredentialsHttpsUrl,
+  isOfficialGoogleStsHttpsUrl,
   wifProviderMatchesAuraMarketing,
   assertReadonlyMarketingScopesOnly,
   extraGoogleMarketingScopes,
@@ -97,7 +106,7 @@ const finance = jwt.sign({ id: "fin", role: "finance", email: "finance@example.t
 const executive = jwt.sign({ id: "exec", role: "executive", email: "exec@example.test" }, JWT_SECRET);
 const barber = jwt.sign({ id: "barber1", role: "barber", email: "barber@example.test" }, JWT_SECRET);
 
-const BARBERS_SITE = "sc-domain:ifcdcbarbersapp.com";
+const BARBERS_SITE = BARBERS_GSC_SITE_URL;
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -118,14 +127,14 @@ function googleFetchMock(opts: {
 } = {}) {
   return async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    if (url === GOOGLE_OAUTH_TOKEN_URL || url === GOOGLE_STS_TOKEN_URL || url.includes("sts.googleapis.com")) {
+    if (url === GOOGLE_OAUTH_TOKEN_URL || url === GOOGLE_STS_TOKEN_URL) {
       opts.onToken?.();
       if ((opts.tokenStatus ?? opts.stsStatus ?? 200) !== 200) {
         return jsonResponse({ error: "denied" }, opts.tokenStatus ?? opts.stsStatus ?? 401);
       }
       return jsonResponse(opts.tokenBody ?? { access_token: "test-access-token", expires_in: 3600 });
     }
-    if (url.includes("iamcredentials.googleapis.com") && url.includes("generateAccessToken")) {
+    if (url === auraMarketingImpersonationUrl()) {
       opts.onToken?.();
       if ((opts.impersonateStatus ?? 200) !== 200) {
         return jsonResponse({ error: "denied" }, opts.impersonateStatus);
@@ -194,25 +203,38 @@ function testServiceAccountJson() {
   });
 }
 
-function writeRenderWifAdc() {
+function writeRenderWifAdc(opts: {
+  audience?: string;
+  tokenUrl?: string;
+  impersonationUrl?: string;
+} = {}) {
   const tmp = mkdtempSync(path.join(tmpdir(), "wif-"));
   const tokenFile = path.join(tmp, "oidc");
   const credFile = path.join(tmp, "adc.json");
   writeFileSync(tokenFile, "render-oidc-token", "utf8");
-  const audience = `//iam.googleapis.com/projects/unverified-gcp-project-number/${AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX}`;
+  const audience = opts.audience ?? `//iam.googleapis.com/${AURA_MARKETING_WIF_PROVIDER_RESOURCE}`;
   writeFileSync(
     credFile,
     JSON.stringify({
       type: "external_account",
       audience,
       subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
-      token_url: GOOGLE_STS_TOKEN_URL,
-      service_account_impersonation_url: auraMarketingImpersonationUrl(),
+      token_url: opts.tokenUrl ?? GOOGLE_STS_TOKEN_URL,
+      service_account_impersonation_url: opts.impersonationUrl ?? auraMarketingImpersonationUrl(),
       credential_source: { file: tokenFile },
     }),
     "utf8",
   );
   return { tmp, credFile, audience };
+}
+
+function recordingFetch(inner: typeof fetch) {
+  const urls: string[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    urls.push(String(input));
+    return inner(input, init);
+  };
+  return { fetchImpl, urls };
 }
 
 async function http(pathName: string, opts: { method?: string; token?: string; body?: unknown } = {}) {
@@ -288,6 +310,7 @@ test("connection statuses stay distinct and never collapse", () => {
     true,
   );
   assert.equal(gscPropertyMatchesProduct("sc-domain:ifcdcbarbersapp.com", "barbers"), true);
+  assert.equal(gscPropertyMatchesProduct("https://ifcdcbarbersapp.com/", "barbers"), false);
   assert.equal(gscPropertyMatchesProduct("https://ifcdc.org/", "barbers"), false);
   assert.equal(ga4PropertyMatches(BARBERS_GA4_PROPERTY_ID, `properties/${BARBERS_GA4_PROPERTY_ID}/metadata`), true);
   assert.equal(PRODUCT_GA4_PROPERTY_ENV.barbers, "GA4_PROPERTY_ID_BARBERS");
@@ -730,25 +753,12 @@ test("WIF token cache renews before expiry using OIDC→STS→impersonate", asyn
   resetGoogleMarketingTokenCache();
 });
 
-test("WIF rejects wrong pool/provider or wrong SA identity", async () => {
-  const tmp = mkdtempSync(path.join(tmpdir(), "wif-bad-"));
-  const tokenFile = path.join(tmp, "oidc");
-  const credFile = path.join(tmp, "adc.json");
-  writeFileSync(tokenFile, "render-oidc-token", "utf8");
-  writeFileSync(
-    credFile,
-    JSON.stringify({
-      type: "external_account",
-      audience: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/wrong-pool/providers/wrong",
-      subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
-      token_url: GOOGLE_STS_TOKEN_URL,
-      service_account_impersonation_url: auraMarketingImpersonationUrl(),
-      credential_source: { file: tokenFile },
-    }),
-    "utf8",
-  );
-  process.env.GOOGLE_APPLICATION_CREDENTIALS = credFile;
+test("WIF rejects wrong pool/provider, project number, or wrong SA identity", async () => {
   process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
+  const wrongPool = writeRenderWifAdc({
+    audience: `//iam.googleapis.com/projects/${AURA_MARKETING_GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/wrong-pool/providers/${AURA_MARKETING_WIF_PROVIDER_ID}`,
+  });
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = wrongPool.credFile;
   resetGoogleMarketingTokenCache();
   const mismatch = await attemptAuthenticatedSync({
     productKey: "barbers",
@@ -757,28 +767,116 @@ test("WIF rejects wrong pool/provider or wrong SA identity", async () => {
   });
   assert.equal(mismatch.verified, false);
   assert.equal(mismatch.reason, "wif_provider_mismatch");
-  writeFileSync(
-    credFile,
-    JSON.stringify({
-      type: "external_account",
-      audience: `//iam.googleapis.com/projects/unverified-gcp-project-number/${AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX}`,
-      subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
-      token_url: GOOGLE_STS_TOKEN_URL,
-      service_account_impersonation_url:
-        "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/other@example.iam.gserviceaccount.com:generateAccessToken",
-      credential_source: { file: tokenFile },
-    }),
-    "utf8",
-  );
+  rmSync(wrongPool.tmp, { recursive: true, force: true });
+
+  const wrongProject = writeRenderWifAdc({
+    audience: `//iam.googleapis.com/projects/000000000000/${AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX}`,
+  });
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = wrongProject.credFile;
   resetGoogleMarketingTokenCache();
-  const wrongSa = await attemptAuthenticatedSync({
+  const projectMismatch = await attemptAuthenticatedSync({
     productKey: "barbers",
     provider: "gsc",
     fetchImpl: googleFetchMock({}),
   });
-  assert.equal(wrongSa.verified, false);
-  assert.equal(wrongSa.reason, "wif_wrong_service_identity");
-  rmSync(tmp, { recursive: true, force: true });
+  assert.equal(projectMismatch.verified, false);
+  assert.equal(projectMismatch.reason, "wif_provider_mismatch");
+  rmSync(wrongProject.tmp, { recursive: true, force: true });
+
+  const alteredProvider = writeRenderWifAdc({
+    audience: `//iam.googleapis.com/projects/${AURA_MARKETING_GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${AURA_MARKETING_WIF_POOL_ID}/providers/ifcdc-hq-spoof`,
+  });
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = alteredProvider.credFile;
+  resetGoogleMarketingTokenCache();
+  const providerMismatch = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({}),
+  });
+  assert.equal(providerMismatch.verified, false);
+  assert.equal(providerMismatch.reason, "wif_provider_mismatch");
+  rmSync(alteredProvider.tmp, { recursive: true, force: true });
+
+  const wrongSa = writeRenderWifAdc({
+    impersonationUrl:
+      "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/other@example.iam.gserviceaccount.com:generateAccessToken",
+  });
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = wrongSa.credFile;
+  resetGoogleMarketingTokenCache();
+  const { fetchImpl, urls } = recordingFetch(googleFetchMock({}));
+  const wrongSaResult = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl,
+  });
+  assert.equal(wrongSaResult.verified, false);
+  assert.equal(wrongSaResult.reason, "wif_wrong_service_identity");
+  assert.equal(urls.length, 0);
+  rmSync(wrongSa.tmp, { recursive: true, force: true });
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("WIF rejects spoofed STS/IAM endpoints before transmitting tokens", async () => {
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
+  assert.equal(isOfficialGoogleStsHttpsUrl(GOOGLE_STS_TOKEN_URL), true);
+  assert.equal(isOfficialGoogleStsHttpsUrl("https://sts.googleapis.com.evil.test/v1/token"), false);
+  assert.equal(isOfficialGoogleStsHttpsUrl("http://sts.googleapis.com/v1/token"), false);
+  assert.equal(isOfficialGoogleIamCredentialsHttpsUrl(auraMarketingImpersonationUrl()), true);
+  assert.equal(
+    isOfficialGoogleIamCredentialsHttpsUrl(
+      "https://iamcredentials.googleapis.com.evil.test/v1/projects/-/serviceAccounts/x:generateAccessToken",
+    ),
+    false,
+  );
+
+  const spoofedSts = writeRenderWifAdc({ tokenUrl: "https://sts.googleapis.com.evil.test/v1/token" });
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = spoofedSts.credFile;
+  resetGoogleMarketingTokenCache();
+  const stsRecord = recordingFetch(googleFetchMock({}));
+  const stsRejected = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: stsRecord.fetchImpl,
+  });
+  assert.equal(stsRejected.verified, false);
+  assert.equal(stsRejected.reason, "wif_unofficial_sts_endpoint");
+  assert.equal(stsRecord.urls.length, 0);
+  rmSync(spoofedSts.tmp, { recursive: true, force: true });
+
+  const spoofedIam = writeRenderWifAdc({
+    impersonationUrl:
+      "https://iamcredentials.googleapis.com.evil.test/v1/projects/-/serviceAccounts/" +
+      `${AURA_MARKETING_SERVICE_ACCOUNT_EMAIL}:generateAccessToken`,
+  });
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = spoofedIam.credFile;
+  resetGoogleMarketingTokenCache();
+  const iamRecord = recordingFetch(googleFetchMock({}));
+  const iamRejected = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: iamRecord.fetchImpl,
+  });
+  assert.equal(iamRejected.verified, false);
+  assert.equal(iamRejected.reason, "wif_unofficial_iam_endpoint");
+  assert.equal(iamRecord.urls.length, 0);
+  rmSync(spoofedIam.tmp, { recursive: true, force: true });
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("GSC URL-prefix form is not the verified Barbers domain property", async () => {
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = "https://ifcdcbarbersapp.com/";
+  process.env.GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON = testServiceAccountJson();
+  resetGoogleMarketingTokenCache();
+  const mismatch = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({ sites: ["https://ifcdcbarbersapp.com/", BARBERS_SITE] }),
+  });
+  assert.equal(mismatch.verified, false);
+  assert.equal(mismatch.propertyMatched, false);
+  assert.match(String(mismatch.reason), /property_mismatch/);
   clearGscOAuthEnv();
   resetGoogleMarketingTokenCache();
 });
@@ -859,14 +957,26 @@ test("readonly scopes only; HQ does not inject gtag", () => {
   assert.match(walkthrough, /ifcdc-aura-render/);
   assert.match(walkthrough, /providers\/ifcdc-hq|OIDC provider: `ifcdc-hq`/);
   assert.match(walkthrough, /https:\/\/oidc\.render\.com\/\{WORKSPACE_ID\}/);
-  assert.match(walkthrough, /UNVERIFIED/);
+  assert.match(walkthrough, /https:\/\/oidc\.render\.com\/tea-d69ppqbh46gs7383lb40/);
+  assert.match(walkthrough, /FOUNDER_TRANSCRIBED_RENDER_API_UNVERIFIED/);
+  assert.match(walkthrough, /OIDC_DISCOVERY_VERIFIED/);
   assert.match(walkthrough, /GTM-KQRMQ6JT/);
   assert.match(walkthrough, /ifcdc-barbers-backend696\/pull\/37/);
   assert.equal(AURA_MARKETING_GCP_PROJECT_ID, "formal-era-458421-u7");
+  assert.equal(AURA_MARKETING_GCP_PROJECT_NUMBER, "959424837728");
   assert.equal(AURA_MARKETING_WIF_POOL_ID, "ifcdc-aura-render");
   assert.equal(AURA_MARKETING_WIF_PROVIDER_ID, "ifcdc-hq");
+  assert.equal(AURA_MARKETING_WIF_PROVIDER_RESOURCE, "projects/959424837728/locations/global/workloadIdentityPools/ifcdc-aura-render/providers/ifcdc-hq");
   assert.equal(RENDER_OIDC_ISSUER_TEMPLATE, "https://oidc.render.com/{WORKSPACE_ID}");
-  assert.equal(RENDER_WORKSPACE_ID_IN_REPO, "UNVERIFIED");
-  assert.equal(wifProviderMatchesAuraMarketing(`projects/n/${AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX}`), true);
-  assert.equal(wifProviderMatchesAuraMarketing("projects/n/locations/global/workloadIdentityPools/nope/providers/ifcdc-hq"), false);
+  assert.equal(RENDER_WORKSPACE_ID_IN_REPO, RENDER_WORKSPACE_ID_FOUNDER_TRANSCRIBED);
+  assert.equal(RENDER_WORKSPACE_ID_FOUNDER_TRANSCRIBED, "tea-d69ppqbh46gs7383lb40");
+  assert.equal(RENDER_HQ_SERVICE_ID_FOUNDER_TRANSCRIBED, "srv-d8ut5bg0697c73eu6v5g");
+  assert.equal(RENDER_OIDC_ISSUER_FOUNDER_TRANSCRIBED, "https://oidc.render.com/tea-d69ppqbh46gs7383lb40");
+  assert.equal(RENDER_METADATA_VERIFICATION.workspaceId, "OIDC_DISCOVERY_VERIFIED");
+  assert.equal(RENDER_METADATA_VERIFICATION.hqServiceId, "FOUNDER_TRANSCRIBED_RENDER_API_UNVERIFIED");
+  assert.equal(RENDER_METADATA_VERIFICATION.renderApiKey, "ABSENT");
+  assert.equal(wifProviderMatchesAuraMarketing(AURA_MARKETING_WIF_PROVIDER_RESOURCE), true);
+  assert.equal(wifProviderMatchesAuraMarketing(`projects/n/${AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX}`), false);
+  assert.equal(wifProviderMatchesAuraMarketing("projects/959424837728/locations/global/workloadIdentityPools/nope/providers/ifcdc-hq"), false);
+  assert.equal(impersonationUrlTargetsAuraMarketingSa(auraMarketingImpersonationUrl("other@example.iam.gserviceaccount.com")), false);
 });

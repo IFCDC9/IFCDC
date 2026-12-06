@@ -12,12 +12,15 @@ import {
   auraMarketingImpersonationUrl,
   GOOGLE_MARKETING_ENV_NAMES,
   GOOGLE_READONLY_SCOPES,
+  GOOGLE_STS_TOKEN_URL,
   impersonationUrlTargetsAuraMarketingSa,
+  isOfficialGoogleIamCredentialsHttpsUrl,
+  isOfficialGoogleStsHttpsUrl,
   wifProviderMatchesAuraMarketing,
 } from "../../shared/marketingSeoConnection";
 
 export const GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
-export const GOOGLE_STS_TOKEN_URL = "https://sts.googleapis.com/v1/token";
+export { GOOGLE_STS_TOKEN_URL };
 const SKEW_MS = 90_000;
 
 type TokenSource = "wif" | "service_account" | "oauth";
@@ -307,8 +310,19 @@ async function exchangeWorkloadIdentity(
   if (cfg.audience && !wifProviderMatchesAuraMarketing(cfg.audience)) {
     return { ok: false, reason: "wif_provider_mismatch", httpStatus: null };
   }
+  const stsUrl = cfg.tokenUrl || GOOGLE_STS_TOKEN_URL;
+  if (!isOfficialGoogleStsHttpsUrl(stsUrl)) {
+    return { ok: false, reason: "wif_unofficial_sts_endpoint", httpStatus: null };
+  }
+  const impersonationUrl = cfg.impersonationUrl || auraMarketingImpersonationUrl();
+  if (!isOfficialGoogleIamCredentialsHttpsUrl(impersonationUrl)) {
+    return { ok: false, reason: "wif_unofficial_iam_endpoint", httpStatus: null };
+  }
+  if (!impersonationUrlTargetsAuraMarketingSa(impersonationUrl)) {
+    return { ok: false, reason: "wif_wrong_service_identity", httpStatus: null };
+  }
   try {
-    const stsRes = await fetchImpl(cfg.tokenUrl || GOOGLE_STS_TOKEN_URL, {
+    const stsRes = await fetchImpl(stsUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -328,10 +342,6 @@ async function exchangeWorkloadIdentity(
         reason: stsRes.status === 401 || stsRes.status === 403 ? "wif_denied" : "wif_failed",
         httpStatus: stsRes.status,
       };
-    }
-    const impersonationUrl = cfg.impersonationUrl || auraMarketingImpersonationUrl();
-    if (!impersonationUrlTargetsAuraMarketingSa(impersonationUrl)) {
-      return { ok: false, reason: "wif_wrong_service_identity", httpStatus: null };
     }
     const impRes = await fetchImpl(impersonationUrl, {
       method: "POST",
