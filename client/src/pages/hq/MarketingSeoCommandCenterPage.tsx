@@ -191,7 +191,7 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
               {connectionPanel("Google Analytics 4", "ga4")}
               <HqPanel title="Auth setup (env only)" subtitle="Names, never secret values">
                 <ul style={{ color: "var(--hq-text-muted)", fontSize: "0.85rem" }}>
-                  <li>Prefer keyless Render WIF (Pro+) impersonating ifcdc-aura-marketing@…. JSON key is later only if WIF is unavailable. Do not generate keys from HQ.</li>
+                  <li>Prefer keyless Render WIF (Pro+) pool ifcdc-aura-render / OIDC provider ifcdc-hq impersonating ifcdc-aura-marketing@…. JSON key is later only if WIF is unavailable. Do not generate keys from HQ.</li>
                   <li>Barbers GSC is sc-domain:ifcdcbarbersapp.com. Barbers GA4 is GA4_PROPERTY_ID_BARBERS=567621292 only. Global GA4_PROPERTY_ID is ignored.</li>
                   <li>Readonly scopes only: webmasters.readonly and analytics.readonly. Access tokens never appear in HQ JSON.</li>
                   <li>Removed or changed GA4 mapping is stale-unverified. Stored metrics are not live sessions.</li>

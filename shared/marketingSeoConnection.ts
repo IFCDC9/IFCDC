@@ -22,6 +22,46 @@ export const AURA_MARKETING_SERVICE_ACCOUNT_EMAIL =
 
 export const AURA_MARKETING_GCP_PROJECT_ID = "formal-era-458421-u7";
 
+/** Founder-confirmed WIF pool in formal-era-458421-u7. Not a secret. */
+export const AURA_MARKETING_WIF_POOL_ID = "ifcdc-aura-render";
+
+/** Founder-confirmed OIDC provider id (Render service ifcdc-hq). Not a secret. */
+export const AURA_MARKETING_WIF_PROVIDER_ID = "ifcdc-hq";
+
+/**
+ * Resource-name suffix. GCP WIF audiences use project *number* (UNVERIFIED in-repo),
+ * then this pool/provider path. Do not invent a project number.
+ */
+export const AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX =
+  `locations/global/workloadIdentityPools/${AURA_MARKETING_WIF_POOL_ID}/providers/${AURA_MARKETING_WIF_PROVIDER_ID}`;
+
+/** Render managed OIDC issuer template. Workspace ID is UNVERIFIED in-repo. */
+export const RENDER_OIDC_ISSUER_TEMPLATE = "https://oidc.render.com/{WORKSPACE_ID}";
+
+export const RENDER_WORKSPACE_ID_IN_REPO = "UNVERIFIED";
+
+export function auraMarketingImpersonationUrl(
+  email: string = AURA_MARKETING_SERVICE_ACCOUNT_EMAIL,
+): string {
+  return `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${email}:generateAccessToken`;
+}
+
+export function wifProviderMatchesAuraMarketing(providerResource: string): boolean {
+  const n = String(providerResource || "").trim();
+  if (!n) return false;
+  return (
+    n.includes(`/workloadIdentityPools/${AURA_MARKETING_WIF_POOL_ID}/`) &&
+    (n.endsWith(`/providers/${AURA_MARKETING_WIF_PROVIDER_ID}`) ||
+      n.includes(`/providers/${AURA_MARKETING_WIF_PROVIDER_ID}`) ||
+      n.includes(`/providers/${AURA_MARKETING_WIF_PROVIDER_ID}/`))
+  );
+}
+
+export function impersonationUrlTargetsAuraMarketingSa(url: string): boolean {
+  const n = String(url || "").trim();
+  return n.includes(`serviceAccounts/${AURA_MARKETING_SERVICE_ACCOUNT_EMAIL}:generateAccessToken`);
+}
+
 /** Founder-verified Barbers GA4 numeric property. Not a Measurement ID. */
 export const BARBERS_GA4_PROPERTY_ID = "567621292";
 

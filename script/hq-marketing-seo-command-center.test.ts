@@ -45,6 +45,15 @@ const {
   marketingRecordFreshness,
   BARBERS_GA4_PROPERTY_ID,
   AURA_MARKETING_SERVICE_ACCOUNT_EMAIL,
+  AURA_MARKETING_GCP_PROJECT_ID,
+  AURA_MARKETING_WIF_POOL_ID,
+  AURA_MARKETING_WIF_PROVIDER_ID,
+  AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX,
+  RENDER_OIDC_ISSUER_TEMPLATE,
+  RENDER_WORKSPACE_ID_IN_REPO,
+  auraMarketingImpersonationUrl,
+  impersonationUrlTargetsAuraMarketingSa,
+  wifProviderMatchesAuraMarketing,
   assertReadonlyMarketingScopesOnly,
   extraGoogleMarketingScopes,
   requestedGoogleMarketingScopes,
@@ -183,6 +192,27 @@ function testServiceAccountJson() {
     client_email: AURA_MARKETING_SERVICE_ACCOUNT_EMAIL,
     private_key: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
   });
+}
+
+function writeRenderWifAdc() {
+  const tmp = mkdtempSync(path.join(tmpdir(), "wif-"));
+  const tokenFile = path.join(tmp, "oidc");
+  const credFile = path.join(tmp, "adc.json");
+  writeFileSync(tokenFile, "render-oidc-token", "utf8");
+  const audience = `//iam.googleapis.com/projects/unverified-gcp-project-number/${AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX}`;
+  writeFileSync(
+    credFile,
+    JSON.stringify({
+      type: "external_account",
+      audience,
+      subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+      token_url: GOOGLE_STS_TOKEN_URL,
+      service_account_impersonation_url: auraMarketingImpersonationUrl(),
+      credential_source: { file: tokenFile },
+    }),
+    "utf8",
+  );
+  return { tmp, credFile, audience };
 }
 
 async function http(pathName: string, opts: { method?: string; token?: string; body?: unknown } = {}) {
@@ -604,7 +634,104 @@ test("token cache refreshes before expiry; tokens omitted from payloads", async 
 });
 
 test("WIF/OIDC path mocked 200 without private key JSON", async () => {
-  const tmp = mkdtempSync(path.join(tmpdir(), "wif-"));
+  const { tmp, credFile, audience } = writeRenderWifAdc();
+  assert.equal(wifProviderMatchesAuraMarketing(audience), true);
+  assert.equal(impersonationUrlTargetsAuraMarketingSa(auraMarketingImpersonationUrl()), true);
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = credFile;
+  process.env.GCP_SERVICE_ACCOUNT_EMAIL = AURA_MARKETING_SERVICE_ACCOUNT_EMAIL;
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
+  process.env.GA4_PROPERTY_ID_BARBERS = BARBERS_GA4_PROPERTY_ID;
+  resetGoogleMarketingTokenCache();
+  const ok = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({ sites: [BARBERS_SITE] }),
+  });
+  assert.equal(ok.verified, true);
+  assert.equal(ok.authSource, "wif");
+  assert.equal(ok.officialApiHttpStatus, 200);
+  assert.equal(ok.propertyMatched, true);
+  assert.equal(JSON.stringify(ok).includes("render-oidc-token"), false);
+  assert.equal(JSON.stringify(ok).includes("BEGIN PRIVATE KEY"), false);
+  resetGoogleMarketingTokenCache();
+  const ga4Ok = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({ ga4MetadataName: `properties/${BARBERS_GA4_PROPERTY_ID}/metadata` }),
+  });
+  assert.equal(ga4Ok.verified, true);
+  assert.equal(ga4Ok.authSource, "wif");
+  assert.equal(ga4Ok.officialApiHttpStatus, 200);
+  assert.equal(ga4Ok.propertyMatched, true);
+  rmSync(tmp, { recursive: true, force: true });
+  clearGscOAuthEnv();
+  clearGa4OAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("WIF STS 401 and impersonation 401 stay unverified", async () => {
+  const { tmp, credFile } = writeRenderWifAdc();
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = credFile;
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
+  process.env.GA4_PROPERTY_ID_BARBERS = BARBERS_GA4_PROPERTY_ID;
+  resetGoogleMarketingTokenCache();
+  const stsDenied = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({ stsStatus: 401 }),
+  });
+  assert.equal(stsDenied.verified, false);
+  assert.equal(stsDenied.reason, "wif_denied");
+  resetGoogleMarketingTokenCache();
+  const impDenied = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({ impersonateStatus: 401 }),
+  });
+  assert.equal(impDenied.verified, false);
+  assert.equal(impDenied.reason, "wif_denied");
+  rmSync(tmp, { recursive: true, force: true });
+  clearGscOAuthEnv();
+  clearGa4OAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("WIF token cache renews before expiry using OIDC→STS→impersonate", async () => {
+  const { tmp, credFile } = writeRenderWifAdc();
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = credFile;
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
+  resetGoogleMarketingTokenCache();
+  let tokenCalls = 0;
+  const fetchImpl = googleFetchMock({
+    onToken: () => {
+      tokenCalls += 1;
+    },
+  });
+  const first = await attemptAuthenticatedSync({ productKey: "barbers", provider: "gsc", fetchImpl });
+  assert.equal(first.verified, true);
+  assert.equal(first.authSource, "wif");
+  assert.equal(first.tokenRefreshed, true);
+  assert.equal(tokenCalls, 2);
+  const second = await attemptAuthenticatedSync({ productKey: "barbers", provider: "gsc", fetchImpl });
+  assert.equal(second.tokenRefreshed, false);
+  assert.equal(tokenCalls, 2);
+  seedGoogleMarketingTokenCache({
+    provider: "gsc",
+    source: "wif",
+    token: "stale-wif-access-token",
+    expiresAt: Date.now() + 10_000,
+  });
+  const third = await attemptAuthenticatedSync({ productKey: "barbers", provider: "gsc", fetchImpl });
+  assert.equal(third.tokenRefreshed, true);
+  assert.equal(tokenCalls, 4);
+  assert.equal(JSON.stringify(first).includes("test-wif-access-token"), false);
+  rmSync(tmp, { recursive: true, force: true });
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("WIF rejects wrong pool/provider or wrong SA identity", async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "wif-bad-"));
   const tokenFile = path.join(tmp, "oidc");
   const credFile = path.join(tmp, "adc.json");
   writeFileSync(tokenFile, "render-oidc-token", "utf8");
@@ -612,10 +739,10 @@ test("WIF/OIDC path mocked 200 without private key JSON", async () => {
     credFile,
     JSON.stringify({
       type: "external_account",
-      audience: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/render",
+      audience: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/wrong-pool/providers/wrong",
       subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
       token_url: GOOGLE_STS_TOKEN_URL,
-      service_account_impersonation_url: `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${AURA_MARKETING_SERVICE_ACCOUNT_EMAIL}:generateAccessToken`,
+      service_account_impersonation_url: auraMarketingImpersonationUrl(),
       credential_source: { file: tokenFile },
     }),
     "utf8",
@@ -623,14 +750,34 @@ test("WIF/OIDC path mocked 200 without private key JSON", async () => {
   process.env.GOOGLE_APPLICATION_CREDENTIALS = credFile;
   process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
   resetGoogleMarketingTokenCache();
-  const ok = await attemptAuthenticatedSync({
+  const mismatch = await attemptAuthenticatedSync({
     productKey: "barbers",
     provider: "gsc",
     fetchImpl: googleFetchMock({}),
   });
-  assert.equal(ok.verified, true);
-  assert.equal(ok.authSource, "wif");
-  assert.equal(JSON.stringify(ok).includes("render-oidc-token"), false);
+  assert.equal(mismatch.verified, false);
+  assert.equal(mismatch.reason, "wif_provider_mismatch");
+  writeFileSync(
+    credFile,
+    JSON.stringify({
+      type: "external_account",
+      audience: `//iam.googleapis.com/projects/unverified-gcp-project-number/${AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX}`,
+      subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+      token_url: GOOGLE_STS_TOKEN_URL,
+      service_account_impersonation_url:
+        "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/other@example.iam.gserviceaccount.com:generateAccessToken",
+      credential_source: { file: tokenFile },
+    }),
+    "utf8",
+  );
+  resetGoogleMarketingTokenCache();
+  const wrongSa = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({}),
+  });
+  assert.equal(wrongSa.verified, false);
+  assert.equal(wrongSa.reason, "wif_wrong_service_identity");
   rmSync(tmp, { recursive: true, force: true });
   clearGscOAuthEnv();
   resetGoogleMarketingTokenCache();
@@ -709,6 +856,17 @@ test("readonly scopes only; HQ does not inject gtag", () => {
   assert.match(walkthrough, /GA4_PROPERTY_ID_BARBERS=567621292/);
   assert.match(walkthrough, /sc-domain:ifcdcbarbersapp.com/);
   assert.match(walkthrough, /Workload Identity Federation/);
+  assert.match(walkthrough, /ifcdc-aura-render/);
+  assert.match(walkthrough, /providers\/ifcdc-hq|OIDC provider: `ifcdc-hq`/);
+  assert.match(walkthrough, /https:\/\/oidc\.render\.com\/\{WORKSPACE_ID\}/);
+  assert.match(walkthrough, /UNVERIFIED/);
   assert.match(walkthrough, /GTM-KQRMQ6JT/);
   assert.match(walkthrough, /ifcdc-barbers-backend696\/pull\/37/);
+  assert.equal(AURA_MARKETING_GCP_PROJECT_ID, "formal-era-458421-u7");
+  assert.equal(AURA_MARKETING_WIF_POOL_ID, "ifcdc-aura-render");
+  assert.equal(AURA_MARKETING_WIF_PROVIDER_ID, "ifcdc-hq");
+  assert.equal(RENDER_OIDC_ISSUER_TEMPLATE, "https://oidc.render.com/{WORKSPACE_ID}");
+  assert.equal(RENDER_WORKSPACE_ID_IN_REPO, "UNVERIFIED");
+  assert.equal(wifProviderMatchesAuraMarketing(`projects/n/${AURA_MARKETING_WIF_PROVIDER_RESOURCE_SUFFIX}`), true);
+  assert.equal(wifProviderMatchesAuraMarketing("projects/n/locations/global/workloadIdentityPools/nope/providers/ifcdc-hq"), false);
 });

@@ -1,7 +1,7 @@
 # Founder procedure — AURA Google SA (GSC + GA4), keyless first
 
 **Audience:** Founder only  
-**Status:** Procedure + HQ code for read-only GSC/GA4. Does **not** generate private keys, enable billing, merge, deploy, or change flags.  
+**Status:** Google-side WIF **completed**. HQ code is aligned for independent engineering review. This PR does **not** generate private keys, enable billing, merge, deploy, change Render env, or enable flags.  
 **Branch:** `hq/aura-google-sa-auth` (isolated from frozen PR **#107** checkpoint `01bbe7fff6decbe7589429fc13f007844dd197a1`).  
 **Preserve:** AT-30, PR **#93**, Grant Center, production DB.
 
@@ -16,37 +16,48 @@ Frontend tracking is **not** this PR: Barbers **[#37](https://github.com/IFCDC9/
 |---|---|
 | GCP project | `formal-era-458421-u7` |
 | Service account (Enabled) | `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com` |
+| WIF pool | `ifcdc-aura-render` |
+| OIDC provider | `ifcdc-hq` (service-specific subject binding to Render service `ifcdc-hq`) |
+| Render workspace plan | **Pro** (Founder-confirmed). Managed OIDC is available. |
+| Render OIDC issuer | `https://oidc.render.com/{WORKSPACE_ID}` |
+| Render workspace ID | **UNVERIFIED in-repo** (no `tea-…` value committed; do not invent) |
 | GSC property | `sc-domain:ifcdcbarbersapp.com` (Restricted) |
 | GA4 property (Barbers only) | `567621292` |
 | Measurement ID (frontend / GTM, not HQ) | `G-1E87FMX4B7` |
-| Google APIs | Search Console API + Google Analytics Data API **already enabled** |
+| Google APIs | **Five required APIs enabled** (Founder-confirmed): Search Console API, Google Analytics Data API, IAM, Security Token Service, IAM Credentials |
 
-**Do not generate a JSON key.** None exists yet. This HQ change does not create one.
+**Do not generate a JSON key.** No permanent private key is used. This HQ change does not create one.
+
+GCP WIF **audience / resource name** uses the numeric project **number** (not the project id). That number is **UNVERIFIED in-repo**. Pool and provider ids above are the verified mapping:
+
+`projects/<GCP_PROJECT_NUMBER>/locations/global/workloadIdentityPools/ifcdc-aura-render/providers/ifcdc-hq`
 
 ---
 
 ## 2. Keyless Render evaluation (Workload Identity Federation)
 
-**Can Render issue WIF / OIDC for GCP?** **Yes, on a Pro workspace or higher.**
+**Can Render issue WIF / OIDC for GCP?** **Yes.** This HQ workspace is **Pro**.
 
 Official docs: [Render managed OIDC — GCP](https://render.com/docs/oidc).
 
 | Fact | Honest status |
 |---|---|
 | Render managed OIDC for GCP | **Supported** (`https://oidc.render.com/{WORKSPACE_ID}`) |
-| Workspace requirement | **Pro or higher**. Free/Hobby **cannot** use managed OIDC. |
+| Workspace requirement | **Pro or higher**. Confirmed Pro. |
 | What Render writes | Detects `GCP_WORKLOAD_IDENTITY_PROVIDER`, writes ADC file, sets `GOOGLE_APPLICATION_CREDENTIALS`. Do **not** set that path by hand. |
 | SA impersonation | Set `GCP_SERVICE_ACCOUNT_EMAIL=ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com` |
 | GSC / GA4 user model | Search Console and GA4 grant access to the **SA email**, not to a federated principal. WIF must **impersonate** this SA. Direct federated access is **not** sufficient for GSC/GA4. |
-| Pool/provider in `formal-era-458421-u7` | **Not created by this PR.** Founder-only in Google Cloud console. Extra GCP APIs for WIF (IAM, STS, IAM Credentials) are separate from Search Console / Analytics Data APIs. Do **not** enable billing. |
-| IFCDC Render plan | **UNVERIFIED in-repo.** If HQ is **not** Pro, Render **cannot** issue OIDC and WIF **cannot** run. |
+| Pool/provider in `formal-era-458421-u7` | **Created on Google side.** Pool `ifcdc-aura-render`, OIDC provider `ifcdc-hq`, service-specific subject binding established. HQ still must **not** set Render env in this session. |
+| Render env for live HTTP 200 | **Not set this session.** Operational cert pending Founder Render env. Not a code defect. |
+
+**Credential path (code):** Render OIDC token file → Google STS (`sts.googleapis.com`) → IAM Credentials `generateAccessToken` on `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com` → GSC/GA4 with readonly scopes. Memory cache; refresh ~90s before expiry. Tokens never appear in logs or HQ JSON.
 
 **Recommendation**
 
-1. **Prefer WIF** if the HQ Render workspace is Pro+ and Founder creates a WIF pool/provider bound to `oidc.render.com/{tea-…}` with `roles/iam.workloadIdentityUser` on `ifcdc-aura-marketing@…`. Then **no private key**.
-2. If the workspace is **not** Pro, or Founder declines WIF setup: a **Founder-authorized JSON key** is required **later** (Render secret file or `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON`). **Never git.** This PR does **not** generate that key.
+1. **WIF is the production path.** Founder later sets Render `ifcdc-hq` env only (this PR does not). Then **no private key**.
+2. JSON key remains a Founder-authorized **fallback** only if WIF cannot run. **Never git.** This PR does **not** generate that key.
 
-HQ token order: **WIF → SA JWT (JSON, later) → OAuth refresh (PRs 105/106)**. Memory cache; refresh ~90s before expiry. Tokens never appear in logs or HQ JSON.
+HQ token order: **WIF → SA JWT (JSON, later) → OAuth refresh (PRs 105/106)**.
 
 ---
 
@@ -57,11 +68,13 @@ HQ token order: **WIF → SA JWT (JSON, later) → OAuth refresh (PRs 105/106)**
 | `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` | Path **or** JSON **later** if WIF is unavailable. Empty now. |
 | `GA4_PROPERTY_ID_BARBERS` | `567621292` (`GA4_PROPERTY_ID_BARBERS=567621292`) |
 | `GOOGLE_SEARCH_CONSOLE_SITE_URL` | `sc-domain:ifcdcbarbersapp.com` |
-| `GCP_WORKLOAD_IDENTITY_PROVIDER` | WIF provider resource name **if** Founder completes OIDC setup |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | `projects/<GCP_PROJECT_NUMBER>/locations/global/workloadIdentityPools/ifcdc-aura-render/providers/ifcdc-hq` (project number UNVERIFIED in-repo; copy from GCP console) |
 | `GCP_SERVICE_ACCOUNT_EMAIL` | `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com` |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Render-managed when WIF env is set. Do not set manually. |
 
 **Leave false / unset:** `HQ_MARKETING_SEO_ENABLED`, `HQ_MARKETING_SEO_MONITORING_ENABLED`, `HQ_MARKETING_SEO_INDEXING_SUBMIT_ENABLED`, `GA4_PROPERTY_ID` (deprecated, ignored), Beauty/Education/ifcdc.org GA4 IDs.
+
+**This session:** do **not** change Render environment variables.
 
 ---
 
@@ -84,29 +97,48 @@ SA must already be Restricted on GSC `sc-domain:ifcdcbarbersapp.com` and Viewer 
 
 ---
 
-## 5. Operational validation (Founder, after env — not this PR)
+## 5. What this PR validated vs what Founder still must do
 
-Keep flags **false**. Founder preview `/hq/marketing/seo`.
+**Validated in code + tests (mocked WIF/STS, no live Google secrets, no production env):**
 
-1. Confirm SA email on GSC property Users and GA4 property Access (already done).
-2. Prefer WIF: Render Pro Settings → workspace id `tea-…` → GCP WIF pool as in Render docs → bind HQ service only.
-3. If not Pro: stop; JSON key is a later Founder step. Do not generate it from HQ agents.
-4. Authenticated sync: expect `verified: true` only on HTTP **200** + property match. 401/403/mismatch stay unverified. Removing or changing `GA4_PROPERTY_ID_BARBERS` is **stale-unverified**.
-5. Dashboard JSON must not contain access tokens, refresh tokens, or `BEGIN PRIVATE KEY`.
+- Render-managed ADC path: OIDC subject token → STS token exchange → impersonate exact SA
+- Automatic token renewal (~90s skew)
+- Exact service identity (`ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com`)
+- Pool `ifcdc-aura-render` / provider `ifcdc-hq` required; wrong mapping fails closed
+- Readonly scopes only
+- HTTP 200 + GSC `sc-domain:ifcdcbarbersapp.com` and GA4 `567621292` for barbers
+- Mock WIF/STS **200 vs 401** (401 stays unverified)
+
+**Still pending Founder (operational cert, not a code defect):**
+
+1. Set Render `ifcdc-hq` env names above (this session does **not**).
+2. Live Google HTTP 200 after env is present (flags stay **false**).
+3. Workspace ID remains UNVERIFIED in git; Founder copies it from Render Settings when binding OIDC if needed.
 
 ---
 
-## 6. Barbers website analytics (do not duplicate #37)
+## 6. Operational validation (Founder, after env — not this PR)
+
+Keep flags **false**. Founder preview `/hq/marketing/seo`.
+
+1. Confirm SA email on GSC property Users and GA4 property Access (already done: Restricted + Viewer).
+2. WIF pool `ifcdc-aura-render` / provider `ifcdc-hq` already exist with service-specific subject binding. Set Render env; do not generate keys.
+3. Authenticated sync: expect `verified: true` only on HTTP **200** + property match. 401/403/mismatch stay unverified. Removing or changing `GA4_PROPERTY_ID_BARBERS` is **stale-unverified**.
+4. Dashboard JSON must not contain access tokens, refresh tokens, or `BEGIN PRIVATE KEY`.
+
+---
+
+## 7. Barbers website analytics (do not duplicate #37)
 
 [Barbers PR #37](https://github.com/IFCDC9/ifcdc-barbers-backend696/pull/37) implements privacy-controlled `GTM-KQRMQ6JT` (GA4 `G-1E87FMX4B7` **inside** GTM, no dual `gtag.js`). **HQ does not inject gtag or GTM.** This HQ PR only reads GSC/GA4 APIs. If #37 is still unmerged, it remains the frontend tracking PR.
 
 ---
 
-## 7. Out of scope
+## 8. Out of scope
 
 - No private-key generation  
 - No Google Cloud billing  
-- No merge / deploy / flag changes  
+- No merge / deploy / flag changes / Render env changes  
 - No push to `hq/marketing-seo-gsc-ga4-auth` / PR **#107**  
 - AT-30 and PR **#93** untouched  
 - Grant Center and production DB untouched  

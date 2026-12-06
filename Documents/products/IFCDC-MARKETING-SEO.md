@@ -56,7 +56,7 @@ Connection requirements:
 
 1. Founder already owns the Search Console property and GA4 property. Do **not** create Google Cloud billing or spend for this HQ module.
 2. Enable Search Console API and Analytics Data API on that existing project.
-3. Prefer Render WIF (Pro+) impersonating the AURA SA. JSON key in `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` is a later Founder step if WIF is unavailable. OAuth refresh remains valid.
+3. Prefer Render WIF (Pro, pool `ifcdc-aura-render`, OIDC provider `ifcdc-hq`) impersonating `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com`. Issuer `https://oidc.render.com/{WORKSPACE_ID}` (workspace ID UNVERIFIED in-repo). JSON key in `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` is a later Founder step if WIF is unavailable. OAuth refresh remains valid. Do not set Render env in this PR.
 4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200** **and** exact Barbers property match. HTTP 401/403, missing env, property mismatch, or public `ifcdc.org` 200 is not verified. Removing or changing `GA4_PROPERTY_ID_BARBERS` marks stored metrics **stale-unverified** and does not treat them as live sessions.
 5. `HQ_MARKETING_SEO_ENABLED` defaults **false**. Preview is Founder/owner only.
 
@@ -78,4 +78,4 @@ AT-30 soak, PR #93 unmerged, `AURA_EXECUTIVE_TASKS_ENABLED` false. Do **not** se
 
 **Founder GSC/GA4 walkthrough:** `Documents/products/IFCDC-MARKETING-SEO-GSC-GA4-FOUNDER-WALKTHROUGH.md` (read-only scopes `webmasters.readonly` / `analytics.readonly`; env names only; no secrets in git).
 
-**AURA dedicated SA + Render WIF evaluation:** `Documents/products/IFCDC-MARKETING-SEO-AURA-GOOGLE-SA-AUTH.md`. Prefer keyless WIF on Render Pro; JSON key only if Founder later authorizes. Do not generate keys. Do not merge PR #107. AT-30 / PR #93 preserved.
+**AURA dedicated SA + Render WIF:** `Documents/products/IFCDC-MARKETING-SEO-AURA-GOOGLE-SA-AUTH.md`. Google-side WIF completed (pool `ifcdc-aura-render`, provider `ifcdc-hq`). Prefer keyless WIF on Render Pro; JSON key only if Founder later authorizes. Live HTTP 200 still needs Founder Render env later. Do not generate keys. Do not merge PR #107. AT-30 / PR #93 preserved.

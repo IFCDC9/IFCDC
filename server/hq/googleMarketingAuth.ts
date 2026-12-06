@@ -9,8 +9,11 @@ import jwt from "jsonwebtoken";
 import {
   AURA_MARKETING_SERVICE_ACCOUNT_EMAIL,
   assertReadonlyMarketingScopesOnly,
+  auraMarketingImpersonationUrl,
   GOOGLE_MARKETING_ENV_NAMES,
   GOOGLE_READONLY_SCOPES,
+  impersonationUrlTargetsAuraMarketingSa,
+  wifProviderMatchesAuraMarketing,
 } from "../../shared/marketingSeoConnection";
 
 export const GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -110,7 +113,9 @@ function loadExternalAccountConfig(): ExternalAccountConfig | null {
       const subjectTokenType = String(
         parsed.subject_token_type || "urn:ietf:params:oauth:token-type:jwt",
       ).trim();
-      const impersonationUrl = String(parsed.service_account_impersonation_url || "").trim();
+      const impersonationUrl =
+        String(parsed.service_account_impersonation_url || "").trim() ||
+        auraMarketingImpersonationUrl();
       if (file && audience) {
         return {
           audience,
@@ -135,7 +140,7 @@ function loadExternalAccountConfig(): ExternalAccountConfig | null {
     tokenUrl: GOOGLE_STS_TOKEN_URL,
     subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
     credentialSourceFile: "",
-    impersonationUrl: `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${saEmail}:generateAccessToken`,
+    impersonationUrl: auraMarketingImpersonationUrl(saEmail),
   };
 }
 
@@ -299,6 +304,9 @@ async function exchangeWorkloadIdentity(
   if (!subjectToken) {
     return { ok: false, reason: "wif_oidc_token_missing", httpStatus: null };
   }
+  if (cfg.audience && !wifProviderMatchesAuraMarketing(cfg.audience)) {
+    return { ok: false, reason: "wif_provider_mismatch", httpStatus: null };
+  }
   try {
     const stsRes = await fetchImpl(cfg.tokenUrl || GOOGLE_STS_TOKEN_URL, {
       method: "POST",
@@ -321,9 +329,10 @@ async function exchangeWorkloadIdentity(
         httpStatus: stsRes.status,
       };
     }
-    const impersonationUrl =
-      cfg.impersonationUrl ||
-      `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${AURA_MARKETING_SERVICE_ACCOUNT_EMAIL}:generateAccessToken`;
+    const impersonationUrl = cfg.impersonationUrl || auraMarketingImpersonationUrl();
+    if (!impersonationUrlTargetsAuraMarketingSa(impersonationUrl)) {
+      return { ok: false, reason: "wif_wrong_service_identity", httpStatus: null };
+    }
     const impRes = await fetchImpl(impersonationUrl, {
       method: "POST",
       headers: {

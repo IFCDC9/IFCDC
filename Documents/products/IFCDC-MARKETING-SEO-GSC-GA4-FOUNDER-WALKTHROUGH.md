@@ -61,7 +61,7 @@ From `GOOGLE_MARKETING_ENV_NAMES` in `shared/marketingSeoConnection.ts`:
 | GSC service account | `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` | JSON string or path. **Alternative to** GSC OAuth. Add the SA email as a user on each Search Console property. |
 | GA4 OAuth | `GA4_PROPERTY_ID_BARBERS` (Barbers: `567621292`), `GA4_CLIENT_ID`, `GA4_CLIENT_SECRET`, `GA4_REFRESH_TOKEN` | OAuth still valid. Global `GA4_PROPERTY_ID` is ignored. |
 | GSC + GA4 service account | `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` | Same SA JSON/path for **both** GSC (`webmasters.readonly`) and GA4 Data API (`analytics.readonly`). Prefer Render WIF (see AURA SA doc). |
-| WIF (keyless) | `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT_EMAIL` | Render Pro+ OIDC. Impersonate `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com`. |
+| WIF (keyless) | `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT_EMAIL` | Render Pro OIDC issuer `https://oidc.render.com/{WORKSPACE_ID}` (workspace ID UNVERIFIED in-repo). Pool `ifcdc-aura-render`, provider `ifcdc-hq`. Impersonate `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com`. |
 
 `GOOGLE_SEARCH_CONSOLE_SITE_URL` must be the **exact** Search Console property URL (URL-prefix or Domain property as shown in GSC).  
 `GA4_PROPERTY_ID` is the numeric property id (not a Measurement ID like `G-XXXX`). **Do not invent IDs.** If the corporation has no GA4 property yet, leave GA4 env unset; HQ must stay unverified for GA4.
