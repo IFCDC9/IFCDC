@@ -57,7 +57,7 @@ Connection requirements:
 1. Founder already owns the Search Console property and GA4 property. Do **not** create Google Cloud billing or spend for this HQ module.
 2. Enable Search Console API and Analytics Data API on that existing project.
 3. Prefer Render WIF (Pro+) impersonating the AURA SA. JSON key in `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` is a later Founder step if WIF is unavailable. OAuth refresh remains valid.
-4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200** **and** exact Barbers property match. HTTP 401/403, missing env, property mismatch, or public `ifcdc.org` 200 is not verified.
+4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200** **and** exact Barbers property match. HTTP 401/403, missing env, property mismatch, or public `ifcdc.org` 200 is not verified. Removing or changing `GA4_PROPERTY_ID_BARBERS` marks stored metrics **stale-unverified** and does not treat them as live sessions.
 5. `HQ_MARKETING_SEO_ENABLED` defaults **false**. Preview is Founder/owner only.
 
 Do **not** create Google Cloud billing for this module. Use properties the Founder already owns.

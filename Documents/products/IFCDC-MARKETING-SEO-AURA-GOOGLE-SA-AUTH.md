@@ -91,7 +91,7 @@ Keep flags **false**. Founder preview `/hq/marketing/seo`.
 1. Confirm SA email on GSC property Users and GA4 property Access (already done).
 2. Prefer WIF: Render Pro Settings → workspace id `tea-…` → GCP WIF pool as in Render docs → bind HQ service only.
 3. If not Pro: stop; JSON key is a later Founder step. Do not generate it from HQ agents.
-4. Authenticated sync: expect `verified: true` only on HTTP **200** + property match. 401/403/mismatch stay unverified.
+4. Authenticated sync: expect `verified: true` only on HTTP **200** + property match. 401/403/mismatch stay unverified. Removing or changing `GA4_PROPERTY_ID_BARBERS` is **stale-unverified**.
 5. Dashboard JSON must not contain access tokens, refresh tokens, or `BEGIN PRIVATE KEY`.
 
 ---

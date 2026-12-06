@@ -250,3 +250,35 @@ export function assertReadonlyMarketingScopesOnly(scopeField: string): string[] 
 export function requestedGoogleMarketingScopes(): string[] {
   return [...GOOGLE_MARKETING_SCOPE_ALLOWLIST];
 }
+
+/** Keyword/GA4 rows older than this are flagged stale. Records are not deleted. */
+export const MARKETING_SEO_STALE_AFTER_MS = 48 * 60 * 60 * 1000;
+
+export function ga4StoredMetricsMatchCurrentMapping(
+  productKey: MarketingProductKey,
+  storedPropertyId: string | null | undefined,
+): boolean {
+  const mapped = ga4PropertyIdForProduct(productKey);
+  const stored = normalizeGa4PropertyId(String(storedPropertyId || ""));
+  return Boolean(mapped) && Boolean(stored) && mapped === stored;
+}
+
+export function marketingRecordFreshness(syncedAt: string | null | undefined, nowMs = Date.now()): {
+  stale: boolean;
+  asOf: string | null;
+  syncedAt: string | null;
+} {
+  const stamp = typeof syncedAt === "string" && syncedAt.trim() ? syncedAt.trim() : null;
+  if (!stamp) {
+    return { stale: false, asOf: null, syncedAt: null };
+  }
+  const t = Date.parse(stamp);
+  if (!Number.isFinite(t)) {
+    return { stale: true, asOf: stamp, syncedAt: stamp };
+  }
+  return {
+    stale: nowMs - t > MARKETING_SEO_STALE_AFTER_MS,
+    asOf: stamp,
+    syncedAt: stamp,
+  };
+}

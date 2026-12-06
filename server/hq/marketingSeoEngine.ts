@@ -15,6 +15,7 @@ import {
   connectionStatusList,
   ga4PropertyIdForProduct,
   ga4PropertyMatches,
+  ga4StoredMetricsMatchCurrentMapping,
   GOOGLE_API_INVESTIGATION,
   GOOGLE_MARKETING_ENV_NAMES,
   gscPropertyMatchesProduct,
@@ -22,6 +23,7 @@ import {
   isAuthenticatedSynchronizationVerified,
   isMarketingProductKey,
   MARKETING_PRODUCT_KEYS,
+  marketingRecordFreshness,
   normalizeGscSiteUrl,
   PRODUCT_GA4_PROPERTY_ENV,
   PRODUCT_GSC_PROPERTY_HOSTS,
@@ -86,6 +88,18 @@ export type MarketingSitemapRow = {
   label: string;
   last_submit_at: string | null;
   last_submit_status: string;
+};
+
+export type MarketingGa4Report = {
+  sessions: string;
+  users: string;
+  pageViews: string;
+  source: "not_connected" | "ga4";
+  propertyId: string | null;
+  stale: boolean;
+  asOf: string | null;
+  syncedAt: string | null;
+  verificationState: "verified" | "stale-unverified" | "not_connected";
 };
 
 function asRowArray<T>(value: T[] | T | undefined | null): T[] {
@@ -191,7 +205,22 @@ export async function ensureMarketingSeoTables(): Promise<void> {
       action TEXT NOT NULL,
       detail TEXT
     );
+    CREATE TABLE IF NOT EXISTS hq_marketing_seo_ga4_metrics (
+      product_key TEXT PRIMARY KEY,
+      sessions TEXT NOT NULL,
+      users TEXT NOT NULL,
+      page_views TEXT NOT NULL,
+      source TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      property_id TEXT NOT NULL DEFAULT ''
+    );
   `);
+  const ga4Cols = asRowArray(
+    await db.all<{ name: string }>("PRAGMA table_info(hq_marketing_seo_ga4_metrics)"),
+  );
+  if (!ga4Cols.some((col) => col.name === "property_id")) {
+    await db.exec("ALTER TABLE hq_marketing_seo_ga4_metrics ADD COLUMN property_id TEXT NOT NULL DEFAULT ''");
+  }
 }
 
 export function resolveProductKey(raw?: string | null): MarketingProductKey {
@@ -449,11 +478,138 @@ async function syncGa4(opts: {
       note: `Property mismatch: GA4 metadata is not ${envName} for ${opts.productKey}. HTTP 200 is not verification.`,
     };
   }
+  const reportRes = await opts.fetchImpl(
+    `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${opts.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        dateRanges: [{ startDate: "28daysAgo", endDate: "yesterday" }],
+        metrics: [{ name: "sessions" }, { name: "totalUsers" }, { name: "screenPageViews" }],
+      }),
+    },
+  );
+  const reportText = await reportRes.text();
+  if (reportRes.status !== 200) {
+    return {
+      officialApiHttpStatus: reportRes.status,
+      propertyMatched: true,
+      reason: reportRes.status === 401 || reportRes.status === 403 ? "http_denied" : "non_200",
+      note: `GA4 report not verified (HTTP ${reportRes.status})`,
+    };
+  }
+  const report = jsonFromResponse(reportText);
+  const values = Array.isArray(report.rows)
+    ? ((report.rows[0] as { metricValues?: Array<{ value?: string }> })?.metricValues ?? [])
+    : [];
+  await persistGa4Metrics(opts.productKey, {
+    sessions: String(values[0]?.value ?? "0"),
+    users: String(values[1]?.value ?? "0"),
+    pageViews: String(values[2]?.value ?? "0"),
+    source: "ga4",
+    propertyId,
+  });
   return {
     officialApiHttpStatus: 200,
     propertyMatched: true,
     reason: "http_200",
     note: `Authenticated Synchronization Verified (HTTP 200, GA4 property ${propertyId} matched ${opts.productKey})`,
+  };
+}
+
+async function persistGa4Metrics(
+  productKey: MarketingProductKey,
+  metrics: Pick<MarketingGa4Report, "sessions" | "users" | "pageViews" | "source"> & { propertyId: string },
+) {
+  await ensureMarketingSeoTables();
+  const db = await getDb();
+  await db.run(
+    `INSERT INTO hq_marketing_seo_ga4_metrics (product_key, sessions, users, page_views, source, updated_at, property_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(product_key) DO UPDATE SET
+       sessions = excluded.sessions,
+       users = excluded.users,
+       page_views = excluded.page_views,
+       source = excluded.source,
+       updated_at = excluded.updated_at,
+       property_id = excluded.property_id`,
+    productKey,
+    metrics.sessions,
+    metrics.users,
+    metrics.pageViews,
+    metrics.source,
+    new Date().toISOString(),
+    metrics.propertyId,
+  );
+}
+
+async function reconcileGa4Mapping(productKey: MarketingProductKey): Promise<void> {
+  const mapped = ga4PropertyIdForProduct(productKey);
+  const db = await getDb();
+  const row = await db.get<{ property_id?: string }>(
+    "SELECT property_id FROM hq_marketing_seo_ga4_metrics WHERE product_key = ?",
+    productKey,
+  );
+  const match = ga4StoredMetricsMatchCurrentMapping(productKey, row?.property_id);
+  const ga4 = await getConnection(productKey, "ga4");
+  if (mapped && match) return;
+  if (!ga4.flags.authenticatedSynchronizationVerified) return;
+  const note = !mapped
+    ? `${PRODUCT_GA4_PROPERTY_ENV[productKey] || "GA4_PROPERTY_ID_*"} removed. Stored GA4 metrics are stale-unverified and are not live verified sessions.`
+    : `GA4 property mapping changed. Stored metrics for a previous propertyId are ignored (stale-unverified).`;
+  await upsertConnection(productKey, "ga4", {
+    authenticatedSynchronizationVerified: false,
+    lastNote: note,
+  });
+}
+
+export async function listGa4Report(productKey: MarketingProductKey): Promise<MarketingGa4Report> {
+  await ensureMarketingSeoTables();
+  await reconcileGa4Mapping(productKey);
+  const mappedProperty = ga4PropertyIdForProduct(productKey) || null;
+  const unknown = (verificationState: MarketingGa4Report["verificationState"]): MarketingGa4Report => ({
+    sessions: "Unknown",
+    users: "Unknown",
+    pageViews: "Unknown",
+    source: "not_connected",
+    propertyId: mappedProperty,
+    stale: false,
+    asOf: null,
+    syncedAt: null,
+    verificationState,
+  });
+  const ga4 = await getConnection(productKey, "ga4");
+  const db = await getDb();
+  const row = await db.get<{
+    sessions: string;
+    users: string;
+    page_views: string;
+    source: string;
+    updated_at: string;
+    property_id?: string;
+  }>(
+    "SELECT sessions, users, page_views, source, updated_at, property_id FROM hq_marketing_seo_ga4_metrics WHERE product_key = ?",
+    productKey,
+  );
+  const match = ga4StoredMetricsMatchCurrentMapping(productKey, row?.property_id);
+  if (!mappedProperty || !match) {
+    return unknown(row ? "stale-unverified" : "not_connected");
+  }
+  if (!ga4.flags.authenticatedSynchronizationVerified || !row) {
+    return unknown("not_connected");
+  }
+  const freshness = marketingRecordFreshness(row.updated_at);
+  return {
+    sessions: row.sessions,
+    users: row.users,
+    pageViews: row.page_views,
+    source: row.source === "ga4" ? "ga4" : "not_connected",
+    propertyId: mappedProperty,
+    verificationState: "verified",
+    ...freshness,
   };
 }
 
@@ -690,6 +846,7 @@ export async function getMarketingSeoDashboard(opts: { productKey?: string; role
   await ensureMarketingSeoTables();
   const productKey = resolveProductKey(opts.productKey);
   await seedSitemaps(productKey);
+  await reconcileGa4Mapping(productKey);
   const status = marketingSeoStatusPayload();
   const gsc = await getConnection(productKey, "gsc");
   const ga4 = await getConnection(productKey, "ga4");
@@ -697,6 +854,7 @@ export async function getMarketingSeoDashboard(opts: { productKey?: string; role
   const play = await getConnection(productKey, "google_play");
   const keywords: MarketingKeywordRow[] = await listKeywords(productKey);
   const sitemaps: MarketingSitemapRow[] = await listSitemaps(productKey);
+  const ga4Report: MarketingGa4Report = await listGa4Report(productKey);
   const recs = buildAuraSeoRecommendations({
     productKey,
     gscVerified: gsc.flags.authenticatedSynchronizationVerified,
@@ -713,6 +871,7 @@ export async function getMarketingSeoDashboard(opts: { productKey?: string; role
     connections: { gsc, ga4, apple_app_store: apple, google_play: play },
     keywords,
     sitemaps,
+    ga4Report,
     competitors: PUBLIC_COMPETITOR_FACTS[productKey],
     localMarkets: LOCAL_MARKETS,
     auraRecommendations: recs,

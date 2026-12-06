@@ -40,7 +40,9 @@ const {
   PRODUCT_GSC_PROPERTY_HOSTS,
   ga4PropertyIdForProduct,
   ga4PropertyMatches,
+  ga4StoredMetricsMatchCurrentMapping,
   gscPropertyMatchesProduct,
+  marketingRecordFreshness,
   BARBERS_GA4_PROPERTY_ID,
   AURA_MARKETING_SERVICE_ACCOUNT_EMAIL,
   assertReadonlyMarketingScopesOnly,
@@ -101,6 +103,8 @@ function googleFetchMock(opts: {
   sites?: string[];
   ga4MetadataStatus?: number;
   ga4MetadataName?: string;
+  ga4ReportStatus?: number;
+  ga4Values?: string[];
   onToken?: () => void;
 } = {}) {
   return async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -129,6 +133,11 @@ function googleFetchMock(opts: {
       return jsonResponse({
         name: opts.ga4MetadataName ?? `properties/${process.env.GA4_PROPERTY_ID_BARBERS || BARBERS_GA4_PROPERTY_ID}/metadata`,
       });
+    }
+    if (url.includes(":runReport")) {
+      if ((opts.ga4ReportStatus ?? 200) !== 200) return jsonResponse({ error: "no" }, opts.ga4ReportStatus);
+      const values = (opts.ga4Values ?? ["10", "8", "22"]).map((value) => ({ value }));
+      return jsonResponse({ rows: [{ metricValues: values }] });
     }
     return jsonResponse({ error: `unexpected ${url} ${init?.method || ""}` }, 500);
   };
@@ -455,6 +464,9 @@ test("route, flag, env names, and render.yaml stay freeze-safe", () => {
   assert.match(page, /Public Discovery Connected/);
   assert.match(page, /Authenticated Synchronization Verified/);
   assert.match(page, /HQ_MARKETING_SEO_ENABLED remains false/);
+  assert.match(page, /stale-unverified/);
+  assert.match(page, /GA4_PROPERTY_ID_BARBERS=567621292/);
+  assert.match(page, /Prefer keyless Render WIF/);
   assert.match(page, /hq-marketing-seo-toolbar/);
   const css = readFileSync(fileURLToPath(new URL("../client/src/styles/hq.css", import.meta.url)), "utf8");
   assert.match(css, /hq-marketing-seo-toolbar/);
@@ -621,6 +633,47 @@ test("WIF/OIDC path mocked 200 without private key JSON", async () => {
   assert.equal(JSON.stringify(ok).includes("render-oidc-token"), false);
   rmSync(tmp, { recursive: true, force: true });
   clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("removing GA4_PROPERTY_ID_BARBERS invalidates stored verified metrics", async () => {
+  setGa4OAuthEnv();
+  resetGoogleMarketingTokenCache();
+  const ga4Ok = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({ ga4Values: ["44", "21", "80"] }),
+  });
+  assert.equal(ga4Ok.verified, true);
+  const live = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
+  assert.equal(live.ga4Report.sessions, "44");
+  assert.equal(live.ga4Report.verificationState, "verified");
+  assert.equal(live.connections.ga4.flags.authenticatedSynchronizationVerified, true);
+  assert.equal(ga4StoredMetricsMatchCurrentMapping("barbers", BARBERS_GA4_PROPERTY_ID), true);
+
+  delete process.env.GA4_PROPERTY_ID_BARBERS;
+  process.env.GA4_PROPERTY_ID = "123456789";
+  const afterRemove = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
+  assert.equal(afterRemove.connections.ga4.flags.authenticatedSynchronizationVerified, false);
+  assert.equal(afterRemove.ga4Report.sessions, "Unknown");
+  assert.equal(afterRemove.ga4Report.users, "Unknown");
+  assert.equal(afterRemove.ga4Report.pageViews, "Unknown");
+  assert.equal(afterRemove.ga4Report.verificationState, "stale-unverified");
+  assert.notEqual(afterRemove.ga4Report.source, "ga4");
+
+  process.env.GA4_PROPERTY_ID_BARBERS = "999999999";
+  const afterChange = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
+  assert.equal(afterChange.connections.ga4.flags.authenticatedSynchronizationVerified, false);
+  assert.equal(afterChange.ga4Report.sessions, "Unknown");
+  assert.equal(afterChange.ga4Report.verificationState, "stale-unverified");
+  const db = await getDb();
+  const stored = await db.get<{ sessions: string }>(
+    "SELECT sessions FROM hq_marketing_seo_ga4_metrics WHERE product_key = ?",
+    "barbers",
+  );
+  assert.equal(stored?.sessions, "44");
+  assert.equal(marketingRecordFreshness(new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString()).stale, true);
+  clearGa4OAuthEnv();
   resetGoogleMarketingTokenCache();
 });
 

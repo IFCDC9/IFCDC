@@ -68,6 +68,7 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
   const play = (dash.googleApis as Record<string, Record<string, unknown>> | undefined)?.googlePlayConsole;
   const acquisition = (dash.barbersAcquisition as Record<string, unknown>) ?? {};
   const monitoring = (dash.monitoring as Record<string, unknown>) ?? {};
+  const ga4Report = (dash.ga4Report as Record<string, unknown>) ?? {};
 
   const invalidate = () => void qc.invalidateQueries({ queryKey: ["marketing-seo-dashboard", productKey] });
   const registerMut = useMutation({
@@ -188,12 +189,12 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
               </HqPanel>
               {connectionPanel("Google Search Console", "gsc")}
               {connectionPanel("Google Analytics 4", "ga4")}
-              <HqPanel title="OAuth setup (env only)" subtitle="Names, never secret values">
+              <HqPanel title="Auth setup (env only)" subtitle="Names, never secret values">
                 <ul style={{ color: "var(--hq-text-muted)", fontSize: "0.85rem" }}>
-                  <li>Create a Google Cloud project the Founder already owns. Do not enable paid billing for this HQ module.</li>
-                  <li>Enable Search Console API and Analytics Data API on that project.</li>
-                  <li>Put OAuth client id/secret and refresh token in HQ env: GOOGLE_SEARCH_CONSOLE_* and GA4_*.</li>
-                  <li>Optional: GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON for a service account JSON path/value.</li>
+                  <li>Prefer keyless Render WIF (Pro+) impersonating ifcdc-aura-marketing@…. JSON key is later only if WIF is unavailable. Do not generate keys from HQ.</li>
+                  <li>Barbers GSC is sc-domain:ifcdcbarbersapp.com. Barbers GA4 is GA4_PROPERTY_ID_BARBERS=567621292 only. Global GA4_PROPERTY_ID is ignored.</li>
+                  <li>Readonly scopes only: webmasters.readonly and analytics.readonly. Access tokens never appear in HQ JSON.</li>
+                  <li>Removed or changed GA4 mapping is stale-unverified. Stored metrics are not live sessions.</li>
                   <li>Secrets stay in env. This screen only shows present/absent.</li>
                 </ul>
               </HqPanel>
@@ -311,6 +312,9 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
               <p>Daily monitoring: {String(monitoring.daily ?? false)}</p>
               <p>Weekly executive reports: {String(monitoring.weeklyReports ?? false)}</p>
               <p>Notifications: {String(monitoring.notifications ?? "flag_off")}</p>
+              <p>GA4 verification: {String(ga4Report.verificationState ?? "not_connected")}</p>
+              <p>GA4 sessions: {String(ga4Report.sessions ?? "Unknown")}</p>
+              <p>GA4 stale: {ga4Report.stale === true ? "stale" : "fresh"}</p>
             </HqPanel>
           )}
         </>
