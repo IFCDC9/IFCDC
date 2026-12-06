@@ -75,3 +75,5 @@ AT-30 soak, PR #93 unmerged, `AURA_EXECUTIVE_TASKS_ENABLED` false. Do **not** se
 **Production (post PR #105):** Render `/api/health` reports commit `41ecaba` (`41ecaba00893ecc022adeff21df34393292d3234`). Flag remains default **false**.
 
 **Founder GSC/GA4 walkthrough:** `Documents/products/IFCDC-MARKETING-SEO-GSC-GA4-FOUNDER-WALKTHROUGH.md` (read-only scopes `webmasters.readonly` / `analytics.readonly`; env names only; no secrets in git).
+
+**Barbers-first controlled procedure (docs only; do not merge PR #107):** `Documents/products/IFCDC-MARKETING-SEO-BARBERS-FIRST-GSC-GA4-PROCEDURE.md` and Founder checklist `Documents/products/IFCDC-MARKETING-SEO-BARBERS-FIRST-FOUNDER-CHECKLIST.md`. GSC property **`sc-domain:ifcdcbarbersapp.com`**. `GA4_PROPERTY_ID_BARBERS` numeric ID is **UNVERIFIED** in-repo. Flags stay false. AT-30 operational cert **PENDING**.
