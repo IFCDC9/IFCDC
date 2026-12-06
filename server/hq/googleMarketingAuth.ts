@@ -97,8 +97,7 @@ export function gscOAuthMaterialPresent(): boolean {
 
 export function ga4OAuthMaterialPresent(): boolean {
   return Boolean(
-    envValue(GOOGLE_MARKETING_ENV_NAMES.ga4PropertyId) &&
-      envValue(GOOGLE_MARKETING_ENV_NAMES.ga4ClientId, GOOGLE_MARKETING_ENV_NAMES.existingGoogleClientId) &&
+    envValue(GOOGLE_MARKETING_ENV_NAMES.ga4ClientId, GOOGLE_MARKETING_ENV_NAMES.existingGoogleClientId) &&
       envValue(
         GOOGLE_MARKETING_ENV_NAMES.ga4ClientSecret,
         GOOGLE_MARKETING_ENV_NAMES.existingGoogleClientSecret,

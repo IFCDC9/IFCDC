@@ -36,6 +36,9 @@ const {
   GOOGLE_MARKETING_ENV_NAMES,
   ga4PropertyMatches,
   gscPropertyMatchesProduct,
+  GOOGLE_READONLY_SCOPES,
+  PRODUCT_GA4_PROPERTY_ENV,
+  marketingRecordFreshness,
 } = await import("../shared/marketingSeoConnection.ts");
 const {
   isMarketingSeoEnabled,
@@ -150,14 +153,19 @@ function clearGscOAuthEnv() {
 }
 
 function setGa4OAuthEnv() {
-  process.env.GA4_PROPERTY_ID = "123456789";
+  process.env.GA4_PROPERTY_ID_BARBERS = "123456789";
   process.env.GA4_CLIENT_ID = "ga4-client-id";
   process.env.GA4_CLIENT_SECRET = "ga4-not-a-real-secret";
   process.env.GA4_REFRESH_TOKEN = "ga4-refresh";
+  delete process.env.GA4_PROPERTY_ID;
 }
 
 function clearGa4OAuthEnv() {
   delete process.env.GA4_PROPERTY_ID;
+  delete process.env.GA4_PROPERTY_ID_BARBERS;
+  delete process.env.GA4_PROPERTY_ID_BEAUTY;
+  delete process.env.GA4_PROPERTY_ID_EDUCATION;
+  delete process.env.GA4_PROPERTY_ID_IFCDC_ORG;
   delete process.env.GA4_CLIENT_ID;
   delete process.env.GA4_CLIENT_SECRET;
   delete process.env.GA4_REFRESH_TOKEN;
@@ -235,6 +243,12 @@ test("connection statuses stay distinct and never collapse", () => {
   assert.equal(gscPropertyMatchesProduct("https://ifcdc.org/", "barbers"), false);
   assert.equal(ga4PropertyMatches("123456789", "properties/123456789/metadata"), true);
   assert.equal(ga4PropertyMatches("123456789", "properties/999/metadata"), false);
+  assert.equal(ga4PropertyMatches("123456789", ""), false);
+  assert.equal(GOOGLE_READONLY_SCOPES.gsc, "https://www.googleapis.com/auth/webmasters.readonly");
+  assert.equal(GOOGLE_READONLY_SCOPES.ga4, "https://www.googleapis.com/auth/analytics.readonly");
+  assert.equal(PRODUCT_GA4_PROPERTY_ENV.barbers, "GA4_PROPERTY_ID_BARBERS");
+  assert.equal(PRODUCT_GA4_PROPERTY_ENV.education, "GA4_PROPERTY_ID_EDUCATION");
+  assert.equal(PRODUCT_GA4_PROPERTY_ENV.beauty_store, "GA4_PROPERTY_ID_BEAUTY");
 });
 
 test("unauthenticated HTTP is 401", async () => {
@@ -354,6 +368,8 @@ test("authenticated sync HTTP 200 with env material sets verified; 401/403 does 
   assert.equal(dash.ga4Report.sessions, "10");
   assert.equal(dash.ga4Report.users, "8");
   assert.equal(dash.ga4Report.pageViews, "22");
+  assert.equal(dash.ga4Report.stale, false);
+  assert.ok(dash.ga4Report.syncedAt);
   assert.equal(assertNoSecretLeak(dash), true);
   clearGscOAuthEnv();
   clearGa4OAuthEnv();
@@ -416,6 +432,14 @@ test("property mismatch stays unverified even on HTTP 200", async () => {
   });
   assert.equal(ga4Mismatch.verified, false);
   assert.equal(ga4Mismatch.propertyMatched, false);
+  assert.equal(ga4Mismatch.officialApiHttpStatus, 200);
+  const ga4MissingIdentity = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({ ga4MetadataName: "" }),
+  });
+  assert.equal(ga4MissingIdentity.verified, false);
+  assert.equal(ga4MissingIdentity.propertyMatched, false);
   const dash = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
   assert.equal(dash.connections.gsc.flags.authenticatedSynchronizationVerified, false);
   assert.equal(dash.ga4Report.sessions, "Unknown");
@@ -455,6 +479,93 @@ test("tenant isolation: barbers keyword rows do not leak into education", async 
   assert.equal(barbersDash.connections.gsc.flags.authenticatedSynchronizationVerified, true);
   assert.ok((barbersDash.keywords as Array<{ query: string }>).some((row) => row.query === "IFCDC Barbers"));
   clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("GA4 property map is per product; barbers rows never appear on education", async () => {
+  setGa4OAuthEnv();
+  process.env.GA4_PROPERTY_ID_EDUCATION = "222222222";
+  process.env.GA4_PROPERTY_ID = "123456789";
+  resetGoogleMarketingTokenCache();
+  const barbersOk = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({ ga4Values: ["10", "8", "22"] }),
+  });
+  assert.equal(barbersOk.verified, true);
+  const barbersDash = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
+  assert.equal(barbersDash.ga4Report.sessions, "10");
+  assert.equal(barbersDash.ga4PropertyMap.barbers, "123456789");
+  assert.equal(barbersDash.ga4PropertyMap.education, "222222222");
+
+  const educationMissingSync = await attemptAuthenticatedSync({
+    productKey: "education",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({ ga4MetadataName: "properties/123456789/metadata", ga4Values: ["10", "8", "22"] }),
+  });
+  assert.equal(educationMissingSync.verified, false);
+  assert.equal(educationMissingSync.propertyMatched, false);
+
+  const educationCross = await attemptAuthenticatedSync({
+    productKey: "education",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({ ga4MetadataName: "properties/123456789/metadata", ga4Values: ["10", "8", "22"] }),
+  });
+  assert.equal(educationCross.verified, false);
+
+  const educationDash = await getMarketingSeoDashboard({ productKey: "education", role: "founder" });
+  assert.equal(educationDash.ga4Report.sessions, "Unknown");
+  assert.equal(educationDash.connections.ga4.flags.authenticatedSynchronizationVerified, false);
+  assert.notEqual(educationDash.ga4Report.sessions, barbersDash.ga4Report.sessions);
+
+  delete process.env.GA4_PROPERTY_ID_EDUCATION;
+  const educationNoEnv = await attemptAuthenticatedSync({
+    productKey: "education",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({}),
+  });
+  assert.equal(educationNoEnv.verified, false);
+  assert.match(String(educationNoEnv.reason), /missing_property|property_mismatch/);
+  clearGa4OAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
+test("stale keyword and GA4 records keep asOf/syncedAt flags and are not deleted", async () => {
+  setGscOAuthEnv();
+  setGa4OAuthEnv();
+  resetGoogleMarketingTokenCache();
+  const gscOk = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({
+      analyticsRows: [{ keys: ["IFCDC Barbers"], clicks: 2, impressions: 11, position: 4 }],
+    }),
+  });
+  assert.equal(gscOk.verified, true);
+  const ga4Ok = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "ga4",
+    fetchImpl: googleFetchMock({}),
+  });
+  assert.equal(ga4Ok.verified, true);
+  const db = await getDb();
+  const old = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
+  await db.run("UPDATE hq_marketing_seo_keywords SET updated_at = ? WHERE product_key = ?", old, "barbers");
+  await db.run("UPDATE hq_marketing_seo_ga4_metrics SET updated_at = ? WHERE product_key = ?", old, "barbers");
+  const keywords = await listKeywords("barbers");
+  assert.ok(keywords.some((row) => row.query === "IFCDC Barbers" && row.stale === true && row.asOf === old && row.syncedAt === old));
+  const dash = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
+  assert.equal(dash.ga4Report.stale, true);
+  assert.equal(dash.ga4Report.asOf, old);
+  assert.equal(dash.ga4Report.sessions, "10");
+  const remaining = await db.get<{ c: number }>(
+    "SELECT COUNT(*) as c FROM hq_marketing_seo_keywords WHERE product_key = ?",
+    "barbers",
+  );
+  assert.ok((remaining?.c ?? 0) > 0);
+  assert.equal(marketingRecordFreshness(old).stale, true);
+  clearGscOAuthEnv();
+  clearGa4OAuthEnv();
   resetGoogleMarketingTokenCache();
 });
 
@@ -518,6 +629,10 @@ test("route, flag, env names, and render.yaml stay freeze-safe", () => {
   assert.match(page, /Authenticated Synchronization Verified/);
   assert.match(page, /HQ_MARKETING_SEO_ENABLED remains false/);
   assert.match(page, /hq-marketing-seo-toolbar/);
+  assert.match(page, /GA4 mapping is explicit/);
+  assert.match(page, />Stale</);
+  assert.match(page, /asOf/);
+  assert.match(page, /syncedAt/);
   const css = readFileSync(fileURLToPath(new URL("../client/src/styles/hq.css", import.meta.url)), "utf8");
   assert.match(css, /hq-marketing-seo-toolbar/);
   assert.match(css, /@media \(max-width: 768px\) \{[\s\S]*hq-marketing-seo-toolbar/);
@@ -533,9 +648,15 @@ test("route, flag, env names, and render.yaml stay freeze-safe", () => {
   assert.equal(/AIzaSy|sk_live_|ya29\.[A-Za-z0-9_-]{10,}/.test(engine), false);
   assert.equal(/Authorization:\s*["'`]Bearer env-only/.test(engine), false);
   assert.match(engine, /Authorization: `Bearer \$\{/);
+  assert.equal(engine.includes("process.env.GA4_PROPERTY_ID"), false);
+  assert.match(engine, /ga4PropertyIdForProduct/);
+  assert.match(engine, /marketingRecordFreshness/);
   const auth = readFileSync(fileURLToPath(new URL("../server/hq/googleMarketingAuth.ts", import.meta.url)), "utf8");
   assert.match(auth, /grant_type/);
   assert.match(auth, /refresh_token/);
+  assert.match(auth, /GOOGLE_READONLY_SCOPES/);
+  assert.equal(/googleapis\.com\/auth\/webmasters(?!\.readonly)/.test(auth), false);
+  assert.equal(/googleapis\.com\/auth\/analytics(?!\.readonly)/.test(auth), false);
 });
 
 test("sync POST is Founder-gated; 403 for non-founder; 401 unauth", async () => {

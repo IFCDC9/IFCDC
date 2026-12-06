@@ -24,6 +24,10 @@ export const GOOGLE_MARKETING_ENV_NAMES = {
   gscSiteUrl: "GOOGLE_SEARCH_CONSOLE_SITE_URL",
   gscServiceAccountJson: "GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON",
   ga4PropertyId: "GA4_PROPERTY_ID",
+  ga4PropertyIdBarbers: "GA4_PROPERTY_ID_BARBERS",
+  ga4PropertyIdBeauty: "GA4_PROPERTY_ID_BEAUTY",
+  ga4PropertyIdEducation: "GA4_PROPERTY_ID_EDUCATION",
+  ga4PropertyIdIfcdcOrg: "GA4_PROPERTY_ID_IFCDC_ORG",
   ga4ClientId: "GA4_CLIENT_ID",
   ga4ClientSecret: "GA4_CLIENT_SECRET",
   ga4RefreshToken: "GA4_REFRESH_TOKEN",
@@ -35,6 +39,17 @@ export const GOOGLE_READONLY_SCOPES = {
   gsc: "https://www.googleapis.com/auth/webmasters.readonly",
   ga4: "https://www.googleapis.com/auth/analytics.readonly",
 } as const;
+
+/** Keyword/GA4 rows older than this are flagged stale in API/UI. Records are not deleted. */
+export const MARKETING_SEO_STALE_AFTER_MS = 48 * 60 * 60 * 1000;
+
+/** Explicit GA4 property env per HQ product. Global GA4_PROPERTY_ID is not a fallback. */
+export const PRODUCT_GA4_PROPERTY_ENV: Record<MarketingProductKey, string> = {
+  barbers: GOOGLE_MARKETING_ENV_NAMES.ga4PropertyIdBarbers,
+  beauty_store: GOOGLE_MARKETING_ENV_NAMES.ga4PropertyIdBeauty,
+  education: GOOGLE_MARKETING_ENV_NAMES.ga4PropertyIdEducation,
+  ifcdc_org: GOOGLE_MARKETING_ENV_NAMES.ga4PropertyIdIfcdcOrg,
+};
 
 /** Expected Search Console hosts per HQ product. Do not invent new domains. */
 export const PRODUCT_GSC_PROPERTY_HOSTS: Record<MarketingProductKey, string[]> = {
@@ -165,5 +180,38 @@ export function normalizeGa4PropertyId(raw: string): string {
 export function ga4PropertyMatches(configuredId: string, responseName: string): boolean {
   const id = normalizeGa4PropertyId(configuredId);
   const name = normalizeGa4PropertyId(responseName);
-  return id.length > 0 && name === id;
+  return id.length > 0 && name.length > 0 && name === id;
+}
+
+export function ga4PropertyIdForProduct(productKey: MarketingProductKey): string {
+  const envName = PRODUCT_GA4_PROPERTY_ENV[productKey];
+  return normalizeGa4PropertyId(String(process.env[envName] || ""));
+}
+
+export function ga4PropertyAssignedToOtherProduct(propertyId: string, productKey: MarketingProductKey): boolean {
+  const id = normalizeGa4PropertyId(propertyId);
+  if (!id) return false;
+  return (MARKETING_PRODUCT_KEYS as readonly MarketingProductKey[]).some(
+    (key) => key !== productKey && ga4PropertyIdForProduct(key) === id,
+  );
+}
+
+export function marketingRecordFreshness(syncedAt: string | null | undefined, nowMs = Date.now()): {
+  stale: boolean;
+  asOf: string | null;
+  syncedAt: string | null;
+} {
+  const stamp = typeof syncedAt === "string" && syncedAt.trim() ? syncedAt.trim() : null;
+  if (!stamp) {
+    return { stale: false, asOf: null, syncedAt: null };
+  }
+  const t = Date.parse(stamp);
+  if (!Number.isFinite(t)) {
+    return { stale: true, asOf: stamp, syncedAt: stamp };
+  }
+  return {
+    stale: nowMs - t > MARKETING_SEO_STALE_AFTER_MS,
+    asOf: stamp,
+    syncedAt: stamp,
+  };
 }

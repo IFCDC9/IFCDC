@@ -12,14 +12,19 @@ import {
 } from "./marketingSeoFlag";
 import {
   connectionStatusList,
+  ga4PropertyAssignedToOtherProduct,
+  ga4PropertyIdForProduct,
   ga4PropertyMatches,
   GOOGLE_API_INVESTIGATION,
   GOOGLE_MARKETING_ENV_NAMES,
+  GOOGLE_READONLY_SCOPES,
   gscPropertyMatchesProduct,
   gscSiteListIncludes,
   isAuthenticatedSynchronizationVerified,
   isMarketingProductKey,
   MARKETING_PRODUCT_KEYS,
+  marketingRecordFreshness,
+  PRODUCT_GA4_PROPERTY_ENV,
   normalizeGa4PropertyId,
   normalizeGscSiteUrl,
   type MarketingProductKey,
@@ -78,6 +83,9 @@ export type MarketingKeywordRow = {
   clicks: string;
   impressions: string;
   source: string;
+  stale: boolean;
+  asOf: string | null;
+  syncedAt: string | null;
 };
 
 export type MarketingSitemapRow = {
@@ -92,6 +100,10 @@ export type MarketingGa4Report = {
   users: string;
   pageViews: string;
   source: "not_connected" | "ga4";
+  propertyId: string | null;
+  stale: boolean;
+  asOf: string | null;
+  syncedAt: string | null;
 };
 
 function asRowArray<T>(value: T[] | T | undefined | null): T[] {
@@ -107,6 +119,9 @@ function brandKeywordPlaceholders(productKey: MarketingProductKey, source: "not_
     clicks: "Unknown",
     impressions: "Unknown",
     source,
+    stale: false,
+    asOf: null,
+    syncedAt: null,
   }));
 }
 
@@ -125,10 +140,16 @@ export function googleCredentialPresence() {
       serviceAccountJson: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscServiceAccountJson),
     },
     ga4: {
-      propertyId: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4PropertyId),
+      propertyId: false,
       clientId: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4ClientId),
       clientSecret: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4ClientSecret),
       refreshToken: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4RefreshToken),
+      properties: {
+        barbers: envConfigured(PRODUCT_GA4_PROPERTY_ENV.barbers),
+        beauty_store: envConfigured(PRODUCT_GA4_PROPERTY_ENV.beauty_store),
+        education: envConfigured(PRODUCT_GA4_PROPERTY_ENV.education),
+        ifcdc_org: envConfigured(PRODUCT_GA4_PROPERTY_ENV.ifcdc_org),
+      },
     },
     existingGoogleOAuthClient: envConfigured(GOOGLE_MARKETING_ENV_NAMES.existingGoogleClientId),
   };
@@ -186,9 +207,16 @@ export async function ensureMarketingSeoTables(): Promise<void> {
       users TEXT NOT NULL,
       page_views TEXT NOT NULL,
       source TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      property_id TEXT NOT NULL DEFAULT ''
     );
   `);
+  const ga4Cols = asRowArray(
+    await db.all<{ name: string }>("PRAGMA table_info(hq_marketing_seo_ga4_metrics)"),
+  );
+  if (!ga4Cols.some((col) => col.name === "property_id")) {
+    await db.exec("ALTER TABLE hq_marketing_seo_ga4_metrics ADD COLUMN property_id TEXT NOT NULL DEFAULT ''");
+  }
 }
 
 export function resolveProductKey(raw?: string | null): MarketingProductKey {
@@ -412,46 +440,70 @@ async function persistGscKeywords(
   }
 }
 
-async function persistGa4Metrics(productKey: MarketingProductKey, metrics: MarketingGa4Report) {
+async function persistGa4Metrics(
+  productKey: MarketingProductKey,
+  metrics: Pick<MarketingGa4Report, "sessions" | "users" | "pageViews" | "source"> & { propertyId: string },
+) {
   const db = await getDb();
   await db.run(
-    `INSERT INTO hq_marketing_seo_ga4_metrics (product_key, sessions, users, page_views, source, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO hq_marketing_seo_ga4_metrics (product_key, sessions, users, page_views, source, updated_at, property_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(product_key) DO UPDATE SET
        sessions = excluded.sessions,
        users = excluded.users,
        page_views = excluded.page_views,
        source = excluded.source,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at,
+       property_id = excluded.property_id`,
     productKey,
     metrics.sessions,
     metrics.users,
     metrics.pageViews,
     metrics.source,
     new Date().toISOString(),
+    metrics.propertyId,
   );
 }
 
 export async function listGa4Report(productKey: MarketingProductKey): Promise<MarketingGa4Report> {
+  const mappedProperty = ga4PropertyIdForProduct(productKey) || null;
   const unknown: MarketingGa4Report = {
     sessions: "Unknown",
     users: "Unknown",
     pageViews: "Unknown",
     source: "not_connected",
+    propertyId: mappedProperty,
+    stale: false,
+    asOf: null,
+    syncedAt: null,
   };
   const ga4 = await getConnection(productKey, "ga4");
   if (!ga4.flags.authenticatedSynchronizationVerified) return unknown;
   const db = await getDb();
-  const row = await db.get<{ sessions: string; users: string; page_views: string; source: string }>(
-    "SELECT sessions, users, page_views, source FROM hq_marketing_seo_ga4_metrics WHERE product_key = ?",
+  const row = await db.get<{
+    sessions: string;
+    users: string;
+    page_views: string;
+    source: string;
+    updated_at: string;
+    property_id?: string;
+  }>(
+    "SELECT sessions, users, page_views, source, updated_at, property_id FROM hq_marketing_seo_ga4_metrics WHERE product_key = ?",
     productKey,
   );
   if (!row) return unknown;
+  const storedProperty = row.property_id ? normalizeGa4PropertyId(row.property_id) : "";
+  if (storedProperty && mappedProperty && storedProperty !== mappedProperty) {
+    return unknown;
+  }
+  const freshness = marketingRecordFreshness(row.updated_at);
   return {
     sessions: row.sessions,
     users: row.users,
     pageViews: row.page_views,
     source: row.source === "ga4" ? "ga4" : "not_connected",
+    propertyId: mappedProperty,
+    ...freshness,
   };
 }
 
@@ -547,13 +599,21 @@ async function syncGa4(opts: {
   fetchImpl: typeof fetch;
   token: string;
 }) {
-  const propertyId = normalizeGa4PropertyId(String(process.env.GA4_PROPERTY_ID || ""));
+  const propertyId = ga4PropertyIdForProduct(opts.productKey);
   if (!propertyId) {
     return {
       officialApiHttpStatus: null as number | null,
       propertyMatched: false,
-      reason: "missing_credentials",
-      note: "GA4_PROPERTY_ID missing. Authenticated Synchronization Verified remains false.",
+      reason: "missing_property",
+      note: `${PRODUCT_GA4_PROPERTY_ENV[opts.productKey]} missing for ${opts.productKey}. Authenticated Synchronization Verified remains false.`,
+    };
+  }
+  if (ga4PropertyAssignedToOtherProduct(propertyId, opts.productKey)) {
+    return {
+      officialApiHttpStatus: null as number | null,
+      propertyMatched: false,
+      reason: "property_mismatch",
+      note: `GA4 property ${propertyId} is mapped to another HQ product. Cross-product analytics is unverified.`,
     };
   }
   const metadataRes = await opts.fetchImpl(
@@ -573,13 +633,14 @@ async function syncGa4(opts: {
     };
   }
   const metadata = jsonFromResponse(metadataText);
-  const propertyMatched = ga4PropertyMatches(propertyId, String(metadata.name || metadata.property || propertyId));
+  const reportedIdentity = String(metadata.name || metadata.property || "").trim();
+  const propertyMatched = Boolean(reportedIdentity) && ga4PropertyMatches(propertyId, reportedIdentity);
   if (!propertyMatched) {
     return {
       officialApiHttpStatus: 200,
       propertyMatched: false,
       reason: "property_mismatch",
-      note: "Property mismatch: GA4 metadata is not the configured GA4_PROPERTY_ID",
+      note: `Property mismatch: GA4 metadata is not ${PRODUCT_GA4_PROPERTY_ENV[opts.productKey]} for ${opts.productKey}. HTTP 200 is not verification.`,
     };
   }
   const reportRes = await opts.fetchImpl(
@@ -614,12 +675,13 @@ async function syncGa4(opts: {
     users: String(values[1]?.value ?? "0"),
     pageViews: String(values[2]?.value ?? "0"),
     source: "ga4",
+    propertyId,
   });
   return {
     officialApiHttpStatus: 200,
     propertyMatched: true,
     reason: "http_200",
-    note: "Authenticated Synchronization Verified (HTTP 200, GA4 property matched)",
+    note: `Authenticated Synchronization Verified (HTTP 200, GA4 property ${propertyId} matched ${opts.productKey})`,
   };
 }
 
@@ -714,15 +776,29 @@ export async function listKeywords(productKey: MarketingProductKey): Promise<Mar
     return brandKeywordPlaceholders(productKey, "not_connected");
   }
   const rows = asRowArray(
-    await db.all<MarketingKeywordRow[]>(
-      "SELECT query, position, clicks, impressions, source FROM hq_marketing_seo_keywords WHERE product_key = ?",
+    await db.all<Array<{
+      query: string;
+      position: string;
+      clicks: string;
+      impressions: string;
+      source: string;
+      updated_at?: string;
+    }>>(
+      "SELECT query, position, clicks, impressions, source, updated_at FROM hq_marketing_seo_keywords WHERE product_key = ?",
       productKey,
     ),
   );
   if (rows.length === 0) {
     return brandKeywordPlaceholders(productKey, "gsc_empty");
   }
-  return rows;
+  return rows.map((row) => ({
+    query: row.query,
+    position: row.position,
+    clicks: row.clicks,
+    impressions: row.impressions,
+    source: row.source,
+    ...marketingRecordFreshness(row.updated_at ?? null),
+  }));
 }
 
 export async function listSitemaps(productKey: MarketingProductKey): Promise<MarketingSitemapRow[]> {
@@ -858,6 +934,13 @@ export async function getMarketingSeoDashboard(opts: { productKey?: string; role
     envNames: GOOGLE_MARKETING_ENV_NAMES,
     credentialsPresent: googleCredentialPresence(),
     googleApis: GOOGLE_API_INVESTIGATION,
+    googleReadonlyScopes: GOOGLE_READONLY_SCOPES,
+    ga4PropertyMap: {
+      barbers: ga4PropertyIdForProduct("barbers") || null,
+      beauty_store: ga4PropertyIdForProduct("beauty_store") || null,
+      education: ga4PropertyIdForProduct("education") || null,
+      ifcdc_org: ga4PropertyIdForProduct("ifcdc_org") || null,
+    },
     connections: { gsc, ga4, apple_app_store: apple, google_play: play },
     keywords,
     ga4Report,

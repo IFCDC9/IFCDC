@@ -140,7 +140,12 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
           <div className="hq-kpi-grid" style={{ marginBottom: "1rem" }}>
             <KpiCard label="Flag" value={dash.enabled ? "on" : "off"} icon={Shield} variant="gold" />
             <KpiCard label="GSC verified" value={String((connections.gsc as { flags?: { authenticatedSynchronizationVerified?: boolean } })?.flags?.authenticatedSynchronizationVerified ? "yes" : "no")} icon={Search} />
-            <KpiCard label="GA4 sessions" value={String(ga4Report.sessions ?? "Unknown")} icon={BarChart3} />
+            <KpiCard
+              label="GA4 sessions"
+              value={String(ga4Report.sessions ?? "Unknown")}
+              icon={BarChart3}
+              meta={ga4Report.stale === true ? `stale asOf ${String(ga4Report.asOf ?? "")}` : String(ga4Report.syncedAt ?? "")}
+            />
             <KpiCard label="Keywords" value={keywords.length} icon={LineChart} />
             <KpiCard label="Sitemap URLs" value={sitemaps.length} icon={Globe} />
             <KpiCard label="Paid SEO SaaS" value="None" icon={BarChart3} />
@@ -196,6 +201,12 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
                   <li>OAuth refresh-token flow (webmasters.readonly + analytics.readonly) or GSC service-account JSON path.</li>
                   <li>Render env names: GOOGLE_SEARCH_CONSOLE_* and GA4_*. Fallback client: GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET.</li>
                   <li>Barbers GSC property must be ifcdcbarbersapp.com or sc-domain:ifcdcbarbersapp.com.</li>
+                  <li>
+                    GA4 mapping is explicit: barbers={String((dash.ga4PropertyMap as Record<string, string | null> | undefined)?.barbers ?? "unset")}{" "}
+                    · beauty={String((dash.ga4PropertyMap as Record<string, string | null> | undefined)?.beauty_store ?? "unset")}{" "}
+                    · education={String((dash.ga4PropertyMap as Record<string, string | null> | undefined)?.education ?? "unset")}.
+                    Missing or mismatched property stays unverified. HTTP 200 on the wrong property is not verification.
+                  </li>
                   <li>Secrets stay in Render env. This screen only shows present/absent.</li>
                 </ul>
               </HqPanel>
@@ -214,7 +225,7 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
               <div style={{ overflowX: "auto" }}>
                 <table className="hq-table" style={{ width: "100%", color: "var(--hq-text)" }}>
                   <thead>
-                    <tr><th>Query</th><th>Position</th><th>Clicks</th><th>Impressions</th><th>Source</th></tr>
+                    <tr><th>Query</th><th>Position</th><th>Clicks</th><th>Impressions</th><th>Source</th><th>Stale</th><th>As of</th></tr>
                   </thead>
                   <tbody>
                     {keywords.map((k) => (
@@ -224,6 +235,8 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
                         <td>{String(k.clicks)}</td>
                         <td>{String(k.impressions)}</td>
                         <td>{String(k.source)}</td>
+                        <td>{k.stale === true ? "stale" : "fresh"}</td>
+                        <td>{String(k.asOf ?? k.syncedAt ?? "—")}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -316,6 +329,9 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
               <p>GA4 sessions: {String(ga4Report.sessions ?? "Unknown")}</p>
               <p>GA4 users: {String(ga4Report.users ?? "Unknown")}</p>
               <p>GA4 page views: {String(ga4Report.pageViews ?? "Unknown")}</p>
+              <p>GA4 stale: {ga4Report.stale === true ? "stale" : "fresh"}</p>
+              <p>GA4 asOf: {String(ga4Report.asOf ?? "—")}</p>
+              <p>GA4 syncedAt: {String(ga4Report.syncedAt ?? "—")}</p>
             </HqPanel>
           )}
         </>
