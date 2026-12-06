@@ -5,7 +5,6 @@
 import { getDb } from "../db";
 import { loadBarbersOperationsSnapshot } from "./barbersOperationsSnapshot";
 import {
-  isMarketingSeoEnabled,
   isMarketingSeoFounderActor,
   isMarketingSeoIndexingSubmitEnabled,
   isMarketingSeoMonitoringEnabled,
@@ -13,18 +12,38 @@ import {
 } from "./marketingSeoFlag";
 import {
   connectionStatusList,
-  emptyConnectionFlags,
+  ga4PropertyAssignedToOtherProduct,
+  ga4PropertyIdForProduct,
+  ga4PropertyMatches,
+  ga4StoredMetricsMatchCurrentMapping,
   GOOGLE_API_INVESTIGATION,
   GOOGLE_MARKETING_ENV_NAMES,
+  GOOGLE_OAUTH_GRANT_NAMES,
+  GOOGLE_READONLY_SCOPES,
+  gscPropertyMatchesProduct,
+  gscRowAttribution,
+  gscSiteListIncludes,
   isAuthenticatedSynchronizationVerified,
   isMarketingProductKey,
   MARKETING_PRODUCT_KEYS,
+  marketingRecordFreshness,
+  PRODUCT_GA4_PROPERTY_ENV,
+  PRODUCT_GSC_PROPERTY_HOSTS,
+  normalizeGa4PropertyId,
+  normalizeGscSiteUrl,
   type MarketingProductKey,
   type MarketingProvider,
 } from "../../shared/marketingSeoConnection";
+import {
+  getGoogleMarketingAccessToken,
+  hasGa4AuthMaterial,
+  hasGscAuthMaterial,
+} from "./googleMarketingAuth";
 
 export const DEFAULT_SITEMAP_URLS: Record<MarketingProductKey, { loc: string; label: string }[]> = {
   barbers: [
+    { loc: "https://ifcdcbarbersapp.com/", label: "IFCDC Barbers App home" },
+    { loc: "https://ifcdcbarbersapp.com/sitemap.xml", label: "IFCDC Barbers App sitemap" },
     { loc: "https://ifcdc.org/", label: "IFCDC.org home" },
     { loc: "https://ifcdc.org/programs", label: "IFCDC.org programs" },
   ],
@@ -68,6 +87,13 @@ export type MarketingKeywordRow = {
   clicks: string;
   impressions: string;
   source: string;
+  stale: boolean;
+  asOf: string | null;
+  syncedAt: string | null;
+  gscScope: "search_console_property";
+  gscPropertyHost: string | null;
+  departmentSpecific: false;
+  gscLabel: string;
 };
 
 export type MarketingSitemapRow = {
@@ -77,20 +103,51 @@ export type MarketingSitemapRow = {
   last_submit_status: string;
 };
 
+export type MarketingGa4Report = {
+  sessions: string;
+  users: string;
+  pageViews: string;
+  source: "not_connected" | "ga4";
+  propertyId: string | null;
+  stale: boolean;
+  asOf: string | null;
+  syncedAt: string | null;
+  verificationState: "verified" | "stale-unverified" | "not_connected";
+};
+
 function asRowArray<T>(value: T[] | T | undefined | null): T[] {
   if (Array.isArray(value)) return value;
   if (value == null) return [];
   return [value];
 }
 
+function withGscAttribution(
+  productKey: MarketingProductKey,
+  row: Omit<MarketingKeywordRow, "gscScope" | "gscPropertyHost" | "departmentSpecific" | "gscLabel">,
+): MarketingKeywordRow {
+  const attr = gscRowAttribution(productKey);
+  return {
+    ...row,
+    gscScope: attr.gscScope,
+    gscPropertyHost: attr.gscPropertyHost,
+    departmentSpecific: attr.departmentSpecific,
+    gscLabel: attr.label,
+  };
+}
+
 function brandKeywordPlaceholders(productKey: MarketingProductKey, source: "not_connected" | "gsc_empty"): MarketingKeywordRow[] {
-  return BRAND_KEYWORDS[productKey].map((query) => ({
-    query,
-    position: "Unknown",
-    clicks: "Unknown",
-    impressions: "Unknown",
-    source,
-  }));
+  return BRAND_KEYWORDS[productKey].map((query) =>
+    withGscAttribution(productKey, {
+      query,
+      position: "Unknown",
+      clicks: "Unknown",
+      impressions: "Unknown",
+      source,
+      stale: false,
+      asOf: null,
+      syncedAt: null,
+    }),
+  );
 }
 
 export function envConfigured(name: string): boolean {
@@ -108,22 +165,19 @@ export function googleCredentialPresence() {
       serviceAccountJson: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscServiceAccountJson),
     },
     ga4: {
-      propertyId: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4PropertyId),
+      propertyId: false,
       clientId: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4ClientId),
       clientSecret: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4ClientSecret),
       refreshToken: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4RefreshToken),
+      properties: {
+        barbers: envConfigured(PRODUCT_GA4_PROPERTY_ENV.barbers),
+        beauty_store: envConfigured(PRODUCT_GA4_PROPERTY_ENV.beauty_store),
+        education: envConfigured(PRODUCT_GA4_PROPERTY_ENV.education),
+        ifcdc_org: envConfigured(PRODUCT_GA4_PROPERTY_ENV.ifcdc_org),
+      },
     },
+    existingGoogleOAuthClient: envConfigured(GOOGLE_MARKETING_ENV_NAMES.existingGoogleClientId),
   };
-}
-
-function hasGscAuthMaterial(): boolean {
-  const p = googleCredentialPresence().gsc;
-  return (p.clientId && p.clientSecret && p.refreshToken) || p.serviceAccountJson;
-}
-
-function hasGa4AuthMaterial(): boolean {
-  const p = googleCredentialPresence().ga4;
-  return Boolean(p.propertyId && p.clientId && p.clientSecret && p.refreshToken);
 }
 
 export async function ensureMarketingSeoTables(): Promise<void> {
@@ -172,7 +226,22 @@ export async function ensureMarketingSeoTables(): Promise<void> {
       action TEXT NOT NULL,
       detail TEXT
     );
+    CREATE TABLE IF NOT EXISTS hq_marketing_seo_ga4_metrics (
+      product_key TEXT PRIMARY KEY,
+      sessions TEXT NOT NULL,
+      users TEXT NOT NULL,
+      page_views TEXT NOT NULL,
+      source TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      property_id TEXT NOT NULL DEFAULT ''
+    );
   `);
+  const ga4Cols = asRowArray(
+    await db.all<{ name: string }>("PRAGMA table_info(hq_marketing_seo_ga4_metrics)"),
+  );
+  if (!ga4Cols.some((col) => col.name === "property_id")) {
+    await db.exec("ALTER TABLE hq_marketing_seo_ga4_metrics ADD COLUMN property_id TEXT NOT NULL DEFAULT ''");
+  }
 }
 
 export function resolveProductKey(raw?: string | null): MarketingProductKey {
@@ -336,11 +405,360 @@ export async function probePublicDiscovery(opts: {
   }
 }
 
+function jsonFromResponse(text: string): Record<string, unknown> {
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function configuredGscSiteUrl(): string {
+  return String(process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL || "").trim();
+}
+
+function isoDateDaysAgo(days: number): string {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() - days);
+  return d.toISOString().slice(0, 10);
+}
+
+async function persistGscKeywords(
+  productKey: MarketingProductKey,
+  rows: Array<{ query: string; clicks: string; impressions: string; position: string }>,
+) {
+  const db = await getDb();
+  const now = new Date().toISOString();
+  await db.run("DELETE FROM hq_marketing_seo_keywords WHERE product_key = ?", productKey);
+  if (rows.length === 0) {
+    for (const query of BRAND_KEYWORDS[productKey]) {
+      await db.run(
+        `INSERT INTO hq_marketing_seo_keywords (id, product_key, query, position, clicks, impressions, source, updated_at)
+         VALUES (?, ?, ?, 'Unknown', 'Unknown', 'Unknown', 'gsc_empty', ?)`,
+        `${productKey}:${query}`,
+        productKey,
+        query,
+        now,
+      );
+    }
+    return;
+  }
+  for (const row of rows) {
+    await db.run(
+      `INSERT INTO hq_marketing_seo_keywords (id, product_key, query, position, clicks, impressions, source, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'gsc_search_analytics', ?)
+       ON CONFLICT(id) DO UPDATE SET
+         position = excluded.position,
+         clicks = excluded.clicks,
+         impressions = excluded.impressions,
+         source = excluded.source,
+         updated_at = excluded.updated_at`,
+      `${productKey}:${row.query}`,
+      productKey,
+      row.query,
+      row.position,
+      row.clicks,
+      row.impressions,
+      now,
+    );
+  }
+}
+
+async function persistGa4Metrics(
+  productKey: MarketingProductKey,
+  metrics: Pick<MarketingGa4Report, "sessions" | "users" | "pageViews" | "source"> & { propertyId: string },
+) {
+  const db = await getDb();
+  await db.run(
+    `INSERT INTO hq_marketing_seo_ga4_metrics (product_key, sessions, users, page_views, source, updated_at, property_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(product_key) DO UPDATE SET
+       sessions = excluded.sessions,
+       users = excluded.users,
+       page_views = excluded.page_views,
+       source = excluded.source,
+       updated_at = excluded.updated_at,
+       property_id = excluded.property_id`,
+    productKey,
+    metrics.sessions,
+    metrics.users,
+    metrics.pageViews,
+    metrics.source,
+    new Date().toISOString(),
+    metrics.propertyId,
+  );
+}
+
+async function reconcileGa4Mapping(productKey: MarketingProductKey): Promise<void> {
+  const mapped = ga4PropertyIdForProduct(productKey);
+  const db = await getDb();
+  const row = await db.get<{ property_id?: string }>(
+    "SELECT property_id FROM hq_marketing_seo_ga4_metrics WHERE product_key = ?",
+    productKey,
+  );
+  const match = ga4StoredMetricsMatchCurrentMapping(productKey, row?.property_id);
+  const ga4 = await getConnection(productKey, "ga4");
+  if (mapped && match) return;
+  if (!ga4.flags.authenticatedSynchronizationVerified) return;
+  const note = !mapped
+    ? `${PRODUCT_GA4_PROPERTY_ENV[productKey]} removed. Stored GA4 metrics are stale-unverified and are not live verified sessions.`
+    : `GA4 property mapping changed. Stored metrics for a previous propertyId are ignored (stale-unverified).`;
+  await upsertConnection(productKey, "ga4", {
+    authenticatedSynchronizationVerified: false,
+    lastNote: note,
+  });
+}
+
+async function reconcileGscProductProperty(productKey: MarketingProductKey): Promise<void> {
+  if (PRODUCT_GSC_PROPERTY_HOSTS[productKey].length > 0) return;
+  const gsc = await getConnection(productKey, "gsc");
+  if (!gsc.flags.authenticatedSynchronizationVerified) return;
+  await upsertConnection(productKey, "gsc", {
+    authenticatedSynchronizationVerified: false,
+    lastNote:
+      "No dedicated Search Console property for this product. Domain-wide GSC is not department performance.",
+  });
+}
+
+export async function listGa4Report(productKey: MarketingProductKey): Promise<MarketingGa4Report> {
+  await reconcileGa4Mapping(productKey);
+  const mappedProperty = ga4PropertyIdForProduct(productKey) || null;
+  const unknown = (verificationState: MarketingGa4Report["verificationState"]): MarketingGa4Report => ({
+    sessions: "Unknown",
+    users: "Unknown",
+    pageViews: "Unknown",
+    source: "not_connected",
+    propertyId: mappedProperty,
+    stale: false,
+    asOf: null,
+    syncedAt: null,
+    verificationState,
+  });
+  const ga4 = await getConnection(productKey, "ga4");
+  const db = await getDb();
+  const row = await db.get<{
+    sessions: string;
+    users: string;
+    page_views: string;
+    source: string;
+    updated_at: string;
+    property_id?: string;
+  }>(
+    "SELECT sessions, users, page_views, source, updated_at, property_id FROM hq_marketing_seo_ga4_metrics WHERE product_key = ?",
+    productKey,
+  );
+  const match = ga4StoredMetricsMatchCurrentMapping(productKey, row?.property_id);
+  if (!mappedProperty || !match) {
+    return unknown(row ? "stale-unverified" : "not_connected");
+  }
+  if (!ga4.flags.authenticatedSynchronizationVerified || !row) {
+    return unknown("not_connected");
+  }
+  const freshness = marketingRecordFreshness(row.updated_at);
+  return {
+    sessions: row.sessions,
+    users: row.users,
+    pageViews: row.page_views,
+    source: row.source === "ga4" ? "ga4" : "not_connected",
+    propertyId: mappedProperty,
+    verificationState: "verified",
+    ...freshness,
+  };
+}
+
+async function syncGsc(opts: {
+  productKey: MarketingProductKey;
+  fetchImpl: typeof fetch;
+  token: string;
+}) {
+  if (PRODUCT_GSC_PROPERTY_HOSTS[opts.productKey].length === 0) {
+    return {
+      officialApiHttpStatus: null as number | null,
+      propertyMatched: false,
+      reason: "no_product_gsc_property",
+      note: `${opts.productKey} has no dedicated Search Console property. Domain-wide GSC (ifcdcbarbersapp.com / ifcdc.org) is not department performance.`,
+    };
+  }
+  const sitesRes = await opts.fetchImpl("https://searchconsole.googleapis.com/webmasters/v3/sites", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${opts.token}` },
+  });
+  const sitesText = await sitesRes.text();
+  if (sitesRes.status !== 200) {
+    return {
+      officialApiHttpStatus: sitesRes.status,
+      propertyMatched: false,
+      reason: sitesRes.status === 401 || sitesRes.status === 403 ? "http_denied" : "non_200",
+      note: `Authenticated sync not verified (HTTP ${sitesRes.status})`,
+    };
+  }
+  const sitesBody = jsonFromResponse(sitesText);
+  const siteUrls = (Array.isArray(sitesBody.siteEntry) ? sitesBody.siteEntry : [])
+    .map((entry) => String((entry as { siteUrl?: string })?.siteUrl || "").trim())
+    .filter(Boolean);
+  const configured = configuredGscSiteUrl();
+  const candidate = configured || siteUrls.find((url) => gscPropertyMatchesProduct(url, opts.productKey)) || "";
+  const inList = candidate ? gscSiteListIncludes(siteUrls, candidate) : false;
+  const productMatch = candidate ? gscPropertyMatchesProduct(candidate, opts.productKey) : false;
+  const propertyMatched = inList && productMatch;
+  if (!propertyMatched) {
+    return {
+      officialApiHttpStatus: 200,
+      propertyMatched: false,
+      reason: "property_mismatch",
+      note: configured
+        ? "Property mismatch: GOOGLE_SEARCH_CONSOLE_SITE_URL is not the configured product property (or not in the GSC site list)"
+        : "Property mismatch: no GSC site matched the product host (ifcdcbarbersapp.com / sc-domain:ifcdcbarbersapp.com for barbers)",
+    };
+  }
+  const siteUrl = normalizeGscSiteUrl(candidate) || candidate;
+  const analyticsRes = await opts.fetchImpl(
+    `https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${opts.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        startDate: isoDateDaysAgo(28),
+        endDate: isoDateDaysAgo(1),
+        dimensions: ["query"],
+        rowLimit: 25,
+      }),
+    },
+  );
+  const analyticsText = await analyticsRes.text();
+  if (analyticsRes.status !== 200) {
+    return {
+      officialApiHttpStatus: analyticsRes.status,
+      propertyMatched: true,
+      reason: analyticsRes.status === 401 || analyticsRes.status === 403 ? "http_denied" : "non_200",
+      note: `Search analytics not verified (HTTP ${analyticsRes.status})`,
+    };
+  }
+  const analyticsBody = jsonFromResponse(analyticsText);
+  const rawRows = Array.isArray(analyticsBody.rows) ? analyticsBody.rows : [];
+  const keywords = rawRows
+    .map((row) => {
+      const r = row as { keys?: string[]; clicks?: number; impressions?: number; position?: number };
+      const query = String(r.keys?.[0] || "").trim();
+      if (!query) return null;
+      return {
+        query,
+        clicks: String(r.clicks ?? "0"),
+        impressions: String(r.impressions ?? "0"),
+        position: r.position == null ? "Unknown" : String(Number(r.position).toFixed(1)),
+      };
+    })
+    .filter((row): row is { query: string; clicks: string; impressions: string; position: string } => Boolean(row));
+  await persistGscKeywords(opts.productKey, keywords);
+  return {
+    officialApiHttpStatus: 200,
+    propertyMatched: true,
+    reason: "http_200",
+    note: `Authenticated Synchronization Verified (HTTP 200, property ${siteUrl})`,
+  };
+}
+
+async function syncGa4(opts: {
+  productKey: MarketingProductKey;
+  fetchImpl: typeof fetch;
+  token: string;
+}) {
+  const propertyId = ga4PropertyIdForProduct(opts.productKey);
+  if (!propertyId) {
+    return {
+      officialApiHttpStatus: null as number | null,
+      propertyMatched: false,
+      reason: "missing_property",
+      note: `${PRODUCT_GA4_PROPERTY_ENV[opts.productKey]} missing for ${opts.productKey}. Authenticated Synchronization Verified remains false.`,
+    };
+  }
+  if (ga4PropertyAssignedToOtherProduct(propertyId, opts.productKey)) {
+    return {
+      officialApiHttpStatus: null as number | null,
+      propertyMatched: false,
+      reason: "property_mismatch",
+      note: `GA4 property ${propertyId} is mapped to another HQ product. Cross-product analytics is unverified.`,
+    };
+  }
+  const metadataRes = await opts.fetchImpl(
+    `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}/metadata`,
+    {
+      method: "GET",
+      headers: { Authorization: `Bearer ${opts.token}` },
+    },
+  );
+  const metadataText = await metadataRes.text();
+  if (metadataRes.status !== 200) {
+    return {
+      officialApiHttpStatus: metadataRes.status,
+      propertyMatched: false,
+      reason: metadataRes.status === 401 || metadataRes.status === 403 ? "http_denied" : "non_200",
+      note: `GA4 metadata not verified (HTTP ${metadataRes.status})`,
+    };
+  }
+  const metadata = jsonFromResponse(metadataText);
+  const reportedIdentity = String(metadata.name || metadata.property || "").trim();
+  const propertyMatched = Boolean(reportedIdentity) && ga4PropertyMatches(propertyId, reportedIdentity);
+  if (!propertyMatched) {
+    return {
+      officialApiHttpStatus: 200,
+      propertyMatched: false,
+      reason: "property_mismatch",
+      note: `Property mismatch: GA4 metadata is not ${PRODUCT_GA4_PROPERTY_ENV[opts.productKey]} for ${opts.productKey}. HTTP 200 is not verification.`,
+    };
+  }
+  const reportRes = await opts.fetchImpl(
+    `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${opts.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        dateRanges: [{ startDate: "28daysAgo", endDate: "yesterday" }],
+        metrics: [{ name: "sessions" }, { name: "totalUsers" }, { name: "screenPageViews" }],
+      }),
+    },
+  );
+  const reportText = await reportRes.text();
+  if (reportRes.status !== 200) {
+    return {
+      officialApiHttpStatus: reportRes.status,
+      propertyMatched: true,
+      reason: reportRes.status === 401 || reportRes.status === 403 ? "http_denied" : "non_200",
+      note: `GA4 report not verified (HTTP ${reportRes.status})`,
+    };
+  }
+  const report = jsonFromResponse(reportText);
+  const values = Array.isArray(report.rows)
+    ? ((report.rows[0] as { metricValues?: Array<{ value?: string }> })?.metricValues ?? [])
+    : [];
+  await persistGa4Metrics(opts.productKey, {
+    sessions: String(values[0]?.value ?? "0"),
+    users: String(values[1]?.value ?? "0"),
+    pageViews: String(values[2]?.value ?? "0"),
+    source: "ga4",
+    propertyId,
+  });
+  return {
+    officialApiHttpStatus: 200,
+    propertyMatched: true,
+    reason: "http_200",
+    note: `Authenticated Synchronization Verified (HTTP 200, GA4 property ${propertyId} matched ${opts.productKey})`,
+  };
+}
+
 export async function attemptAuthenticatedSync(opts: {
   productKey: MarketingProductKey;
   provider: "gsc" | "ga4";
   fetchImpl?: typeof fetch;
 }) {
+  await ensureMarketingSeoTables();
   const usedOfficialAuth =
     opts.provider === "gsc" ? hasGscAuthMaterial() : hasGa4AuthMaterial();
   if (!usedOfficialAuth) {
@@ -354,39 +772,52 @@ export async function attemptAuthenticatedSync(opts: {
       verified: false,
       officialApiHttpStatus: null as number | null,
       usedOfficialAuth: false,
+      propertyMatched: false,
+      tokenRefreshed: false,
       reason: "missing_credentials",
     };
   }
-  const endpoint =
-    opts.provider === "gsc"
-      ? "https://searchconsole.googleapis.com/webmasters/v3/sites"
-      : `https://analyticsdata.googleapis.com/v1beta/properties/${process.env.GA4_PROPERTY_ID}:runReport`;
   const fetchImpl = opts.fetchImpl ?? fetch;
-  try {
-    const res = await fetchImpl(endpoint, {
-      method: opts.provider === "ga4" ? "POST" : "GET",
-      headers: { Authorization: "Bearer env-only" },
+  const tokenResult = await getGoogleMarketingAccessToken({ provider: opts.provider, fetchImpl });
+  if (!tokenResult.ok) {
+    await upsertConnection(opts.productKey, opts.provider, {
+      authenticatedSynchronizationVerified: false,
+      lastOfficialHttpStatus: tokenResult.httpStatus,
+      lastNote: "Google token refresh failed. Authenticated Synchronization Verified remains false.",
     });
-    const verified = isAuthenticatedSynchronizationVerified({
-      officialApiHttpStatus: res.status,
+    return {
+      ok: false as const,
+      verified: false,
+      officialApiHttpStatus: tokenResult.httpStatus,
       usedOfficialAuth: true,
+      propertyMatched: false,
+      tokenRefreshed: false,
+      reason: tokenResult.reason,
+    };
+  }
+  try {
+    const result =
+      opts.provider === "gsc"
+        ? await syncGsc({ productKey: opts.productKey, fetchImpl, token: tokenResult.token })
+        : await syncGa4({ productKey: opts.productKey, fetchImpl, token: tokenResult.token });
+    const verified = isAuthenticatedSynchronizationVerified({
+      officialApiHttpStatus: result.officialApiHttpStatus,
+      usedOfficialAuth: true,
+      propertyMatched: result.propertyMatched,
     });
     await upsertConnection(opts.productKey, opts.provider, {
       authenticatedSynchronizationVerified: verified,
-      lastOfficialHttpStatus: res.status,
-      lastNote: verified
-        ? `Authenticated Synchronization Verified (HTTP ${res.status})`
-        : `Authenticated sync not verified (HTTP ${res.status})`,
+      lastOfficialHttpStatus: result.officialApiHttpStatus,
+      lastNote: result.note,
     });
-    if (verified && opts.provider === "gsc") {
-      await persistUnknownKeywordsUntilMetrics(opts.productKey);
-    }
     return {
       ok: verified,
       verified,
-      officialApiHttpStatus: res.status,
+      officialApiHttpStatus: result.officialApiHttpStatus,
       usedOfficialAuth: true,
-      reason: verified ? "http_200" : "non_200",
+      propertyMatched: result.propertyMatched,
+      tokenRefreshed: tokenResult.refreshed,
+      reason: result.reason,
     };
   } catch (error) {
     await upsertConnection(opts.productKey, opts.provider, {
@@ -399,43 +830,47 @@ export async function attemptAuthenticatedSync(opts: {
       verified: false,
       officialApiHttpStatus: null as number | null,
       usedOfficialAuth: true,
+      propertyMatched: false,
+      tokenRefreshed: tokenResult.refreshed,
       reason: "network_error",
     };
   }
 }
 
-async function persistUnknownKeywordsUntilMetrics(productKey: MarketingProductKey) {
-  const db = await getDb();
-  const now = new Date().toISOString();
-  for (const query of BRAND_KEYWORDS[productKey]) {
-    await db.run(
-      `INSERT INTO hq_marketing_seo_keywords (id, product_key, query, position, clicks, impressions, source, updated_at)
-       VALUES (?, ?, ?, 'Unknown', 'Unknown', 'Unknown', 'gsc_pending_rows', ?)
-       ON CONFLICT(id) DO NOTHING`,
-      `${productKey}:${query}`,
-      productKey,
-      query,
-      now,
-    );
-  }
-}
-
 export async function listKeywords(productKey: MarketingProductKey): Promise<MarketingKeywordRow[]> {
+  await reconcileGscProductProperty(productKey);
   const db = await getDb();
   const gsc = await getConnection(productKey, "gsc");
-  if (!gsc.flags.authenticatedSynchronizationVerified) {
+  const dedicated = PRODUCT_GSC_PROPERTY_HOSTS[productKey].length > 0;
+  if (!dedicated || !gsc.flags.authenticatedSynchronizationVerified) {
     return brandKeywordPlaceholders(productKey, "not_connected");
   }
   const rows = asRowArray(
-    await db.all<MarketingKeywordRow[]>(
-      "SELECT query, position, clicks, impressions, source FROM hq_marketing_seo_keywords WHERE product_key = ?",
+    await db.all<Array<{
+      query: string;
+      position: string;
+      clicks: string;
+      impressions: string;
+      source: string;
+      updated_at?: string;
+    }>>(
+      "SELECT query, position, clicks, impressions, source, updated_at FROM hq_marketing_seo_keywords WHERE product_key = ?",
       productKey,
     ),
   );
   if (rows.length === 0) {
     return brandKeywordPlaceholders(productKey, "gsc_empty");
   }
-  return rows;
+  return rows.map((row) =>
+    withGscAttribution(productKey, {
+      query: row.query,
+      position: row.position,
+      clicks: row.clicks,
+      impressions: row.impressions,
+      source: row.source,
+      ...marketingRecordFreshness(row.updated_at ?? null),
+    }),
+  );
 }
 
 export async function listSitemaps(productKey: MarketingProductKey): Promise<MarketingSitemapRow[]> {
@@ -541,7 +976,7 @@ export function monitoringTick(notify: (payload: { title: string; message: strin
   }
   void notify({
     title: "Marketing SEO weekly report",
-    message: "Flag on — weekly executive report would send via @ifcdc/notifications. Phase 1 still stores only.",
+    message: "Flag on — weekly executive report would send via @ifcdc/notifications. Google sync stays Founder-gated (no timer).",
   });
   return { ran: true, reason: "flag_on" };
 }
@@ -550,12 +985,15 @@ export async function getMarketingSeoDashboard(opts: { productKey?: string; role
   await ensureMarketingSeoTables();
   const productKey = resolveProductKey(opts.productKey);
   await seedSitemaps(productKey);
+  await reconcileGscProductProperty(productKey);
+  await reconcileGa4Mapping(productKey);
   const status = marketingSeoStatusPayload();
   const gsc = await getConnection(productKey, "gsc");
   const ga4 = await getConnection(productKey, "ga4");
   const apple = await getConnection(productKey, "apple_app_store");
   const play = await getConnection(productKey, "google_play");
   const keywords: MarketingKeywordRow[] = await listKeywords(productKey);
+  const ga4Report: MarketingGa4Report = await listGa4Report(productKey);
   const sitemaps: MarketingSitemapRow[] = await listSitemaps(productKey);
   const recs = buildAuraSeoRecommendations({
     productKey,
@@ -570,8 +1008,19 @@ export async function getMarketingSeoDashboard(opts: { productKey?: string; role
     envNames: GOOGLE_MARKETING_ENV_NAMES,
     credentialsPresent: googleCredentialPresence(),
     googleApis: GOOGLE_API_INVESTIGATION,
+    googleReadonlyScopes: GOOGLE_READONLY_SCOPES,
+    googleOauthGrantNames: GOOGLE_OAUTH_GRANT_NAMES,
+    deprecatedGa4PropertyIdEnv: "GA4_PROPERTY_ID",
+    gscAttribution: gscRowAttribution(productKey),
+    ga4PropertyMap: {
+      barbers: ga4PropertyIdForProduct("barbers") || null,
+      beauty_store: ga4PropertyIdForProduct("beauty_store") || null,
+      education: ga4PropertyIdForProduct("education") || null,
+      ifcdc_org: ga4PropertyIdForProduct("ifcdc_org") || null,
+    },
     connections: { gsc, ga4, apple_app_store: apple, google_play: play },
     keywords,
+    ga4Report,
     sitemaps,
     competitors: PUBLIC_COMPETITOR_FACTS[productKey],
     localMarkets: LOCAL_MARKETS,
@@ -588,5 +1037,9 @@ export async function getMarketingSeoDashboard(opts: { productKey?: string; role
 
 export function assertNoSecretLeak(payload: unknown): boolean {
   const text = JSON.stringify(payload);
-  return !/sk_live|AIza|ya29\.|password|BEGIN PRIVATE KEY/i.test(text);
+  if (/sk_live|AIza|ya29\.|password|BEGIN PRIVATE KEY/i.test(text)) return false;
+  if (/"refresh_token"\s*:/.test(text)) return false;
+  if (/"access_token"\s*:/.test(text)) return false;
+  if (/Authorization["']?\s*:\s*["']Bearer env-only/i.test(text)) return false;
+  return true;
 }
