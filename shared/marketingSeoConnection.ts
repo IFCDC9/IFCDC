@@ -23,7 +23,6 @@ export const GOOGLE_MARKETING_ENV_NAMES = {
   gscRefreshToken: "GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN",
   gscSiteUrl: "GOOGLE_SEARCH_CONSOLE_SITE_URL",
   gscServiceAccountJson: "GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON",
-  ga4PropertyId: "GA4_PROPERTY_ID",
   ga4PropertyIdBarbers: "GA4_PROPERTY_ID_BARBERS",
   ga4PropertyIdBeauty: "GA4_PROPERTY_ID_BEAUTY",
   ga4PropertyIdEducation: "GA4_PROPERTY_ID_EDUCATION",
@@ -40,6 +39,31 @@ export const GOOGLE_READONLY_SCOPES = {
   ga4: "https://www.googleapis.com/auth/analytics.readonly",
 } as const;
 
+/**
+ * Google Cloud / OAuth consent grant names for the existing corporate Google
+ * project. Founder grants these two only — no write, indexing, or full analytics.
+ */
+export const GOOGLE_OAUTH_GRANT_NAMES = {
+  gsc: {
+    api: "Google Search Console API",
+    oauthConsentName: "View Search Console data for your verified sites",
+    scope: GOOGLE_READONLY_SCOPES.gsc,
+  },
+  ga4: {
+    api: "Google Analytics Data API",
+    oauthConsentName: "See and download your Google Analytics data",
+    scope: GOOGLE_READONLY_SCOPES.ga4,
+  },
+} as const;
+
+export const GOOGLE_MARKETING_SCOPE_ALLOWLIST = [
+  GOOGLE_READONLY_SCOPES.gsc,
+  GOOGLE_READONLY_SCOPES.ga4,
+] as const;
+
+/** Global GA4_PROPERTY_ID is deprecated. It is never a verification key. */
+export const DEPRECATED_GLOBAL_GA4_PROPERTY_ID_ENV = "GA4_PROPERTY_ID";
+
 /** Keyword/GA4 rows older than this are flagged stale in API/UI. Records are not deleted. */
 export const MARKETING_SEO_STALE_AFTER_MS = 48 * 60 * 60 * 1000;
 
@@ -51,13 +75,52 @@ export const PRODUCT_GA4_PROPERTY_ENV: Record<MarketingProductKey, string> = {
   ifcdc_org: GOOGLE_MARKETING_ENV_NAMES.ga4PropertyIdIfcdcOrg,
 };
 
-/** Expected Search Console hosts per HQ product. Do not invent new domains. */
+/**
+ * Search Console hosts that may verify a product.
+ * Barbers is the only department with a dedicated GSC property (ifcdcbarbersapp.com).
+ * Education/beauty have none — they must not inherit barbers or ifcdc.org domain-wide queries
+ * as department performance. ifcdc_org is organization-level, not a department.
+ */
 export const PRODUCT_GSC_PROPERTY_HOSTS: Record<MarketingProductKey, string[]> = {
   barbers: ["ifcdcbarbersapp.com"],
-  beauty_store: ["ifcdc.org"],
-  education: ["ifcdc.org"],
+  beauty_store: [],
+  education: [],
   ifcdc_org: ["ifcdc.org"],
 };
+
+export type GscRowAttribution = {
+  gscScope: "search_console_property";
+  gscPropertyHost: string | null;
+  departmentSpecific: false;
+  label: string;
+};
+
+export function gscRowAttribution(productKey: MarketingProductKey): GscRowAttribution {
+  const hosts = PRODUCT_GSC_PROPERTY_HOSTS[productKey];
+  const host = hosts[0] ?? null;
+  if (productKey === "barbers" && host) {
+    return {
+      gscScope: "search_console_property",
+      gscPropertyHost: host,
+      departmentSpecific: false,
+      label: `Search Console property-level (${host}) · barbers product only`,
+    };
+  }
+  if (productKey === "ifcdc_org" && host) {
+    return {
+      gscScope: "search_console_property",
+      gscPropertyHost: host,
+      departmentSpecific: false,
+      label: `Search Console property-level (${host}) · organization, not a department`,
+    };
+  }
+  return {
+    gscScope: "search_console_property",
+    gscPropertyHost: null,
+    departmentSpecific: false,
+    label: "No dedicated Search Console property. Domain-wide GSC is not department performance.",
+  };
+}
 
 export const GOOGLE_API_INVESTIGATION = {
   searchConsole: {
@@ -186,6 +249,49 @@ export function ga4PropertyMatches(configuredId: string, responseName: string): 
 export function ga4PropertyIdForProduct(productKey: MarketingProductKey): string {
   const envName = PRODUCT_GA4_PROPERTY_ENV[productKey];
   return normalizeGa4PropertyId(String(process.env[envName] || ""));
+}
+
+export function parseGoogleScopeField(scopeField: string): string[] {
+  return String(scopeField || "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function extraGoogleMarketingScopes(scopeField: string): string[] {
+  const allow = new Set<string>(GOOGLE_MARKETING_SCOPE_ALLOWLIST);
+  return parseGoogleScopeField(scopeField).filter((scope) => !allow.has(scope));
+}
+
+/** Fail closed if any non-readonly marketing scope is requested (OAuth or SA JWT). */
+export function assertReadonlyMarketingScopesOnly(scopeField: string): string[] {
+  const scopes = parseGoogleScopeField(scopeField);
+  const extra = extraGoogleMarketingScopes(scopeField);
+  if (extra.length > 0) {
+    throw new Error(`extra Google marketing scopes requested: ${extra.join(",")}`);
+  }
+  const missingReadonlyShape = scopes.filter(
+    (scope) =>
+      /googleapis\.com\/auth\/webmasters$/.test(scope) ||
+      /googleapis\.com\/auth\/analytics$/.test(scope),
+  );
+  if (missingReadonlyShape.length > 0) {
+    throw new Error(`write Google marketing scopes requested: ${missingReadonlyShape.join(",")}`);
+  }
+  return scopes;
+}
+
+export function requestedGoogleMarketingScopes(): string[] {
+  return [...GOOGLE_MARKETING_SCOPE_ALLOWLIST];
+}
+
+export function ga4StoredMetricsMatchCurrentMapping(
+  productKey: MarketingProductKey,
+  storedPropertyId: string | null | undefined,
+): boolean {
+  const mapped = ga4PropertyIdForProduct(productKey);
+  const stored = normalizeGa4PropertyId(String(storedPropertyId || ""));
+  return Boolean(mapped) && Boolean(stored) && mapped === stored;
 }
 
 export function ga4PropertyAssignedToOtherProduct(propertyId: string, productKey: MarketingProductKey): boolean {

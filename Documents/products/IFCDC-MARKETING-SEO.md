@@ -31,7 +31,7 @@ Same model as CFNJ Grant Center:
 
 1. **Account Registered** — Founder attestation only  
 2. **Public Discovery Connected** — public HTTP 200 on listed ifcdc.org URLs  
-3. **Authenticated Synchronization Verified** — official Google API **HTTP 200** with a real access token **and** property match (barbers GSC = `ifcdcbarbersapp.com` / `sc-domain:ifcdcbarbersapp.com`; GA4 = configured `GA4_PROPERTY_ID`)
+3. **Authenticated Synchronization Verified** — official Google API **HTTP 200** with a real access token **and** property match (barbers GSC = `ifcdcbarbersapp.com` / `sc-domain:ifcdcbarbersapp.com`; GA4 = per-product `GA4_PROPERTY_ID_BARBERS` / `_BEAUTY` / `_EDUCATION` / `_IFCDC_ORG`. Global `GA4_PROPERTY_ID` is ignored.)
 
 Do not claim verified without HTTP 200 **and** property match. HTTP 401/403 stays unverified.
 
@@ -49,7 +49,7 @@ OAuth / service-account setup (env names only — never commit values):
 
 - `GOOGLE_SEARCH_CONSOLE_CLIENT_ID` / `GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET` / `GOOGLE_SEARCH_CONSOLE_REFRESH_TOKEN` / `GOOGLE_SEARCH_CONSOLE_SITE_URL`
 - `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` (JSON string or path; HQ never writes this to git)
-- `GA4_PROPERTY_ID` / `GA4_CLIENT_ID` / `GA4_CLIENT_SECRET` / `GA4_REFRESH_TOKEN`
+- `GA4_PROPERTY_ID_BARBERS` / `GA4_PROPERTY_ID_BEAUTY` / `GA4_PROPERTY_ID_EDUCATION` / `GA4_PROPERTY_ID_IFCDC_ORG` / `GA4_CLIENT_ID` / `GA4_CLIENT_SECRET` / `GA4_REFRESH_TOKEN` (do **not** use deprecated `GA4_PROPERTY_ID`)
 
 Connection requirements:
 
@@ -75,4 +75,4 @@ AT-30 soak, PR #93 unmerged, `AURA_EXECUTIVE_TASKS_ENABLED` false. Do **not** se
 
 **Production (post PR #105):** Render `/api/health` reports commit `41ecaba` (`41ecaba00893ecc022adeff21df34393292d3234`). Flag remains default **false**.
 
-**Founder GSC/GA4 walkthrough:** `Documents/products/IFCDC-MARKETING-SEO-GSC-GA4-FOUNDER-WALKTHROUGH.md` (read-only scopes `webmasters.readonly` / `analytics.readonly`; env names only; no secrets in git).
+**Founder GSC/GA4 walkthrough:** `Documents/products/IFCDC-MARKETING-SEO-GSC-GA4-FOUNDER-WALKTHROUGH.md` (Barbers-first; per-product `GA4_PROPERTY_ID_*`; GSC rows labeled Search Console property-level for ifcdcbarbersapp.com; grants **View Search Console data for your verified sites** + **See and download your Google Analytics data**; mapping removal invalidates stored GA4; env names only; no secrets in git).

@@ -5,6 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import jwt from "jsonwebtoken";
 import {
+  assertReadonlyMarketingScopesOnly,
   GOOGLE_MARKETING_ENV_NAMES,
   GOOGLE_READONLY_SCOPES,
 } from "../../shared/marketingSeoConnection";
@@ -114,6 +115,12 @@ export function hasGa4AuthMaterial(): boolean {
   return ga4OAuthMaterialPresent();
 }
 
+export function googleMarketingJwtScope(provider: Provider): string {
+  const scope = provider === "gsc" ? GOOGLE_READONLY_SCOPES.gsc : GOOGLE_READONLY_SCOPES.ga4;
+  assertReadonlyMarketingScopesOnly(scope);
+  return scope;
+}
+
 type InternalTokenResult =
   | { ok: true; source: TokenSource; refreshed: boolean; token: string; expiresIn: number }
   | { ok: false; reason: string; httpStatus: number | null };
@@ -162,13 +169,19 @@ async function exchangeServiceAccount(
   sa: { clientEmail: string; privateKey: string },
   scope: string,
 ): Promise<InternalTokenResult> {
+  let allowedScope: string;
+  try {
+    allowedScope = assertReadonlyMarketingScopesOnly(scope).join(" ");
+  } catch {
+    return { ok: false, reason: "disallowed_oauth_scope", httpStatus: null };
+  }
   const now = Math.floor(Date.now() / 1000);
   let assertion: string;
   try {
     assertion = jwt.sign(
       {
         iss: sa.clientEmail,
-        scope,
+        scope: allowedScope,
         aud: GOOGLE_OAUTH_TOKEN_URL,
         iat: now,
         exp: now + 3600,
@@ -228,7 +241,7 @@ export async function getGoogleMarketingAccessToken(opts: {
     }
     const sa = loadGscServiceAccount();
     if (sa) {
-      const exchanged = await exchangeServiceAccount(fetchImpl, sa, GOOGLE_READONLY_SCOPES.gsc);
+      const exchanged = await exchangeServiceAccount(fetchImpl, sa, googleMarketingJwtScope("gsc"));
       if (exchanged.ok) cacheFromAccessToken("gsc", exchanged);
       return exchanged;
     }

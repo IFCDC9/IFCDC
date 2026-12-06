@@ -202,10 +202,11 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
                   <li>Render env names: GOOGLE_SEARCH_CONSOLE_* and GA4_*. Fallback client: GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET.</li>
                   <li>Barbers GSC property must be ifcdcbarbersapp.com or sc-domain:ifcdcbarbersapp.com.</li>
                   <li>
-                    GA4 mapping is explicit: barbers={String((dash.ga4PropertyMap as Record<string, string | null> | undefined)?.barbers ?? "unset")}{" "}
-                    · beauty={String((dash.ga4PropertyMap as Record<string, string | null> | undefined)?.beauty_store ?? "unset")}{" "}
-                    · education={String((dash.ga4PropertyMap as Record<string, string | null> | undefined)?.education ?? "unset")}.
-                    Missing or mismatched property stays unverified. HTTP 200 on the wrong property is not verification.
+                    GA4 mapping is explicit per product: GA4_PROPERTY_ID_BARBERS={String((dash.ga4PropertyMap as Record<string, string | null> | undefined)?.barbers ?? "unset")}{" "}
+                    · GA4_PROPERTY_ID_BEAUTY={String((dash.ga4PropertyMap as Record<string, string | null> | undefined)?.beauty_store ?? "unset")}{" "}
+                    · GA4_PROPERTY_ID_EDUCATION={String((dash.ga4PropertyMap as Record<string, string | null> | undefined)?.education ?? "unset")}{" "}
+                    · GA4_PROPERTY_ID_IFCDC_ORG={String((dash.ga4PropertyMap as Record<string, string | null> | undefined)?.ifcdc_org ?? "unset")}.
+                    Global GA4_PROPERTY_ID is deprecated and ignored. Missing, removed, or mismatched property stays unverified.
                   </li>
                   <li>Secrets stay in Render env. This screen only shows present/absent.</li>
                 </ul>
@@ -221,11 +222,14 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
           )}
 
           {tab === "keywords" && (
-            <HqPanel title="Keyword ranking" subtitle="Unknown until GSC Authenticated Synchronization Verified">
+            <HqPanel title="Keyword ranking" subtitle="Search Console property-level · not department-specific">
+              <p style={{ color: "var(--hq-text-muted)", fontSize: "0.85rem" }}>
+                {String((dash.gscAttribution as { label?: string } | undefined)?.label ?? "Search Console property-level (ifcdcbarbersapp.com) · barbers product only")}
+              </p>
               <div style={{ overflowX: "auto" }}>
                 <table className="hq-table" style={{ width: "100%", color: "var(--hq-text)" }}>
                   <thead>
-                    <tr><th>Query</th><th>Position</th><th>Clicks</th><th>Impressions</th><th>Source</th><th>Stale</th><th>As of</th></tr>
+                    <tr><th>Query</th><th>Position</th><th>Clicks</th><th>Impressions</th><th>Source</th><th>GSC scope</th><th>Stale</th><th>As of</th></tr>
                   </thead>
                   <tbody>
                     {keywords.map((k) => (
@@ -235,6 +239,7 @@ const MarketingSeoCommandCenterPage: React.FC = () => {
                         <td>{String(k.clicks)}</td>
                         <td>{String(k.impressions)}</td>
                         <td>{String(k.source)}</td>
+                        <td>{String(k.gscLabel ?? k.gscScope ?? "Search Console property-level")}</td>
                         <td>{k.stale === true ? "stale" : "fresh"}</td>
                         <td>{String(k.asOf ?? k.syncedAt ?? "—")}</td>
                       </tr>
