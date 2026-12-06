@@ -70,4 +70,8 @@ Do **not** create Google Cloud billing for this module. Use properties the Found
 
 ## Preserve
 
-AT-30 soak, PR #93 unmerged, `AURA_EXECUTIVE_TASKS_ENABLED` false, no HQ production deploy, no merge from this document.
+AT-30 soak, PR #93 unmerged, `AURA_EXECUTIVE_TASKS_ENABLED` false. Do **not** set `HQ_MARKETING_SEO_ENABLED`. No Google Cloud billing.
+
+**Production (post PR #105):** Render `/api/health` reports commit `41ecaba` (`41ecaba00893ecc022adeff21df34393292d3234`). Flag remains default **false**.
+
+**Founder GSC/GA4 walkthrough:** `Documents/products/IFCDC-MARKETING-SEO-GSC-GA4-FOUNDER-WALKTHROUGH.md` (read-only scopes `webmasters.readonly` / `analytics.readonly`; env names only; no secrets in git).
