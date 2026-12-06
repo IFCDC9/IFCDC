@@ -31,7 +31,7 @@ Same model as CFNJ Grant Center:
 
 1. **Account Registered** — Founder attestation only  
 2. **Public Discovery Connected** — public HTTP 200 on listed ifcdc.org URLs  
-3. **Authenticated Synchronization Verified** — official Google API **HTTP 200** with WIF, service-account JWT, or OAuth **and** exact property match (Barbers GSC `sc-domain:ifcdcbarbersapp.com`; GA4 `GA4_PROPERTY_ID_BARBERS=567621292` only)  
+3. **Authenticated Synchronization Verified** — official Google API **HTTP 200** with WIF, service-account JWT, or OAuth **and** exact property match (Barbers GSC `sc-domain:ifcdcbarbersapp.com`; GA4 `GA4_PROPERTY_ID_BARBERS=567621292` only) **and** `reason === "http_200"`. Redirect, spoof, mismatch, and 401 stay unverified.  
 
 Do not claim verified without HTTP 200 **and** property match. HQ does not inject gtag; Barbers website GTM is [PR #37](https://github.com/IFCDC9/ifcdc-barbers-backend696/pull/37) (`GTM-KQRMQ6JT`).
 
@@ -57,7 +57,7 @@ Connection requirements:
 1. Founder already owns the Search Console property and GA4 property. Do **not** create Google Cloud billing or spend for this HQ module.
 2. Enable Search Console API and Analytics Data API on that existing project.
 3. Prefer Render WIF (Pro, pool `ifcdc-aura-render`, OIDC provider `ifcdc-hq`) impersonating `ifcdc-aura-marketing@formal-era-458421-u7.iam.gserviceaccount.com`. Issuer `https://oidc.render.com/tea-d69ppqbh46gs7383lb40` (official pattern `https://oidc.render.com/{WORKSPACE_ID}`; workspace OIDC discovery verified; HQ service ID Founder-transcribed / Render API UNVERIFIED). Exact GSC property `sc-domain:ifcdcbarbersapp.com`. JSON key in `GOOGLE_SEARCH_CONSOLE_SERVICE_ACCOUNT_JSON` is a later Founder step if WIF is unavailable. OAuth refresh remains valid. Do not set Render env in this PR.
-4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200** **and** exact Barbers property match. HTTP 401/403, missing env, property mismatch, or public `ifcdc.org` 200 is not verified. Removing or changing `GA4_PROPERTY_ID_BARBERS` marks stored metrics **stale-unverified** and does not treat them as live sessions.
+4. **Authenticated Synchronization Verified** is true only after official API **HTTP 200**, authenticated access, exact Barbers property match, **and** `reason === "http_200"`. HTTP 401/403, missing env, property mismatch, unofficial STS/IAM/path/host, or public `ifcdc.org` 200 is not verified. Failed endpoint validation after a prior 200 does not inherit leftover verified. Removing or changing `GA4_PROPERTY_ID_BARBERS` marks stored metrics **stale-unverified** and does not treat them as live sessions.
 5. `HQ_MARKETING_SEO_ENABLED` defaults **false**. Preview is Founder/owner only.
 
 Do **not** create Google Cloud billing for this module. Use properties the Founder already owns.
@@ -79,3 +79,5 @@ AT-30 soak, PR #93 unmerged, `AURA_EXECUTIVE_TASKS_ENABLED` false. Do **not** se
 **Founder GSC/GA4 walkthrough:** `Documents/products/IFCDC-MARKETING-SEO-GSC-GA4-FOUNDER-WALKTHROUGH.md` (read-only scopes `webmasters.readonly` / `analytics.readonly`; env names only; no secrets in git).
 
 **AURA dedicated SA + Render WIF:** `Documents/products/IFCDC-MARKETING-SEO-AURA-GOOGLE-SA-AUTH.md`. Google-side WIF completed (pool `ifcdc-aura-render`, provider `ifcdc-hq`). Prefer keyless WIF on Render Pro; JSON key only if Founder later authorizes. Live HTTP 200 still needs Founder Render env later. Do not generate keys. Do not merge PR #107. AT-30 / PR #93 preserved.
+
+**PR #109 freeze (this branch):** readiness **OPERATIONAL CERT PENDING**. Do not merge/deploy #109 until Founder authorizes after AT-30 soak due `2026-12-07T15:08:56Z` **and** backup-restoration verification. Checkpoint `Documents/products/IFCDC-MARKETING-SEO-PR109-RELEASE-CHECKPOINT.md`. Rollback target if #109 is ever deployed later: production HQ `41ecaba` (`Documents/products/IFCDC-MARKETING-SEO-PR109-ROLLBACK.md`). Founder checklist: `Documents/products/IFCDC-MARKETING-SEO-PR109-FOUNDER-OPERATIONAL-CHECKLIST.md`.

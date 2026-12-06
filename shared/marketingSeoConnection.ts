@@ -319,11 +319,13 @@ export function isAuthenticatedSynchronizationVerified(input: {
   officialApiHttpStatus: number | null;
   usedOfficialAuth: boolean;
   propertyMatched?: boolean;
+  reason?: string | null;
 }): boolean {
   return (
     input.usedOfficialAuth &&
     input.officialApiHttpStatus === 200 &&
-    input.propertyMatched === true
+    input.propertyMatched === true &&
+    input.reason === "http_200"
   );
 }
 

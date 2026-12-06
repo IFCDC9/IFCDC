@@ -322,7 +322,52 @@ test("connection statuses stay distinct and never collapse", () => {
       usedOfficialAuth: true,
       propertyMatched: true,
     }),
+    false,
+  );
+  assert.equal(
+    isAuthenticatedSynchronizationVerified({
+      officialApiHttpStatus: 200,
+      usedOfficialAuth: true,
+      propertyMatched: true,
+      reason: "http_200",
+    }),
     true,
+  );
+  assert.equal(
+    isAuthenticatedSynchronizationVerified({
+      officialApiHttpStatus: 200,
+      usedOfficialAuth: true,
+      propertyMatched: true,
+      reason: "unofficial_endpoint",
+    }),
+    false,
+  );
+  assert.equal(
+    isAuthenticatedSynchronizationVerified({
+      officialApiHttpStatus: 200,
+      usedOfficialAuth: true,
+      propertyMatched: true,
+      reason: "wif_redirect_rejected",
+    }),
+    false,
+  );
+  assert.equal(
+    isAuthenticatedSynchronizationVerified({
+      officialApiHttpStatus: 200,
+      usedOfficialAuth: true,
+      propertyMatched: false,
+      reason: "property_mismatch",
+    }),
+    false,
+  );
+  assert.equal(
+    isAuthenticatedSynchronizationVerified({
+      officialApiHttpStatus: 401,
+      usedOfficialAuth: true,
+      propertyMatched: true,
+      reason: "http_denied",
+    }),
+    false,
   );
   assert.equal(gscPropertyMatchesProduct("sc-domain:ifcdcbarbersapp.com", "barbers"), true);
   assert.equal(gscPropertyMatchesProduct("https://ifcdcbarbersapp.com/", "barbers"), false);
@@ -427,6 +472,7 @@ test("authenticated sync HTTP 200 with env material sets verified; non-200 does 
   assert.equal(ok.verified, true);
   assert.equal(ok.officialApiHttpStatus, 200);
   assert.equal(ok.propertyMatched, true);
+  assert.equal(ok.reason, "http_200");
   assert.equal(assertNoSecretLeak(ok), true);
   assert.equal(JSON.stringify(ok).includes("test-access-token"), false);
   const persisted = await listKeywords("barbers");
@@ -451,6 +497,7 @@ test("authenticated sync HTTP 200 with env material sets verified; non-200 does 
   });
   assert.equal(ga4Ok.verified, true);
   assert.equal(ga4Ok.officialApiHttpStatus, 200);
+  assert.equal(ga4Ok.reason, "http_200");
   clearGscOAuthEnv();
   clearGa4OAuthEnv();
   resetGoogleMarketingTokenCache();
@@ -852,6 +899,93 @@ test("WIF rejects wrong pool/provider, project number, or wrong SA identity", as
   resetGoogleMarketingTokenCache();
 });
 
+test("prior HTTP 200 does not inherit verified after spoofed STS/IAM/path/host", async () => {
+  process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
+  const good = writeRenderWifAdc();
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = good.credFile;
+  process.env.GCP_SERVICE_ACCOUNT_EMAIL = AURA_MARKETING_SERVICE_ACCOUNT_EMAIL;
+  resetGoogleMarketingTokenCache();
+  const first = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({}),
+  });
+  assert.equal(first.verified, true);
+  assert.equal(first.reason, "http_200");
+  const live = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
+  assert.equal(live.connections.gsc.flags.authenticatedSynchronizationVerified, true);
+
+  const spoofedSts = writeRenderWifAdc({ tokenUrl: "https://sts.googleapis.com.evil.test/v1/token" });
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = spoofedSts.credFile;
+  const stsRecord = recordingFetch(googleFetchMock({}));
+  const afterStsSpoof = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: stsRecord.fetchImpl,
+  });
+  assert.equal(afterStsSpoof.verified, false);
+  assert.equal(afterStsSpoof.reason, "wif_unofficial_sts_endpoint");
+  assert.equal(stsRecord.urls.length, 0);
+  const afterStsDash = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
+  assert.equal(afterStsDash.connections.gsc.flags.authenticatedSynchronizationVerified, false);
+
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = good.credFile;
+  const restored = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({}),
+  });
+  assert.equal(restored.verified, true);
+  assert.equal(restored.reason, "http_200");
+
+  const spoofedIam = writeRenderWifAdc({
+    impersonationUrl:
+      "https://iamcredentials.googleapis.com.evil.test/v1/projects/-/serviceAccounts/" +
+      `${AURA_MARKETING_SERVICE_ACCOUNT_EMAIL}:generateAccessToken`,
+  });
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = spoofedIam.credFile;
+  const iamRecord = recordingFetch(googleFetchMock({}));
+  const afterIamSpoof = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: iamRecord.fetchImpl,
+  });
+  assert.equal(afterIamSpoof.verified, false);
+  assert.equal(afterIamSpoof.reason, "wif_unofficial_iam_endpoint");
+  assert.equal(iamRecord.urls.length, 0);
+  const afterIamDash = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
+  assert.equal(afterIamDash.connections.gsc.flags.authenticatedSynchronizationVerified, false);
+
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = good.credFile;
+  const restoredAgain = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: googleFetchMock({}),
+  });
+  assert.equal(restoredAgain.verified, true);
+
+  const spoofedPath = writeRenderWifAdc({ tokenUrl: "https://sts.googleapis.com/v1/token/spoof" });
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = spoofedPath.credFile;
+  const pathRecord = recordingFetch(googleFetchMock({}));
+  const afterPathSpoof = await attemptAuthenticatedSync({
+    productKey: "barbers",
+    provider: "gsc",
+    fetchImpl: pathRecord.fetchImpl,
+  });
+  assert.equal(afterPathSpoof.verified, false);
+  assert.equal(afterPathSpoof.reason, "wif_unofficial_sts_endpoint");
+  assert.equal(pathRecord.urls.length, 0);
+  const afterPathDash = await getMarketingSeoDashboard({ productKey: "barbers", role: "founder" });
+  assert.equal(afterPathDash.connections.gsc.flags.authenticatedSynchronizationVerified, false);
+
+  rmSync(good.tmp, { recursive: true, force: true });
+  rmSync(spoofedSts.tmp, { recursive: true, force: true });
+  rmSync(spoofedIam.tmp, { recursive: true, force: true });
+  rmSync(spoofedPath.tmp, { recursive: true, force: true });
+  clearGscOAuthEnv();
+  resetGoogleMarketingTokenCache();
+});
+
 test("WIF rejects spoofed STS/IAM endpoints before transmitting tokens", async () => {
   process.env.GOOGLE_SEARCH_CONSOLE_SITE_URL = BARBERS_SITE;
   assert.equal(isOfficialGoogleStsHttpsUrl(GOOGLE_STS_TOKEN_URL), true);
@@ -1132,6 +1266,20 @@ test("readonly scopes only; HQ does not inject gtag", () => {
     fileURLToPath(new URL("../Documents/products/IFCDC-MARKETING-SEO-AURA-GOOGLE-SA-AUTH.md", import.meta.url)),
     "utf8",
   );
+  const checkpoint = readFileSync(
+    fileURLToPath(new URL("../Documents/products/IFCDC-MARKETING-SEO-PR109-RELEASE-CHECKPOINT.md", import.meta.url)),
+    "utf8",
+  );
+  const rollback = readFileSync(
+    fileURLToPath(new URL("../Documents/products/IFCDC-MARKETING-SEO-PR109-ROLLBACK.md", import.meta.url)),
+    "utf8",
+  );
+  const founderChecklist = readFileSync(
+    fileURLToPath(
+      new URL("../Documents/products/IFCDC-MARKETING-SEO-PR109-FOUNDER-OPERATIONAL-CHECKLIST.md", import.meta.url),
+    ),
+    "utf8",
+  );
   assert.match(walkthrough, /ifcdc-aura-marketing@formal-era-458421-u7\.iam\.gserviceaccount.com/);
   assert.match(walkthrough, /GA4_PROPERTY_ID_BARBERS=567621292/);
   assert.match(walkthrough, /sc-domain:ifcdcbarbersapp.com/);
@@ -1144,6 +1292,16 @@ test("readonly scopes only; HQ does not inject gtag", () => {
   assert.match(walkthrough, /OIDC_DISCOVERY_VERIFIED/);
   assert.match(walkthrough, /GTM-KQRMQ6JT/);
   assert.match(walkthrough, /ifcdc-barbers-backend696\/pull\/37/);
+  assert.match(walkthrough, /reason === "http_200"/);
+  assert.match(checkpoint, /OPERATIONAL CERT PENDING/);
+  assert.match(checkpoint, /2026-12-07T15:08:56Z/);
+  assert.match(checkpoint, /Do not merge PR #109|do not merge\/deploy 109|#109/);
+  assert.match(checkpoint, /AT-30/);
+  assert.match(rollback, /41ecaba/);
+  assert.match(rollback, /ifcdc-hq/);
+  assert.match(founderChecklist, /GA4_PROPERTY_ID_BARBERS=567621292/);
+  assert.match(founderChecklist, /reason: "http_200"/);
+  assert.match(founderChecklist, /OPERATIONAL CERT PENDING/);
   assert.equal(AURA_MARKETING_GCP_PROJECT_ID, "formal-era-458421-u7");
   assert.equal(AURA_MARKETING_GCP_PROJECT_NUMBER, "959424837728");
   assert.equal(AURA_MARKETING_WIF_POOL_ID, "ifcdc-aura-render");

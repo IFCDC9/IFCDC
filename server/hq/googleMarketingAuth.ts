@@ -424,6 +424,28 @@ function cachedForProvider(provider: Provider): CachedToken | null {
 }
 
 /**
+ * Re-check STS/IAM host+path and WIF identity on every request.
+ * A prior HTTP 200 token must not survive a spoofed or unofficial endpoint.
+ */
+function wifEndpointValidationFailure(cfg: ExternalAccountConfig): InternalTokenResult | null {
+  if (cfg.audience && !wifProviderMatchesAuraMarketing(cfg.audience)) {
+    return { ok: false, reason: "wif_provider_mismatch", httpStatus: null };
+  }
+  const stsUrl = cfg.tokenUrl || GOOGLE_STS_TOKEN_URL;
+  if (!isOfficialGoogleStsHttpsUrl(stsUrl)) {
+    return { ok: false, reason: "wif_unofficial_sts_endpoint", httpStatus: null };
+  }
+  const impersonationUrl = cfg.impersonationUrl || auraMarketingImpersonationUrl();
+  if (!isOfficialGoogleIamCredentialsHttpsUrl(impersonationUrl)) {
+    return { ok: false, reason: "wif_unofficial_iam_endpoint", httpStatus: null };
+  }
+  if (!impersonationUrlTargetsAuraMarketingSa(impersonationUrl)) {
+    return { ok: false, reason: "wif_wrong_service_identity", httpStatus: null };
+  }
+  return null;
+}
+
+/**
  * Returns an access token for official Google APIs. Callers must not put `token` on API payloads.
  * Preference: WIF (keyless) → SA JWT → OAuth refresh.
  */
@@ -432,13 +454,20 @@ export async function getGoogleMarketingAccessToken(opts: {
   fetchImpl?: typeof fetch;
 }): Promise<InternalTokenResult> {
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const wif = loadExternalAccountConfig();
+  if (wif) {
+    const endpointFail = wifEndpointValidationFailure(wif);
+    if (endpointFail) {
+      resetGoogleMarketingTokenCache();
+      return endpointFail;
+    }
+  }
   const cached = cachedForProvider(opts.provider);
   if (cached) {
     return { ok: true, source: cached.source, refreshed: false, token: cached.token, expiresIn: 0 };
   }
 
   const scope = googleMarketingJwtScope(opts.provider);
-  const wif = loadExternalAccountConfig();
   if (wif) {
     const exchanged = await exchangeWorkloadIdentity(fetchImpl, wif, scope);
     if (exchanged.ok) cacheFromAccessToken(opts.provider, exchanged);

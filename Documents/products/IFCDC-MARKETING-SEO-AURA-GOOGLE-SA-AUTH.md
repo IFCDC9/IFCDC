@@ -2,10 +2,11 @@
 
 **Audience:** Founder only  
 **Status:** Google-side WIF **completed**. HQ code is aligned for independent engineering review. This PR does **not** generate private keys, enable billing, merge, deploy, change Render env, or enable flags.  
+**Readiness:** **OPERATIONAL CERT PENDING**. Production freeze through AT-30 completion **and** backup-restoration verification. Do not merge/deploy **#109** until Founder authorizes **after** soak due **`2026-12-07T15:08:56Z`** plus restore verification.  
 **Branch:** `hq/aura-google-sa-auth` (isolated from frozen PR **#107** checkpoint `01bbe7fff6decbe7589429fc13f007844dd197a1`).  
 **Preserve:** AT-30, PR **#93**, Grant Center, production DB.
 
-Related: `Documents/products/IFCDC-MARKETING-SEO.md`, `Documents/products/IFCDC-MARKETING-SEO-GSC-GA4-FOUNDER-WALKTHROUGH.md`.  
+Related: `Documents/products/IFCDC-MARKETING-SEO.md`, `Documents/products/IFCDC-MARKETING-SEO-GSC-GA4-FOUNDER-WALKTHROUGH.md`, `Documents/products/IFCDC-MARKETING-SEO-PR109-RELEASE-CHECKPOINT.md`, `Documents/products/IFCDC-MARKETING-SEO-PR109-ROLLBACK.md`, `Documents/products/IFCDC-MARKETING-SEO-PR109-FOUNDER-OPERATIONAL-CHECKLIST.md`.  
 Frontend tracking is **not** this PR: Barbers **[#37](https://github.com/IFCDC9/ifcdc-barbers-backend696/pull/37)** (`GTM-KQRMQ6JT`). HQ must **not** inject `gtag`. #37 is **OPEN** (unmerged) as of this write — it remains the Barbers website tracking PR.
 
 ---
@@ -147,7 +148,7 @@ Keep flags **false**. Founder preview `/hq/marketing/seo`.
 
 1. Confirm SA email on GSC property Users and GA4 property Access (already done: Restricted + Viewer).
 2. WIF pool `ifcdc-aura-render` / provider `ifcdc-hq` already exist with service-specific subject binding. Set Render env; do not generate keys.
-3. Authenticated sync: expect `verified: true` only on HTTP **200** + property match. 401/403/mismatch stay unverified. Removing or changing `GA4_PROPERTY_ID_BARBERS` is **stale-unverified**.
+3. Authenticated sync: expect `verified: true` only on official HTTP **200** + authenticated access + exact property match + `reason === "http_200"` (GSC Search Analytics and GA4). Redirect, spoof, mismatch, 401/403, and unofficial STS/IAM/path/host stay unverified. A failed endpoint after a prior 200 must **not** inherit leftover verified. Removing or changing `GA4_PROPERTY_ID_BARBERS` is **stale-unverified**.
 4. Dashboard JSON must not contain access tokens, refresh tokens, or `BEGIN PRIVATE KEY`.
 
 ---

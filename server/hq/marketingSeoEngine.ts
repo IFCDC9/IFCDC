@@ -494,7 +494,7 @@ async function syncGsc(opts: {
   const analyticsUrl = officialGscSearchAnalyticsQueryUrl(siteUrl);
   if (!isOfficialGoogleSearchConsoleHttpsUrl(analyticsUrl)) {
     return {
-      officialApiHttpStatus: 200,
+      officialApiHttpStatus: null as number | null,
       propertyMatched: true,
       reason: "unofficial_endpoint",
       note: "Search Analytics URL failed official HTTPS/host/path validation. Sites list 200 is not keyword verification.",
@@ -661,7 +661,7 @@ async function syncGa4(opts: {
   const reportUrl = officialGa4RunReportUrl(propertyId);
   if (!isOfficialGoogleAnalyticsDataHttpsUrl(reportUrl)) {
     return {
-      officialApiHttpStatus: 200,
+      officialApiHttpStatus: null as number | null,
       propertyMatched: true,
       reason: "unofficial_endpoint",
       note: "GA4 runReport URL failed official HTTPS/host/path validation.",
@@ -852,6 +852,7 @@ export async function attemptAuthenticatedSync(opts: {
       officialApiHttpStatus: result.officialApiHttpStatus,
       usedOfficialAuth: true,
       propertyMatched: result.propertyMatched,
+      reason: result.reason,
     });
     await upsertConnection(opts.productKey, opts.provider, {
       authenticatedSynchronizationVerified: verified,

@@ -18,7 +18,7 @@ HQ uses the same three statuses as Grant Center. They must not collapse:
 
 1. **Account Registered** — Founder attestation in HQ. Not an API proof.  
 2. **Public Discovery Connected** — public HTTP **200** on listed `ifcdc.org` URLs. **Not** verified Google sync.  
-3. **Authenticated Synchronization Verified** — official Google API **HTTP 200** with OAuth or service-account auth **and** property-specific data for the site/property under test.
+3. **Authenticated Synchronization Verified** — official Google API **HTTP 200** with OAuth or service-account auth **and** exact property match **and** `reason === "http_200"`.
 
 Fail closed:
 
