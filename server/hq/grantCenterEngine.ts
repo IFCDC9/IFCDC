@@ -17,7 +17,7 @@ import { allowGrantDemoSeed, productionGrantOpportunitySqlFilter } from "./grant
 
 export const GRANT_CENTER_MODULES = [
   { id: "executive-dashboard", label: "Executive Funding Dashboard", tab: "overview", status: "live" },
-  { id: "opportunity-finder", label: "Grant Opportunity Finder", tab: "opportunities", status: "live", integrations: ["grants_gov", "sam_gov", "foundation_directory", "corporate_csr"] },
+  { id: "opportunity-finder", label: "Grant Opportunity Finder", tab: "opportunities", status: "live", integrations: ["grants_gov", "sam_gov", "foundation_directory", "corporate_csr", "cfnj_foundant"] },
   { id: "writer-studio", label: "Grant Writer Studio", tab: "writer-studio", status: "live" },
   { id: "grant-library", label: "Grant Library", tab: "library", status: "live" },
   { id: "grant-calendar", label: "Grant Calendar", tab: "calendar", status: "live" },

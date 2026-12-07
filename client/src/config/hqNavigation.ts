@@ -106,6 +106,8 @@ export const HQ_NAV_ITEMS: HQNavItem[] = [
   { label: "Detroit Property & Program", path: "/hq/detroit", icon: MapPinned, section: "Programs", badge: "Pilot" },
   { label: "Housing Programs", path: "/hq/housing", icon: Home, section: "Programs" },
   { label: "Scholarship Management", path: "/hq/scholarships", icon: GraduationCap, section: "Programs" },
+  { label: "Education & Workforce", path: "/hq/education", icon: GraduationCap, section: "Programs", badge: "Founder" },
+  { label: "Marketing & SEO", path: "/hq/marketing/seo", icon: LineChart, section: "Programs", badge: "Founder" },
   { label: "Media Division", path: "/hq/media", icon: Radio, section: "Programs" },
 
   { label: "Board of Directors Portal", path: "/hq/board", icon: Gavel, section: "Governance" },

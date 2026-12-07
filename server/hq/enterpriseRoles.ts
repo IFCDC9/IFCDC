@@ -131,6 +131,15 @@ export type Permission =
   | "hq.intake.clinical"
   | "hq.intake.medical"
   | "hq.ip"
+  | "hq.education"
+  | "hq.education.admin"
+  | "hq.education.faculty"
+  | "hq.education.admissions"
+  | "hq.education.finance"
+  | "hq.education.compliance"
+  | "hq.education.student_records"
+  | "hq.education.approve"
+  | "hq.marketing"
   | "app.barbers"
   | "app.music"
   | "app.radio"
@@ -145,28 +154,38 @@ export const ROLE_PERMISSIONS: Record<EnterpriseRole, Permission[]> = {
     "hq.finance", "hq.finance.manage", "hq.donations", "hq.programs", "hq.clients", "hq.clients.manage", "hq.software", "hq.aura",
     "hq.analytics", "hq.notifications", "hq.settings", "hq.settings.manage", "hq.documents",
     "hq.intake", "hq.intake.department", "hq.intake.clinical", "hq.intake.medical", "hq.ip",
+    "hq.education", "hq.education.admin", "hq.education.faculty", "hq.education.admissions",
+    "hq.education.finance", "hq.education.compliance", "hq.education.student_records", "hq.education.approve",
+    "hq.marketing",
     "app.barbers", "app.music", "app.radio", "app.tapis", "app.inclusive", "app.swiftware", "app.cryptocoin",
   ],
   executive: [
     "hq.executive", "hq.hr", "hq.hr.manage", "hq.hr.approve", "hq.payroll", "hq.grants", "hq.grants.manage",
     "hq.finance", "hq.donations", "hq.programs", "hq.clients", "hq.clients.manage", "hq.software", "hq.aura",
-    "hq.analytics", "hq.notifications", "hq.settings", "hq.documents",
+    "hq.analytics", "hq.notifications", "hq.settings", "hq.documents", "hq.education",
+    "hq.education.admin", "hq.education.faculty", "hq.education.admissions", "hq.education.finance",
+    "hq.education.compliance", "hq.education.student_records",
     "app.barbers", "app.music", "app.radio", "app.tapis", "app.inclusive", "app.swiftware", "app.cryptocoin",
   ],
   administrator: [
     "hq.executive", "hq.hr", "hq.hr.manage", "hq.hr.approve", "hq.payroll", "hq.grants", "hq.grants.manage",
     "hq.finance", "hq.finance.manage", "hq.donations", "hq.programs", "hq.clients", "hq.clients.manage", "hq.software", "hq.aura",
-    "hq.analytics", "hq.notifications", "hq.settings", "hq.settings.manage", "hq.documents",
+    "hq.analytics", "hq.notifications", "hq.settings", "hq.settings.manage", "hq.documents", "hq.education",
+    "hq.education.admin", "hq.education.faculty", "hq.education.admissions", "hq.education.finance",
+    "hq.education.compliance", "hq.education.student_records",
     "app.barbers", "app.music", "app.radio", "app.tapis", "app.inclusive", "app.swiftware", "app.cryptocoin",
   ],
   hr: [
-    "hq.hr", "hq.hr.manage", "hq.hr.approve", "hq.payroll", "hq.programs", "hq.aura", "hq.notifications", "hq.analytics", "hq.documents",
+    "hq.hr", "hq.hr.manage", "hq.hr.approve", "hq.payroll", "hq.programs", "hq.aura", "hq.notifications", "hq.analytics", "hq.documents", "hq.education",
+    "hq.education.faculty",
   ],
   finance: [
-    "hq.finance", "hq.finance.manage", "hq.payroll", "hq.hr", "hq.donations", "hq.aura", "hq.notifications", "hq.analytics", "hq.documents",
+    "hq.finance", "hq.finance.manage", "hq.payroll", "hq.hr", "hq.donations", "hq.aura", "hq.notifications", "hq.analytics", "hq.documents", "hq.education",
+    "hq.education.finance",
   ],
   program_director: [
-    "hq.programs", "hq.grants", "hq.hr", "hq.clients", "hq.clients.manage", "hq.analytics", "hq.aura", "hq.notifications", "hq.documents",
+    "hq.programs", "hq.grants", "hq.hr", "hq.clients", "hq.clients.manage", "hq.analytics", "hq.aura", "hq.notifications", "hq.documents", "hq.education",
+    "hq.education.admissions", "hq.education.faculty", "hq.education.compliance", "hq.education.student_records",
   ],
   manager: [
     "hq.programs", "hq.hr", "hq.hr.approve", "hq.clients", "hq.aura", "hq.notifications", "hq.documents",
@@ -238,6 +257,8 @@ export const HQ_MODULE_PERMISSIONS: Record<string, EnterpriseRole[]> = {
   compliance: ["founder", "executive", "administrator", "board_member"],
   intake_medical: ["founder", "billing"],
   intake: ["founder", "intake_coordinator", "department_staff", "clinical_referral_staff", "billing"],
+  education: ["founder", "executive", "administrator", "hr", "finance", "program_director"],
+  marketing: ["founder"],
 };
 
 /** Route path → required permission */
@@ -271,6 +292,8 @@ export const ROUTE_PERMISSIONS: Record<string, Permission> = {
   "/hq/programs": "hq.programs",
   "/hq/detroit": "hq.programs",
   "/hq/intellectual-property": "hq.ip",
+  "/hq/education": "hq.education",
+  "/hq/marketing/seo": "hq.marketing",
   "/hq/clients": "hq.clients",
   "/hq/housing": "hq.programs",
   "/hq/scholarships": "hq.programs",

@@ -35,10 +35,10 @@ export function isGrantCenterExecutiveDeskQuery(command: string): boolean {
   const q = command.trim().toLowerCase();
   if (!q) return false;
   if (/\b(submit|contact funder|contact dlba|accept award|purchase|commit funds)\b/.test(q)) return false;
-  const regional = /\b(nj|new jersey|detroit|dlba|land bank|sage|sigma|michigan|asbury)\b/.test(q);
+  const regional = /\b(nj|new jersey|detroit|dlba|land bank|sage|sigma|michigan|asbury|cfnj|foundant|community foundation)\b/.test(q);
   const desk = /grant center|funding desk|executive funding|opportunity finder|hr pipeline|payroll coverage/.test(q);
   const funding = /\b(grant|funding|opportunity|deadline|budget|proposal|follow-?up|discover)\b/.test(q);
-  return (regional && funding) || (desk && funding) || /run (the )?funding desk|nj programs and detroit/.test(q);
+  return (regional && funding) || (desk && funding) || /run (the )?funding desk|nj programs and detroit|cfnj/.test(q);
 }
 
 export function initiativeFromAuraContext(blob: string): FundingInitiative | "all" {
@@ -333,6 +333,13 @@ export async function runGrantCenterExecutiveDesk(opts?: {
     : { inserted: 0, updated: 0, skipped: 0, ids: [] as string[] };
   const snapshot = await buildGrantCenterDeskSnapshot(initiative);
   const hr = await buildHrStaffFundingPipeline();
+  let cfnj: Record<string, unknown> | null = null;
+  try {
+    const { buildCfnjGrantCenterPanel } = await import("./privateFoundationIntegration");
+    cfnj = await buildCfnjGrantCenterPanel();
+  } catch {
+    cfnj = null;
+  }
   const grantsGovIds = persistResult.ids.slice(0, 3);
   const prepared = await seedBudgetAndDraft({
     opportunityIds: grantsGovIds,
@@ -379,6 +386,14 @@ export async function runGrantCenterExecutiveDesk(opts?: {
       kpis: hr.kpis,
       payrollNote: "Payroll is not funded until a confirmed award and reviewed terms.",
     },
+    cfnj: cfnj
+      ? {
+          statuses: (cfnj.foundation as { statuses?: string[] } | undefined)?.statuses ?? [],
+          rows: Array.isArray(cfnj.opportunities) ? (cfnj.opportunities as unknown[]).length : 0,
+          applicantApi: "UNVERIFIED",
+          eligibility: "Read only as published on Grant Center CFNJ rows — not invented.",
+        }
+      : null,
     prepared,
     walkthrough: walkthroughFundingLifecycle(),
   };
@@ -392,7 +407,7 @@ export function formatExecutiveDeskSummary(desk: Awaited<ReturnType<typeof runGr
   return [
     `Aura funding desk (${desk.initiative}) used the existing Grant Center store.`,
     `Live official cards: ${desk.discovery.liveCards}. Stored research inserted ${desk.persist.inserted}, updated ${desk.persist.updated}.`,
-    `NJ rows ${desk.snapshot.byInitiative.nj_programs.length}; Detroit ${desk.snapshot.byInitiative.detroit_initiative.length}; shared-org ${desk.snapshot.byInitiative.shared_org.length}.`,
+    `NJ rows ${desk.snapshot.byInitiative.nj_programs.length}; Detroit ${desk.snapshot.byInitiative.detroit_initiative.length}; shared-org ${desk.snapshot.byInitiative.shared_org.length}; CFNJ Grant Center rows ${desk.cfnj?.rows ?? 0} (${(desk.cfnj?.statuses ?? []).join(", ") || "no CFNJ connection statuses"}).`,
     `Open deadlines ${desk.snapshot.deadlines.length}. Missing required documents ${desk.snapshot.missingDocuments.length}. HR coverage gaps ${gaps}.`,
     "Match scores are not eligibility. Amounts are potential_funding until submitted_application, award, or received_revenue.",
     "Aura did not submit, contact funders or DLBA, accept awards, purchase property, or commit funds.",

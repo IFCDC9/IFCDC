@@ -6,6 +6,9 @@ const FOUNDER_PERMISSIONS: Permission[] = [
   "hq.grants", "hq.grants.manage", "hq.finance", "hq.finance.manage",
   "hq.donations", "hq.programs", "hq.clients", "hq.clients.manage", "hq.software", "hq.aura",
   "hq.analytics", "hq.notifications", "hq.settings", "hq.settings.manage", "hq.documents", "hq.ip",
+  "hq.education", "hq.education.admin", "hq.education.faculty", "hq.education.admissions",
+  "hq.education.finance", "hq.education.compliance", "hq.education.student_records", "hq.education.approve",
+  "hq.marketing",
   "app.barbers", "app.music", "app.radio", "app.tapis",
   "app.inclusive", "app.swiftware", "app.cryptocoin",
 ];
@@ -35,7 +38,7 @@ export function buildFounderSessionFromLogin(data: LoginPayload): UserInfo {
     permissions: FOUNDER_PERMISSIONS,
     modules: [
       "executive", "hr", "payroll", "finance", "grants", "programs", "software_division",
-      "aura", "settings", "documents", "analytics", "notifications", "operations", "board", "compliance",
+      "aura", "settings", "documents", "analytics", "notifications", "operations", "board", "compliance", "education", "marketing",
     ],
     defaultRoute: "/hq",
     employee: null,

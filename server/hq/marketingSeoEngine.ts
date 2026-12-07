@@ -1,0 +1,592 @@
+/**
+ * Digital Marketing & SEO Command Center engine.
+ * Lives in HQ Express. No new microservice, no paid SEO SaaS, no secrets in git.
+ */
+import { getDb } from "../db";
+import { loadBarbersOperationsSnapshot } from "./barbersOperationsSnapshot";
+import {
+  isMarketingSeoEnabled,
+  isMarketingSeoFounderActor,
+  isMarketingSeoIndexingSubmitEnabled,
+  isMarketingSeoMonitoringEnabled,
+  marketingSeoStatusPayload,
+} from "./marketingSeoFlag";
+import {
+  connectionStatusList,
+  emptyConnectionFlags,
+  GOOGLE_API_INVESTIGATION,
+  GOOGLE_MARKETING_ENV_NAMES,
+  isAuthenticatedSynchronizationVerified,
+  isMarketingProductKey,
+  MARKETING_PRODUCT_KEYS,
+  type MarketingProductKey,
+  type MarketingProvider,
+} from "../../shared/marketingSeoConnection";
+
+export const DEFAULT_SITEMAP_URLS: Record<MarketingProductKey, { loc: string; label: string }[]> = {
+  barbers: [
+    { loc: "https://ifcdc.org/", label: "IFCDC.org home" },
+    { loc: "https://ifcdc.org/programs", label: "IFCDC.org programs" },
+  ],
+  beauty_store: [{ loc: "https://ifcdc.org/", label: "IFCDC.org home (Beauty Store tenant)" }],
+  education: [{ loc: "https://ifcdc.org/", label: "IFCDC.org home (Education tenant)" }],
+  ifcdc_org: [
+    { loc: "https://ifcdc.org/", label: "IFCDC.org home" },
+    { loc: "https://ifcdc.org/programs", label: "IFCDC.org programs" },
+  ],
+};
+
+const BRAND_KEYWORDS: Record<MarketingProductKey, string[]> = {
+  barbers: ["IFCDC Barbers", "IFCDC Barbers App", "Imperial Foundation CDC barbers"],
+  beauty_store: ["IFCDC Beauty Store"],
+  education: ["IFCDC Education", "IFCDC School of Barbering"],
+  ifcdc_org: ["IFCDC", "Imperial Foundation Community Development Center"],
+};
+
+/** Public facts only. No Ahrefs/SEMrush/paid SERP tools. */
+const PUBLIC_COMPETITOR_FACTS: Record<MarketingProductKey, { name: string; note: string }[]> = {
+  barbers: [
+    {
+      name: "National barber-booking apps (generic category)",
+      note: "Category competitors exist in public app stores. Rankings are Unknown until Search Console is Authenticated Synchronization Verified.",
+    },
+  ],
+  beauty_store: [{ name: "Public marketplace category", note: "Unknown until GSC verified." }],
+  education: [{ name: "Public NJ school search listings", note: "Unknown until GSC verified. Not a license claim." }],
+  ifcdc_org: [{ name: "Public nonprofit websites", note: "Unknown until GSC verified." }],
+};
+
+const LOCAL_MARKETS = [
+  { market: "Asbury Park / Monmouth County, NJ", status: "home market", source: "public IFCDC address" },
+  { market: "Detroit, MI", status: "expansion placeholder", source: "existing HQ Detroit program surface" },
+  { market: "United States (national brand query)", status: "objective", source: "Founder directive" },
+];
+
+export type MarketingKeywordRow = {
+  query: string;
+  position: string;
+  clicks: string;
+  impressions: string;
+  source: string;
+};
+
+export type MarketingSitemapRow = {
+  loc: string;
+  label: string;
+  last_submit_at: string | null;
+  last_submit_status: string;
+};
+
+function asRowArray<T>(value: T[] | T | undefined | null): T[] {
+  if (Array.isArray(value)) return value;
+  if (value == null) return [];
+  return [value];
+}
+
+function brandKeywordPlaceholders(productKey: MarketingProductKey, source: "not_connected" | "gsc_empty"): MarketingKeywordRow[] {
+  return BRAND_KEYWORDS[productKey].map((query) => ({
+    query,
+    position: "Unknown",
+    clicks: "Unknown",
+    impressions: "Unknown",
+    source,
+  }));
+}
+
+export function envConfigured(name: string): boolean {
+  const v = process.env[name];
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+export function googleCredentialPresence() {
+  return {
+    gsc: {
+      clientId: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscClientId),
+      clientSecret: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscClientSecret),
+      refreshToken: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscRefreshToken),
+      siteUrl: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscSiteUrl),
+      serviceAccountJson: envConfigured(GOOGLE_MARKETING_ENV_NAMES.gscServiceAccountJson),
+    },
+    ga4: {
+      propertyId: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4PropertyId),
+      clientId: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4ClientId),
+      clientSecret: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4ClientSecret),
+      refreshToken: envConfigured(GOOGLE_MARKETING_ENV_NAMES.ga4RefreshToken),
+    },
+  };
+}
+
+function hasGscAuthMaterial(): boolean {
+  const p = googleCredentialPresence().gsc;
+  return (p.clientId && p.clientSecret && p.refreshToken) || p.serviceAccountJson;
+}
+
+function hasGa4AuthMaterial(): boolean {
+  const p = googleCredentialPresence().ga4;
+  return Boolean(p.propertyId && p.clientId && p.clientSecret && p.refreshToken);
+}
+
+export async function ensureMarketingSeoTables(): Promise<void> {
+  const db = await getDb();
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS hq_marketing_seo_connections (
+      product_key TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      account_registered INTEGER NOT NULL DEFAULT 0,
+      public_discovery_connected INTEGER NOT NULL DEFAULT 0,
+      authenticated_sync_verified INTEGER NOT NULL DEFAULT 0,
+      last_official_http_status INTEGER,
+      last_sync_at TEXT,
+      last_note TEXT,
+      PRIMARY KEY (product_key, provider)
+    );
+    CREATE TABLE IF NOT EXISTS hq_marketing_seo_keywords (
+      id TEXT PRIMARY KEY,
+      product_key TEXT NOT NULL,
+      query TEXT NOT NULL,
+      position TEXT NOT NULL,
+      clicks TEXT NOT NULL,
+      impressions TEXT NOT NULL,
+      source TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS hq_marketing_seo_sitemaps (
+      id TEXT PRIMARY KEY,
+      product_key TEXT NOT NULL,
+      loc TEXT NOT NULL,
+      label TEXT NOT NULL,
+      last_submit_at TEXT,
+      last_submit_status TEXT NOT NULL DEFAULT 'not_submitted'
+    );
+    CREATE TABLE IF NOT EXISTS hq_marketing_seo_recommendations (
+      id TEXT PRIMARY KEY,
+      product_key TEXT NOT NULL,
+      body TEXT NOT NULL,
+      published INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS hq_marketing_seo_audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      at TEXT NOT NULL,
+      actor TEXT,
+      action TEXT NOT NULL,
+      detail TEXT
+    );
+  `);
+}
+
+export function resolveProductKey(raw?: string | null): MarketingProductKey {
+  const v = String(raw || "barbers").trim();
+  return isMarketingProductKey(v) ? v : "barbers";
+}
+
+async function seedSitemaps(productKey: MarketingProductKey) {
+  const db = await getDb();
+  const existing = await db.get<{ c: number }>(
+    "SELECT COUNT(*) as c FROM hq_marketing_seo_sitemaps WHERE product_key = ?",
+    productKey,
+  );
+  if ((existing?.c ?? 0) > 0) return;
+  const now = new Date().toISOString();
+  for (const row of DEFAULT_SITEMAP_URLS[productKey]) {
+    await db.run(
+      "INSERT INTO hq_marketing_seo_sitemaps (id, product_key, loc, label, last_submit_status) VALUES (?, ?, ?, ?, 'not_submitted')",
+      `${productKey}:${row.loc}`,
+      productKey,
+      row.loc,
+      row.label,
+    );
+  }
+  void now;
+}
+
+async function getConnection(productKey: MarketingProductKey, provider: MarketingProvider) {
+  const db = await getDb();
+  const row = await db.get<{
+    account_registered: number;
+    public_discovery_connected: number;
+    authenticated_sync_verified: number;
+    last_official_http_status: number | null;
+    last_sync_at: string | null;
+    last_note: string | null;
+  }>(
+    `SELECT account_registered, public_discovery_connected, authenticated_sync_verified,
+            last_official_http_status, last_sync_at, last_note
+     FROM hq_marketing_seo_connections WHERE product_key = ? AND provider = ?`,
+    productKey,
+    provider,
+  );
+  const flags = {
+    accountRegistered: Number(row?.account_registered) === 1,
+    publicDiscoveryConnected: Number(row?.public_discovery_connected) === 1,
+    authenticatedSynchronizationVerified: Number(row?.authenticated_sync_verified) === 1,
+  };
+  return {
+    provider,
+    flags,
+    statuses: connectionStatusList(flags),
+    lastOfficialHttpStatus: row?.last_official_http_status ?? null,
+    lastSyncAt: row?.last_sync_at ?? null,
+    lastNote: row?.last_note ?? "Disconnected",
+  };
+}
+
+async function upsertConnection(
+  productKey: MarketingProductKey,
+  provider: MarketingProvider,
+  patch: {
+    accountRegistered?: boolean;
+    publicDiscoveryConnected?: boolean;
+    authenticatedSynchronizationVerified?: boolean;
+    lastOfficialHttpStatus?: number | null;
+    lastNote?: string;
+  },
+) {
+  const db = await getDb();
+  const current = await getConnection(productKey, provider);
+  const flags = {
+    accountRegistered: patch.accountRegistered ?? current.flags.accountRegistered,
+    publicDiscoveryConnected: patch.publicDiscoveryConnected ?? current.flags.publicDiscoveryConnected,
+    authenticatedSynchronizationVerified:
+      patch.authenticatedSynchronizationVerified ?? current.flags.authenticatedSynchronizationVerified,
+  };
+  const httpStatus = patch.lastOfficialHttpStatus === undefined ? current.lastOfficialHttpStatus : patch.lastOfficialHttpStatus;
+  await db.run(
+    `INSERT INTO hq_marketing_seo_connections
+      (product_key, provider, account_registered, public_discovery_connected, authenticated_sync_verified,
+       last_official_http_status, last_sync_at, last_note)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(product_key, provider) DO UPDATE SET
+       account_registered = excluded.account_registered,
+       public_discovery_connected = excluded.public_discovery_connected,
+       authenticated_sync_verified = excluded.authenticated_sync_verified,
+       last_official_http_status = excluded.last_official_http_status,
+       last_sync_at = excluded.last_sync_at,
+       last_note = excluded.last_note`,
+    productKey,
+    provider,
+    flags.accountRegistered ? 1 : 0,
+    flags.publicDiscoveryConnected ? 1 : 0,
+    flags.authenticatedSynchronizationVerified ? 1 : 0,
+    httpStatus,
+    new Date().toISOString(),
+    patch.lastNote ?? current.lastNote,
+  );
+  return getConnection(productKey, provider);
+}
+
+export async function markAccountRegistered(opts: {
+  productKey: MarketingProductKey;
+  provider: MarketingProvider;
+  registered: boolean;
+  actor: string;
+}) {
+  if (opts.provider === "apple_app_store" || opts.provider === "google_play") {
+    return {
+      ok: false as const,
+      error: "App store connectors are placeholders. Official free analytics API is UNVERIFIED.",
+      connection: await getConnection(opts.productKey, opts.provider),
+    };
+  }
+  const connection = await upsertConnection(opts.productKey, opts.provider, {
+    accountRegistered: opts.registered,
+    lastNote: opts.registered
+      ? "Founder attested Account Registered (not Authenticated Synchronization Verified)"
+      : "Founder cleared Account Registered",
+  });
+  const db = await getDb();
+  await db.run(
+    "INSERT INTO hq_marketing_seo_audit (at, actor, action, detail) VALUES (?, ?, ?, ?)",
+    new Date().toISOString(),
+    opts.actor,
+    "account_registered",
+    `${opts.provider}:${opts.registered}`,
+  );
+  return { ok: true as const, connection };
+}
+
+export async function probePublicDiscovery(opts: {
+  productKey: MarketingProductKey;
+  provider: MarketingProvider;
+  fetchImpl?: typeof fetch;
+}) {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const urls = DEFAULT_SITEMAP_URLS[opts.productKey];
+  const first = urls[0]?.loc;
+  if (!first) {
+    return { ok: false as const, publicDiscoveryConnected: false, httpStatus: null as number | null };
+  }
+  try {
+    const res = await fetchImpl(first, { method: "GET", redirect: "follow" });
+    const ok = res.status === 200;
+    await upsertConnection(opts.productKey, opts.provider, {
+      publicDiscoveryConnected: ok,
+      lastOfficialHttpStatus: null,
+      lastNote: ok
+        ? `Public Discovery Connected via HTTP ${res.status} on ${first} (not authenticated API)`
+        : `Public discovery failed HTTP ${res.status} on ${first}`,
+    });
+    return { ok, publicDiscoveryConnected: ok, httpStatus: res.status };
+  } catch (error) {
+    await upsertConnection(opts.productKey, opts.provider, {
+      publicDiscoveryConnected: false,
+      lastNote: `Public discovery error: ${error instanceof Error ? error.message : "unknown"}`,
+    });
+    return { ok: false as const, publicDiscoveryConnected: false, httpStatus: null as number | null };
+  }
+}
+
+export async function attemptAuthenticatedSync(opts: {
+  productKey: MarketingProductKey;
+  provider: "gsc" | "ga4";
+  fetchImpl?: typeof fetch;
+}) {
+  const usedOfficialAuth =
+    opts.provider === "gsc" ? hasGscAuthMaterial() : hasGa4AuthMaterial();
+  if (!usedOfficialAuth) {
+    await upsertConnection(opts.productKey, opts.provider, {
+      authenticatedSynchronizationVerified: false,
+      lastOfficialHttpStatus: null,
+      lastNote: "No Google OAuth/service-account env present. Authenticated Synchronization Verified remains false.",
+    });
+    return {
+      ok: false as const,
+      verified: false,
+      officialApiHttpStatus: null as number | null,
+      usedOfficialAuth: false,
+      reason: "missing_credentials",
+    };
+  }
+  const endpoint =
+    opts.provider === "gsc"
+      ? "https://searchconsole.googleapis.com/webmasters/v3/sites"
+      : `https://analyticsdata.googleapis.com/v1beta/properties/${process.env.GA4_PROPERTY_ID}:runReport`;
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  try {
+    const res = await fetchImpl(endpoint, {
+      method: opts.provider === "ga4" ? "POST" : "GET",
+      headers: { Authorization: "Bearer env-only" },
+    });
+    const verified = isAuthenticatedSynchronizationVerified({
+      officialApiHttpStatus: res.status,
+      usedOfficialAuth: true,
+    });
+    await upsertConnection(opts.productKey, opts.provider, {
+      authenticatedSynchronizationVerified: verified,
+      lastOfficialHttpStatus: res.status,
+      lastNote: verified
+        ? `Authenticated Synchronization Verified (HTTP ${res.status})`
+        : `Authenticated sync not verified (HTTP ${res.status})`,
+    });
+    if (verified && opts.provider === "gsc") {
+      await persistUnknownKeywordsUntilMetrics(opts.productKey);
+    }
+    return {
+      ok: verified,
+      verified,
+      officialApiHttpStatus: res.status,
+      usedOfficialAuth: true,
+      reason: verified ? "http_200" : "non_200",
+    };
+  } catch (error) {
+    await upsertConnection(opts.productKey, opts.provider, {
+      authenticatedSynchronizationVerified: false,
+      lastOfficialHttpStatus: null,
+      lastNote: `Authenticated sync error: ${error instanceof Error ? error.message : "unknown"}`,
+    });
+    return {
+      ok: false as const,
+      verified: false,
+      officialApiHttpStatus: null as number | null,
+      usedOfficialAuth: true,
+      reason: "network_error",
+    };
+  }
+}
+
+async function persistUnknownKeywordsUntilMetrics(productKey: MarketingProductKey) {
+  const db = await getDb();
+  const now = new Date().toISOString();
+  for (const query of BRAND_KEYWORDS[productKey]) {
+    await db.run(
+      `INSERT INTO hq_marketing_seo_keywords (id, product_key, query, position, clicks, impressions, source, updated_at)
+       VALUES (?, ?, ?, 'Unknown', 'Unknown', 'Unknown', 'gsc_pending_rows', ?)
+       ON CONFLICT(id) DO NOTHING`,
+      `${productKey}:${query}`,
+      productKey,
+      query,
+      now,
+    );
+  }
+}
+
+export async function listKeywords(productKey: MarketingProductKey): Promise<MarketingKeywordRow[]> {
+  const db = await getDb();
+  const gsc = await getConnection(productKey, "gsc");
+  if (!gsc.flags.authenticatedSynchronizationVerified) {
+    return brandKeywordPlaceholders(productKey, "not_connected");
+  }
+  const rows = asRowArray(
+    await db.all<MarketingKeywordRow[]>(
+      "SELECT query, position, clicks, impressions, source FROM hq_marketing_seo_keywords WHERE product_key = ?",
+      productKey,
+    ),
+  );
+  if (rows.length === 0) {
+    return brandKeywordPlaceholders(productKey, "gsc_empty");
+  }
+  return rows;
+}
+
+export async function listSitemaps(productKey: MarketingProductKey): Promise<MarketingSitemapRow[]> {
+  await seedSitemaps(productKey);
+  const db = await getDb();
+  return asRowArray(
+    await db.all<MarketingSitemapRow[]>(
+      "SELECT loc, label, last_submit_at, last_submit_status FROM hq_marketing_seo_sitemaps WHERE product_key = ?",
+      productKey,
+    ),
+  );
+}
+
+export async function founderSubmitSitemap(opts: {
+  productKey: MarketingProductKey;
+  loc: string;
+  actor: string;
+  confirm: boolean;
+}) {
+  if (!opts.confirm) {
+    return { ok: false as const, error: "Founder confirmation is required", submitted: false };
+  }
+  if (!isMarketingSeoIndexingSubmitEnabled()) {
+    const db = await getDb();
+    await db.run(
+      `UPDATE hq_marketing_seo_sitemaps SET last_submit_status = ?, last_submit_at = ?
+       WHERE product_key = ? AND loc = ?`,
+      "queued_flag_off",
+      new Date().toISOString(),
+      opts.productKey,
+      opts.loc,
+    );
+    await db.run(
+      "INSERT INTO hq_marketing_seo_audit (at, actor, action, detail) VALUES (?, ?, ?, ?)",
+      new Date().toISOString(),
+      opts.actor,
+      "sitemap_submit_blocked",
+      `${opts.loc}: HQ_MARKETING_SEO_INDEXING_SUBMIT_ENABLED=false`,
+    );
+    return {
+      ok: true as const,
+      submitted: false,
+      reason: "HQ_MARKETING_SEO_INDEXING_SUBMIT_ENABLED is false — no Google Indexing API call",
+    };
+  }
+  return {
+    ok: false as const,
+    submitted: false,
+    error: "Indexing submit flag is on but Phase 1 still does not auto-call Google Indexing API without Founder-reviewed HTTP client.",
+  };
+}
+
+export function buildAuraSeoRecommendations(input: {
+  productKey: MarketingProductKey;
+  gscVerified: boolean;
+  keywords: Array<Pick<MarketingKeywordRow, "query" | "position">>;
+}) {
+  const recs = [
+    `Do not auto-publish. Keep ${input.productKey} brand query "${BRAND_KEYWORDS[input.productKey][0]}" as the primary organic objective.`,
+    "Use Google Search Console for the properties the Founder already owns. Do not buy SEO SaaS.",
+    input.gscVerified
+      ? "GSC is Authenticated Synchronization Verified. Review stored keyword rows before any public copy change."
+      : "GSC is not Authenticated Synchronization Verified. Rankings stay Unknown. Do not claim #1.",
+  ];
+  if (input.keywords.every((k) => k.position === "Unknown")) {
+    recs.push("No ranking metrics stored. Empty dashboard is correct until HTTP 200 authenticated API.");
+  }
+  recs.push("Recommendations are generated from stored HQ data only. AURA does not publish pages.");
+  return recs;
+}
+
+export async function readBarbersAcquisition() {
+  if (!envConfigured("HQ_BARBERS_SNAPSHOT_READ_TOKEN")) {
+    return {
+      source: "hq_barbers_operations_snapshot",
+      available: false,
+      bookingsToday: "Unknown",
+      note: "Read-only. Token not configured. Commercial booking/payments/storefront not modified.",
+    };
+  }
+  try {
+    const snap = await loadBarbersOperationsSnapshot();
+    return {
+      source: "hq_barbers_operations_snapshot",
+      available: snap.sourceHealth === "ok",
+      bookingsToday: snap.todayBookings.count,
+      sourceHealth: snap.sourceHealth,
+      note: "Read-only snapshot. Commercial booking/payments/storefront not modified.",
+    };
+  } catch {
+    return {
+      source: "hq_barbers_operations_snapshot",
+      available: false,
+      bookingsToday: "Unknown",
+      note: "Snapshot unavailable. Commercial booking/payments/storefront not modified.",
+    };
+  }
+}
+
+export function monitoringTick(notify: (payload: { title: string; message: string }) => Promise<unknown> | unknown) {
+  if (!isMarketingSeoMonitoringEnabled()) {
+    return { ran: false, reason: "HQ_MARKETING_SEO_MONITORING_ENABLED is false — no notifications" };
+  }
+  void notify({
+    title: "Marketing SEO weekly report",
+    message: "Flag on — weekly executive report would send via @ifcdc/notifications. Phase 1 still stores only.",
+  });
+  return { ran: true, reason: "flag_on" };
+}
+
+export async function getMarketingSeoDashboard(opts: { productKey?: string; role?: string | null }) {
+  await ensureMarketingSeoTables();
+  const productKey = resolveProductKey(opts.productKey);
+  await seedSitemaps(productKey);
+  const status = marketingSeoStatusPayload();
+  const gsc = await getConnection(productKey, "gsc");
+  const ga4 = await getConnection(productKey, "ga4");
+  const apple = await getConnection(productKey, "apple_app_store");
+  const play = await getConnection(productKey, "google_play");
+  const keywords: MarketingKeywordRow[] = await listKeywords(productKey);
+  const sitemaps: MarketingSitemapRow[] = await listSitemaps(productKey);
+  const recs = buildAuraSeoRecommendations({
+    productKey,
+    gscVerified: gsc.flags.authenticatedSynchronizationVerified,
+    keywords,
+  });
+  return {
+    ...status,
+    productKey,
+    products: MARKETING_PRODUCT_KEYS,
+    founderActor: isMarketingSeoFounderActor(opts.role),
+    envNames: GOOGLE_MARKETING_ENV_NAMES,
+    credentialsPresent: googleCredentialPresence(),
+    googleApis: GOOGLE_API_INVESTIGATION,
+    connections: { gsc, ga4, apple_app_store: apple, google_play: play },
+    keywords,
+    sitemaps,
+    competitors: PUBLIC_COMPETITOR_FACTS[productKey],
+    localMarkets: LOCAL_MARKETS,
+    auraRecommendations: recs,
+    autoPublish: false,
+    barbersAcquisition: await readBarbersAcquisition(),
+    monitoring: {
+      daily: isMarketingSeoMonitoringEnabled(),
+      weeklyReports: isMarketingSeoMonitoringEnabled(),
+      notifications: isMarketingSeoMonitoringEnabled() ? "@ifcdc/notifications" : "flag_off",
+    },
+  };
+}
+
+export function assertNoSecretLeak(payload: unknown): boolean {
+  const text = JSON.stringify(payload);
+  return !/sk_live|AIza|ya29\.|password|BEGIN PRIVATE KEY/i.test(text);
+}

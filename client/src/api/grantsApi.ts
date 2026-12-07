@@ -1174,6 +1174,24 @@ export const grantsApi = {
       body: JSON.stringify(body ?? {}),
       timeoutMs: 90_000,
     }),
+  cfnjFoundationPanel: () =>
+    apiFetch<{
+      foundation?: { flags?: { accountRegistered?: boolean; publicDiscoveryConnected?: boolean; authenticatedSynchronizationVerified?: boolean }; statuses?: string[]; syncFlagEnabled?: boolean };
+      portal?: { url: string };
+      discovery?: { url: string };
+      foundantApplicantApi?: { publicApplicantApi?: string };
+      seedTracking?: Record<string, unknown>[];
+      opportunities?: Record<string, unknown>[];
+      supportCategories?: { financeBudgetCategories?: string[]; hrRoleCategories?: string[] };
+    }>("/private-foundations/cfnj"),
+  syncCfnjPublicDiscovery: () =>
+    apiFetch<Record<string, unknown>>("/private-foundations/cfnj/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }),
+  markCfnjAccountRegistered: (registered: boolean) =>
+    apiFetch<Record<string, unknown>>("/private-foundations/cfnj/account-registered", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ registered }),
+    }),
   enrichedApplications: (status?: string) =>
     apiFetch<{ applications: Record<string, unknown>[] }>(
       `/applications/enriched${status ? `?status=${status}` : ""}`

@@ -12,6 +12,12 @@ vite.config.ts.*
 .env.*
 !.env.example
 .credentials/
+.edu-isolated-testdb/
+.seo-isolated-testdb/
+.edu-pcs-export-testdb/
+.edu-barbering-export-testdb/
+.edu-visual-review/
+.edu-review-server/
 data/*.db
 data/backups/
 data/uploads/

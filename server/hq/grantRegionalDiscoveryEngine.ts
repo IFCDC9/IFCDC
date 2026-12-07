@@ -180,6 +180,19 @@ export function catalogFeedCapabilities(env: NodeJS.ProcessEnv = process.env): F
       },
     },
     {
+      id: "cfnj_foundant",
+      label: "CFNJ public Find Grants (Foundant portal deep link)",
+      connected: false,
+      liveSearch: false,
+      note: "Public HTML only when GRANT_CENTER_CFNJ_SYNC_ENABLED=true. Account Registered is Founder attestation. Authenticated Synchronization Verified requires an official applicant API 200 (UNVERIFIED). 404 HTML ≠ connected. No portal password storage.",
+      missingCredentialNames: String(env.GRANT_CENTER_CFNJ_SYNC_ENABLED ?? "false").toLowerCase() === "true" ? [] : ["GRANT_CENTER_CFNJ_SYNC_ENABLED"],
+      officialHome: "https://cfnj.org/find-grants/",
+      officialManualPath: {
+        url: "https://www.grantinterface.com/Home/Logon?urlkey=cfnjgrants",
+        exportWhat: "Open the official CFNJ Foundant URL. Do not paste portal passwords into HQ. Copy access codes only if printed on Find Grants.",
+      },
+    },
+    {
       id: "foundation_directory",
       label: "ProPublica 990 profiles",
       connected: true,
