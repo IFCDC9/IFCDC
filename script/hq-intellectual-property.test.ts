@@ -32,11 +32,24 @@ import {
 
 const dir = mkdtempSync(path.join(tmpdir(), "ifcdc-ip-"));
 process.env.NODE_ENV = "test";
+process.env.TZ = "UTC";
 process.env.IFCDC_DATA_DIR = dir;
 process.env.DATABASE_URL = "";
 process.env.IFCDC_GRANTS_QA = "1";
 process.env.MASTER_OWNER_EMAIL = "service@ifcdc.org";
 process.env.USPTO_TSDR_API_KEY = "test-tsdr-key";
+
+/** Frozen "now" 7 days before SOU due 2026-12-05 (NOA 2026-06-05 + 6 months). Test-only. */
+const DEADLINE_ALERT_FROZEN_NOW = "2026-11-28T12:00:00.000Z";
+
+function freezeNowIso(iso: string): () => void {
+  const frozen = Date.parse(iso);
+  const originalNow = Date.now;
+  Date.now = () => frozen;
+  return () => {
+    Date.now = originalNow;
+  };
+}
 
 test("serial 99748115 is never a registration number and ® stays gated", () => {
   assert.equal(isRegistrationNumber("99748115"), false);
@@ -462,6 +475,7 @@ test("cached TSDR success is not connection health after a failed probe", async 
 });
 
 test("deadline alerts are unique per window and not marked delivered on mail failure", async () => {
+  const restoreNow = freezeNowIso(DEADLINE_ALERT_FROZEN_NOW);
   await persistSouDeadlineFromTsdr(parseTsdrSnapshot({ noticeOfAllowanceDate: "2026-06-05" }));
   let sends = 0;
   setIntellectualPropertyAlertMailer(async () => {
@@ -492,10 +506,12 @@ test("deadline alerts are unique per window and not marked delivered on mail fai
     assert.equal((cancelled.souDeadline.alertsSent as unknown[]).length, 0);
   } finally {
     setIntellectualPropertyAlertMailer(null);
+    restoreNow();
   }
 });
 
 test("email failure does not duplicate in-app alerts; retry email only", async () => {
+  const restoreNow = freezeNowIso(DEADLINE_ALERT_FROZEN_NOW);
   await persistSouDeadlineFromTsdr(parseTsdrSnapshot({ noticeOfAllowanceDate: "2026-06-05" }));
   setIntellectualPropertyAlertMailer(async () => ({ success: false, error: "provider down" }));
   try {
@@ -517,6 +533,7 @@ test("email failure does not duplicate in-app alerts; retry email only", async (
     assert.equal(afterRows.filter((r) => r.channel === "email").length, 3);
   } finally {
     setIntellectualPropertyAlertMailer(null);
+    restoreNow();
   }
 });
 
@@ -655,6 +672,7 @@ test("Founder-only official document import validates PDF/XML and records proven
 });
 
 test("concurrent email workers cannot send duplicate deadline alerts", async () => {
+  const restoreNow = freezeNowIso(DEADLINE_ALERT_FROZEN_NOW);
   await persistSouDeadlineFromTsdr(parseTsdrSnapshot({ noticeOfAllowanceDate: "2026-06-05" }));
   let sends = 0;
   setIntellectualPropertyAlertMailer(async () => {
@@ -672,6 +690,19 @@ test("concurrent email workers cannot send duplicate deadline alerts", async () 
     assert.equal(rows.filter((r) => r.channel === "in_app").length, 3);
   } finally {
     setIntellectualPropertyAlertMailer(null);
+    restoreNow();
+  }
+});
+
+test("SOU alerts stay silent after calculated due date; production skip is unchanged", async () => {
+  const restoreNow = freezeNowIso("2026-12-06T12:00:00.000Z");
+  try {
+    await persistSouDeadlineFromTsdr(parseTsdrSnapshot({ noticeOfAllowanceDate: "2026-06-05" }));
+    const result = await maybeSendDeadlineAlerts();
+    assert.equal(result.sent, 0);
+    assert.equal(result.inAppDelivered, 0);
+  } finally {
+    restoreNow();
   }
 });
 
