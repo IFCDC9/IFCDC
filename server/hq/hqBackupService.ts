@@ -122,8 +122,50 @@ export function readOffServerBackupConfig(env: NodeJS.ProcessEnv = process.env):
   };
 }
 
+/** Generation identifier for the 2026-12-07 v2 encryption key. Not the key material. */
+export const V2_BACKUP_KEY_GENERATION = "IFCDC-BACKUP-KEY-GEN-20261207-v2";
+/** All v2 ciphertext object keys must live under this prefix. Historical October objects stay at daily/2026-10-*. */
+export const V2_BACKUP_OBJECT_PREFIX = `v2/${V2_BACKUP_KEY_GENERATION}/daily/`;
+/** Historical October evidence keys. Do not require v2 objects to match this. */
+const OFFSERVER_OBJECT_KEY = /^daily\/\d{4}-\d{2}-\d{2}\/ifcdc-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.db\.enc$/;
+const V2_OFFSERVER_OBJECT_KEY =
+  /^v2\/IFCDC-BACKUP-KEY-GEN-20261207-v2\/daily\/\d{4}-\d{2}-\d{2}\/ifcdc-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.db\.enc$/;
+const PROTECTED_OCTOBER_DAILY_PREFIX = "daily/2026-10-";
+
+export function buildV2OffServerObjectKey(day: string, stamp: string): string {
+  return `${V2_BACKUP_OBJECT_PREFIX}${day}/ifcdc-${stamp}.db.enc`;
+}
+
+export function isProtectedOctoberDailyObjectKey(objectKey: string): boolean {
+  return objectKey.startsWith(PROTECTED_OCTOBER_DAILY_PREFIX);
+}
+
+export function isV2OffServerObjectKey(objectKey: string): boolean {
+  return V2_OFFSERVER_OBJECT_KEY.test(objectKey);
+}
+
+export function isRecognizedOffServerObjectKey(objectKey: string): boolean {
+  return OFFSERVER_OBJECT_KEY.test(objectKey) || V2_OFFSERVER_OBJECT_KEY.test(objectKey);
+}
+
+export function assertSafeOffServerPutObjectKey(objectKey: string): void {
+  if (isProtectedOctoberDailyObjectKey(objectKey)) {
+    throw new Error("Database backup stopped: refusing to write a protected October object key");
+  }
+  if (!objectKey.startsWith(V2_BACKUP_OBJECT_PREFIX) || !V2_OFFSERVER_OBJECT_KEY.test(objectKey)) {
+    throw new Error("Database backup stopped: object key is outside the v2 generation namespace");
+  }
+}
+
+/**
+ * Retention helper is not wired to the PUT path. Eligible keys are v2 prefix only.
+ * daily/2026-10-* is never returned and must never be deleted or overwritten.
+ */
 export function dailyObjectKeysToExpire(keys: string[], keep = OFF_SERVER_DAILY_RETENTION): string[] {
-  const sorted = [...keys].sort();
+  const eligible = keys.filter(
+    (k) => k.startsWith(V2_BACKUP_OBJECT_PREFIX) && !isProtectedOctoberDailyObjectKey(k),
+  );
+  const sorted = [...eligible].sort();
   return sorted.slice(0, Math.max(0, sorted.length - keep));
 }
 
@@ -223,8 +265,13 @@ export async function encryptBackupFile(source: string, destination: string, key
   }
 }
 
-/** Stream the same IFCDCDB1 layout back to a file. The tag is read from the end; the body is not one buffer. */
-export async function decryptBackupFile(source: string, destination: string, key: Buffer): Promise<void> {
+/** Stream the same IFCDCDB1 layout back to a file. The tag is read from the end; the body is not one buffer. exclusive uses O_EXCL (wx). */
+export async function decryptBackupFile(
+  source: string,
+  destination: string,
+  key: Buffer,
+  opts?: { exclusive?: boolean },
+): Promise<void> {
   const stat = await fs.promises.stat(source);
   if (stat.size < HEADER_BYTES + GCM_TAG_BYTES) {
     throw new Error("Database backup stopped: encrypted payload is not readable");
@@ -246,15 +293,22 @@ export async function decryptBackupFile(source: string, destination: string, key
   const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv, { authTagLength: GCM_TAG_BYTES });
   decipher.setAuthTag(tag);
   const ciphertextEnd = stat.size - GCM_TAG_BYTES - 1;
+  const writeFlags = opts?.exclusive ? "wx" : "w";
   if (ciphertextEnd < HEADER_BYTES) {
     const plain = Buffer.concat([decipher.update(Buffer.alloc(0)), decipher.final()]);
-    await fs.promises.writeFile(destination, plain);
+    const fh = await fs.promises.open(destination, writeFlags);
+    try {
+      await writeAll(fh, plain);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
     return;
   }
   await pipeline(
     boundedReadStream(source, { start: HEADER_BYTES, end: ciphertextEnd }),
     decipher,
-    fs.createWriteStream(destination, { highWaterMark: BACKUP_STREAM_CHUNK_BYTES }),
+    fs.createWriteStream(destination, { flags: writeFlags, highWaterMark: BACKUP_STREAM_CHUNK_BYTES }),
   );
 }
 
@@ -290,6 +344,7 @@ function r2Authorization(opts: {
 export function r2BackupUploader(config: OffServerBackupConfig): EncryptedBackupUploader {
   return {
     async put(input) {
+      assertSafeOffServerPutObjectKey(input.objectKey);
       const host = `${config.accountId}.r2.cloudflarestorage.com`;
       const encodedKey = input.objectKey.split("/").map((part) => encodeURIComponent(part)).join("/");
       const canonicalUri = `/${config.bucket}/${encodedKey}`;
@@ -493,7 +548,8 @@ export async function createOffServerDatabaseBackup(opts: {
     }
     let ciphertextSha256 = "";
     let ciphertextBytes = 0;
-    const objectKey = `daily/${day}/ifcdc-${stamp}.db.enc`;
+    const objectKey = buildV2OffServerObjectKey(day, stamp);
+    assertSafeOffServerPutObjectKey(objectKey);
     try {
       ciphertextSha256 = await sha256File(ciphertextPath);
       ciphertextBytes = fs.statSync(ciphertextPath).size;
@@ -723,7 +779,6 @@ export async function persistAcceptedOffServerBackupEvidence(): Promise<void> {
   );
 }
 
-const OFFSERVER_OBJECT_KEY = /^daily\/\d{4}-\d{2}-\d{2}\/ifcdc-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.db\.enc$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 
 export const OFFSERVER_OBJECT_EVIDENCE_RECORDER = "persistVerifiedOffServerObjectEvidence";
@@ -789,7 +844,7 @@ export function parseStoredOffServerEvidence(
   } catch {
     return null;
   }
-  if (parsed.objectKey !== entityId || !OFFSERVER_OBJECT_KEY.test(entityId)) return null;
+  if (parsed.objectKey !== entityId || !isRecognizedOffServerObjectKey(entityId)) return null;
   if (parsed.bucket !== "ifcdc-hq-db-backups") return null;
   if (typeof parsed.ciphertextSha256 !== "string" || !SHA256_HEX.test(parsed.ciphertextSha256)) return null;
   if (
@@ -923,7 +978,7 @@ export async function persistVerifiedOffServerObjectEvidence(input: {
     await persistAcceptedOffServerBackupEvidence();
     return { stored: false, reason: "morning_record_preserved" };
   }
-  if (!OFFSERVER_OBJECT_KEY.test(input.objectKey)) return { stored: false, reason: "object_key" };
+  if (!isRecognizedOffServerObjectKey(input.objectKey)) return { stored: false, reason: "object_key" };
   if (input.integrityCheck !== "ok") return { stored: false, reason: "integrity_check" };
   if (input.databaseIntegrity !== "passed") return { stored: false, reason: "database_integrity" };
   if (!SHA256_HEX.test(input.ciphertextSha256)) return { stored: false, reason: "ciphertext_sha256" };

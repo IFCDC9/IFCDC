@@ -114,7 +114,7 @@ async function phaseUpload(dir: string): Promise<void> {
       secretAccessKey: "measure-secret",
       tempDir: dir,
     }).put({
-      objectKey: "daily/measure/snap.db.enc",
+      objectKey: "v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/2026-12-07/ifcdc-2026-12-07T12-00-00-000Z.db.enc",
       filePath,
       sha256Ciphertext: "0".repeat(64),
       bytes,
