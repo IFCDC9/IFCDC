@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { chmodSync, copyFileSync, createReadStream, createWriteStream, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,9 +12,11 @@ import {
   BACKUP_SQLITE_CACHE_KIB,
   BACKUP_STREAM_CHUNK_BYTES,
   OFF_SERVER_DAILY_RETENTION,
+  PRODUCTION_BACKUP_KEY_SHA256,
   R2_UNSIGNED_PAYLOAD,
   V2_BACKUP_OBJECT_PREFIX,
   assertOffServerUploadAuthorized,
+  assertProductionBackupKeyFingerprint,
   assertSafeOffServerPutObjectKey,
   backupStepFailure,
   buildV2OffServerObjectKey,
@@ -23,6 +25,7 @@ import {
   dailyObjectKeysToExpire,
   decryptBackupBytes,
   decryptBackupFile,
+  encryptBackupFile,
   isProtectedOctoberDailyObjectKey,
   isV2OffServerObjectKey,
   offServerUploadEnabled,
@@ -304,6 +307,9 @@ test("the scheduled backup function does not copy onto the persistent backup dir
   assert.match(fn, /restoreVerified: false/);
   assert.ok(fn.indexOf("assertOffServerUploadAuthorized") < fn.indexOf("readOffServerBackupConfig"));
   assert.ok(fn.indexOf("assertOffServerUploadAuthorized") < fn.indexOf("createOffServerDatabaseBackup"));
+  assert.ok(fn.indexOf("assertProductionBackupKeyFingerprint") < fn.indexOf("createOffServerDatabaseBackup"));
+  assert.ok(fn.indexOf("assertProductionBackupKeyFingerprint") < fn.indexOf("r2BackupUploader"));
+  assert.match(fn, /requireProductionKeyFingerprint: true/);
   assert.match(source, /R2_BUCKET_NAME/);
   assert.match(source, /R2_ACCOUNT_ID/);
   assert.match(source, /R2_ACCESS_KEY_ID/);
@@ -813,7 +819,6 @@ test("exclusive decrypt uses O_EXCL and fails when the dest already exists", asy
   const enc = join(dir, "plain.db.enc");
   const dest = join(dir, "restored.db");
   writeFileSync(plain, Buffer.from("SQLite format 3\0exclusive-dest-fixture\n"));
-  const { encryptBackupFile } = await import("../server/hq/hqBackupService");
   await encryptBackupFile(plain, enc, key);
   await decryptBackupFile(enc, dest, key, { exclusive: true });
   await assert.rejects(() => decryptBackupFile(enc, dest, key, { exclusive: true }), /EEXIST/);
@@ -825,7 +830,6 @@ test("decrypt never overwrites getDbPath and tests never restoreFromBackup again
   const plain = join(dir, "plain.db");
   const enc = join(dir, "plain.db.enc");
   writeFileSync(plain, Buffer.from("SQLite format 3\0live-dest-fixture\n"));
-  const { encryptBackupFile } = await import("../server/hq/hqBackupService");
   await encryptBackupFile(plain, enc, key);
   const prior = process.env.IFCDC_DATA_DIR;
   process.env.IFCDC_DATA_DIR = dir;
@@ -848,6 +852,9 @@ test("decrypt never overwrites getDbPath and tests never restoreFromBackup again
     service.indexOf("function r2Authorization"),
   );
   assert.match(decryptFn, /wx/);
+  assert.match(service, /RECOVERY_FILE_MODE = 0o600/);
+  assert.match(decryptFn, /RECOVERY_FILE_MODE/);
+  assert.match(decryptFn, /createdByThisAttempt/);
   assert.match(decryptFn, /live database path/);
   assert.equal(decryptFn.includes('opts?.exclusive ? "wx" : "w"'), false);
 
@@ -856,6 +863,76 @@ test("decrypt never overwrites getDbPath and tests never restoreFromBackup again
   assert.equal(imports.includes("restoreFromBackup"), false);
   const schedulerTests = readFileSync(new URL("./hq-backup-scheduler-health.test.ts", import.meta.url), "utf8");
   assert.equal(schedulerTests.includes("await restoreFromBackup"), false);
+});
+
+test("wrong production key fingerprint rejects before any upload", async () => {
+  let puts = 0;
+  assert.equal(PRODUCTION_BACKUP_KEY_SHA256, "c00faae73198d3720387860a67b9a53e349047575fed882b31443bb8adc55e71");
+  assert.notEqual(createHash("sha256").update(key).digest("hex"), PRODUCTION_BACKUP_KEY_SHA256);
+  const wrong = Buffer.alloc(32, 3);
+  assert.throws(
+    () => assertProductionBackupKeyFingerprint(wrong),
+    (err: unknown) => {
+      const message = err instanceof Error ? err.message : "";
+      return message.includes("fingerprint")
+        && message.includes("production v2 key")
+        && !message.includes(wrong.toString("hex"))
+        && !message.includes(wrong.toString("base64"))
+        && !message.includes(key.toString("hex"))
+        && !message.includes(key.toString("base64"));
+    },
+  );
+  assert.throws(() => assertProductionBackupKeyFingerprint(Buffer.alloc(31, 1)), /not usable/);
+  await assert.rejects(
+    () => createOffServerDatabaseBackup({
+      sourcePath,
+      dataDiskRoot: dataDisk,
+      tempDir,
+      encryptionKey: key,
+      lock: { held: false },
+      requireProductionKeyFingerprint: true,
+      uploader: { async put() { puts += 1; } },
+    }),
+    /fingerprint/,
+  );
+  assert.equal(puts, 0);
+
+  const service = readFileSync(new URL("../server/hq/hqBackupService.ts", import.meta.url), "utf8");
+  const assertFn = service.slice(
+    service.indexOf("export function assertProductionBackupKeyFingerprint"),
+    service.indexOf("export function readOffServerBackupConfig"),
+  );
+  assert.equal(assertFn.includes("console."), false);
+  assert.equal(assertFn.includes("toString(\"base64\")"), false);
+  assert.equal(assertFn.includes("toString(\"hex\")"), false);
+  assert.match(assertFn, /createHash\("sha256"\)/);
+  assert.match(assertFn, /PRODUCTION_BACKUP_KEY_SHA256/);
+});
+
+test("corrupted ciphertext and failed decrypt remove only this attempt's dest", async () => {
+  const dir = mkdtempSync(join(root, "auth-fail-"));
+  const plain = join(dir, "plain.db");
+  const enc = join(dir, "plain.db.enc");
+  const dest = join(dir, "restored.db");
+  const existing = join(dir, "already.db");
+  writeFileSync(plain, Buffer.alloc(BACKUP_STREAM_CHUNK_BYTES + 4096, 7));
+  await encryptBackupFile(plain, enc, key);
+  const cipher = readFileSync(enc);
+  cipher[20 + 100] ^= 0xff;
+  writeFileSync(enc, cipher);
+
+  await assert.rejects(() => decryptBackupFile(enc, dest, key, { exclusive: true }), /authenticate|Unsupported state/i);
+  assert.equal(existsSync(dest), false);
+
+  writeFileSync(existing, "pre-existing-recovery-dest");
+  await assert.rejects(() => decryptBackupFile(enc, existing, key, { exclusive: true }), /EEXIST/);
+  assert.equal(readFileSync(existing, "utf8"), "pre-existing-recovery-dest");
+
+  const goodEnc = join(dir, "good.db.enc");
+  const ownerOnly = join(dir, "owner-only.db");
+  await encryptBackupFile(plain, goodEnc, key);
+  await decryptBackupFile(goodEnc, ownerOnly, key, { exclusive: true });
+  assert.equal(statSync(ownerOnly).mode & 0o777, 0o600);
 });
 
 function expectedUnsignedPutAuthorization(opts: {
