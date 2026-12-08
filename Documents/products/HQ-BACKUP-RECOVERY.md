@@ -76,3 +76,9 @@ This object does not inherit the 11:58:23Z integrity evidence.
 - Next run is `last_run_at` plus 7 days. The due runner uses that interval. It does not treat a stored next of last plus 1 day as the cadence.
 - A stored next earlier than last plus the weekly interval is corrected on the due tick. `last_run_status` and `last_error` stay as they were.
 - The funding boot gate does not skip this job. It runs when the weekly interval has elapsed.
+
+## v2 production upload fingerprint and recovery dest (2026-12-08)
+
+- Production backup upload requires SHA-256 of the 32-byte encryption key to equal `c00faae73198d3720387860a67b9a53e349047575fed882b31443bb8adc55e71`. That value is a fingerprint, not the key. The key is not logged.
+- Isolated recovery files are created with mode `0600`. A failed authenticated decrypt unlinks only the dest this attempt created. A pre-existing dest is not removed (`O_EXCL` / `wx`).
+- `IFCDC_DB_BACKUP_UPLOAD_ENABLED` stays unset here. October `daily/2026-10-*` evidence above is unchanged.

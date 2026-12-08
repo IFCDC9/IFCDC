@@ -103,6 +103,17 @@ export function assertOffServerUploadAuthorized(env: NodeJS.ProcessEnv = process
   }
 }
 
+/** Compare SHA-256 of the 32-byte key to the production fingerprint. Never logs the key. */
+export function assertProductionBackupKeyFingerprint(key: Buffer): void {
+  if (!Buffer.isBuffer(key) || key.length !== 32) {
+    throw new Error("Database backup stopped: encryption key is not usable");
+  }
+  const fingerprint = crypto.createHash("sha256").update(key).digest("hex");
+  if (fingerprint !== PRODUCTION_BACKUP_KEY_SHA256) {
+    throw new Error("Database backup stopped: encryption key fingerprint is not the production v2 key");
+  }
+}
+
 export function readOffServerBackupConfig(env: NodeJS.ProcessEnv = process.env): OffServerBackupConfig {
   const missing = OFF_SERVER_BACKUP_ENV.filter((name) => !envValue(env, name));
   if (missing.length) {
@@ -124,6 +135,9 @@ export function readOffServerBackupConfig(env: NodeJS.ProcessEnv = process.env):
 
 /** Generation identifier for the 2026-12-07 v2 encryption key. Not the key material. */
 export const V2_BACKUP_KEY_GENERATION = "IFCDC-BACKUP-KEY-GEN-20261207-v2";
+/** SHA-256 of the 32-byte production v2 encryption key. This is not the key. */
+export const PRODUCTION_BACKUP_KEY_SHA256 =
+  "c00faae73198d3720387860a67b9a53e349047575fed882b31443bb8adc55e71";
 /** All v2 ciphertext object keys must live under this prefix. Historical October objects stay at daily/2026-10-*. */
 export const V2_BACKUP_OBJECT_PREFIX = `v2/${V2_BACKUP_KEY_GENERATION}/daily/`;
 /** Historical October evidence keys. Do not require v2 objects to match this. */
@@ -270,6 +284,16 @@ function liveDatabasePath(): string {
   return path.resolve(dir, "ifcdc.db");
 }
 
+const RECOVERY_FILE_MODE = 0o600;
+
+async function removeCreatedRecoveryFile(destination: string): Promise<void> {
+  try {
+    await fs.promises.unlink(destination);
+  } catch {
+    /* only the dest created by this decrypt attempt */
+  }
+}
+
 /** Stream the same IFCDCDB1 layout back to a file. Dest always uses O_EXCL (wx) and never overwrites getDbPath. */
 export async function decryptBackupFile(
   source: string,
@@ -306,22 +330,62 @@ export async function decryptBackupFile(
   decipher.setAuthTag(tag);
   const ciphertextEnd = stat.size - GCM_TAG_BYTES - 1;
   const writeFlags = "wx";
-  if (ciphertextEnd < HEADER_BYTES) {
-    const plain = Buffer.concat([decipher.update(Buffer.alloc(0)), decipher.final()]);
-    const fh = await fs.promises.open(destination, writeFlags);
-    try {
-      await writeAll(fh, plain);
-      await fh.sync();
-    } finally {
-      await fh.close();
+  let createdByThisAttempt = false;
+  try {
+    if (ciphertextEnd < HEADER_BYTES) {
+      const plain = Buffer.concat([decipher.update(Buffer.alloc(0)), decipher.final()]);
+      const outFh = await fs.promises.open(dest, writeFlags, RECOVERY_FILE_MODE);
+      createdByThisAttempt = true;
+      try {
+        await outFh.chmod(RECOVERY_FILE_MODE);
+        await writeAll(outFh, plain);
+        await outFh.sync();
+      } finally {
+        await outFh.close();
+      }
+      return;
     }
-    return;
+    const out = await new Promise<fs.WriteStream>((resolve, reject) => {
+      const stream = fs.createWriteStream(dest, {
+        flags: writeFlags,
+        mode: RECOVERY_FILE_MODE,
+        highWaterMark: BACKUP_STREAM_CHUNK_BYTES,
+      });
+      const onError = (err: Error) => {
+        stream.off("open", onOpen);
+        reject(err);
+      };
+      const onOpen = (fd: number) => {
+        createdByThisAttempt = true;
+        stream.off("error", onError);
+        fs.fchmod(fd, RECOVERY_FILE_MODE, (chmodErr) => {
+          if (chmodErr) {
+            stream.destroy();
+            reject(chmodErr);
+            return;
+          }
+          resolve(stream);
+        });
+      };
+      stream.once("error", onError);
+      stream.once("open", onOpen);
+    });
+    try {
+      await pipeline(
+        boundedReadStream(source, { start: HEADER_BYTES, end: ciphertextEnd }),
+        decipher,
+        out,
+      );
+    } catch (err) {
+      if (!out.destroyed) out.destroy();
+      throw err;
+    }
+  } catch (err) {
+    if (createdByThisAttempt) {
+      await removeCreatedRecoveryFile(dest);
+    }
+    throw err;
   }
-  await pipeline(
-    boundedReadStream(source, { start: HEADER_BYTES, end: ciphertextEnd }),
-    decipher,
-    fs.createWriteStream(destination, { flags: writeFlags, highWaterMark: BACKUP_STREAM_CHUNK_BYTES }),
-  );
 }
 
 function r2Authorization(opts: {
@@ -468,6 +532,7 @@ export async function createOffServerDatabaseBackup(opts: {
   freeBytes?: number;
   verifyRestored?: (input: { ciphertextPath: string; plaintextSha256: string }) => Promise<boolean> | boolean;
   lock?: { held: boolean };
+  requireProductionKeyFingerprint?: boolean;
 }): Promise<OffServerBackupResult> {
   const lock = opts.lock ?? productionBackupLock;
   if (lock.held) throw new Error("Database backup stopped: a backup is already running");
@@ -484,6 +549,9 @@ export async function createOffServerDatabaseBackup(opts: {
     }
   };
   try {
+    if (opts.requireProductionKeyFingerprint) {
+      assertProductionBackupKeyFingerprint(opts.encryptionKey);
+    }
     if (!fs.existsSync(opts.sourcePath)) throw new Error("Database file not found");
     if (isInside(opts.tempDir, opts.dataDiskRoot) || isInside(plaintextPath, opts.dataDiskRoot)) {
       throw new Error("Database backup stopped: refusing to write a second full copy on the persistent data disk");
@@ -1156,6 +1224,7 @@ export async function createDatabaseBackup(triggeredBy = "system"): Promise<{
   try {
     assertOffServerUploadAuthorized();
     const config = readOffServerBackupConfig();
+    assertProductionBackupKeyFingerprint(config.encryptionKey);
     const result = await createOffServerDatabaseBackup({
       sourcePath: getDbPath(),
       dataDiskRoot: path.dirname(getDbPath()),
@@ -1163,6 +1232,7 @@ export async function createDatabaseBackup(triggeredBy = "system"): Promise<{
       encryptionKey: config.encryptionKey,
       uploader: r2BackupUploader(config),
       triggeredBy,
+      requireProductionKeyFingerprint: true,
       verifyRestored: async () => false,
     });
     const auditId = await audit(
