@@ -817,6 +817,45 @@ test("exclusive decrypt uses O_EXCL and fails when the dest already exists", asy
   await encryptBackupFile(plain, enc, key);
   await decryptBackupFile(enc, dest, key, { exclusive: true });
   await assert.rejects(() => decryptBackupFile(enc, dest, key, { exclusive: true }), /EEXIST/);
+  await assert.rejects(() => decryptBackupFile(enc, join(dir, "overwrite.db"), key, { exclusive: false }), /O_EXCL/);
+});
+
+test("decrypt never overwrites getDbPath and tests never restoreFromBackup against production", async () => {
+  const dir = mkdtempSync(join(root, "live-dest-"));
+  const plain = join(dir, "plain.db");
+  const enc = join(dir, "plain.db.enc");
+  writeFileSync(plain, Buffer.from("SQLite format 3\0live-dest-fixture\n"));
+  const { encryptBackupFile } = await import("../server/hq/hqBackupService");
+  await encryptBackupFile(plain, enc, key);
+  const prior = process.env.IFCDC_DATA_DIR;
+  process.env.IFCDC_DATA_DIR = dir;
+  try {
+    const live = join(dir, "ifcdc.db");
+    writeFileSync(live, "production-fixture");
+    await assert.rejects(() => decryptBackupFile(enc, live, key, { exclusive: true }), /live database path/);
+    assert.equal(readFileSync(live, "utf8"), "production-fixture");
+  } finally {
+    if (prior === undefined) delete process.env.IFCDC_DATA_DIR;
+    else process.env.IFCDC_DATA_DIR = prior;
+  }
+
+  assert.equal(offServerUploadEnabled({}), false);
+  assert.equal(process.env.IFCDC_DB_BACKUP_UPLOAD_ENABLED, undefined);
+
+  const service = readFileSync(new URL("../server/hq/hqBackupService.ts", import.meta.url), "utf8");
+  const decryptFn = service.slice(
+    service.indexOf("export async function decryptBackupFile"),
+    service.indexOf("function r2Authorization"),
+  );
+  assert.match(decryptFn, /wx/);
+  assert.match(decryptFn, /live database path/);
+  assert.equal(decryptFn.includes('opts?.exclusive ? "wx" : "w"'), false);
+
+  const thisFile = readFileSync(new URL(import.meta.url), "utf8");
+  const imports = thisFile.slice(0, thisFile.indexOf("const V2_FIXTURE_KEY"));
+  assert.equal(imports.includes("restoreFromBackup"), false);
+  const schedulerTests = readFileSync(new URL("./hq-backup-scheduler-health.test.ts", import.meta.url), "utf8");
+  assert.equal(schedulerTests.includes("await restoreFromBackup"), false);
 });
 
 function expectedUnsignedPutAuthorization(opts: {

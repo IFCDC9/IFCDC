@@ -129,7 +129,7 @@ async function phaseUpload(dir: string): Promise<void> {
 async function phaseDecrypt(dir: string): Promise<void> {
   const restored = join(dir, "restored.db");
   const stop = trackMemory();
-  await decryptBackupFile(join(dir, "snap.db.enc"), restored, KEY);
+  await decryptBackupFile(join(dir, "snap.db.enc"), restored, KEY, { exclusive: true });
   const measured = stop();
   result("decrypt", { ...measured, restoredBytes: statSync(restored).size });
 }

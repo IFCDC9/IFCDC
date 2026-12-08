@@ -265,13 +265,25 @@ export async function encryptBackupFile(source: string, destination: string, key
   }
 }
 
-/** Stream the same IFCDCDB1 layout back to a file. The tag is read from the end; the body is not one buffer. exclusive uses O_EXCL (wx). */
+function liveDatabasePath(): string {
+  const dir = process.env.IFCDC_DATA_DIR?.trim() || path.join(process.cwd(), "data");
+  return path.resolve(dir, "ifcdc.db");
+}
+
+/** Stream the same IFCDCDB1 layout back to a file. Dest always uses O_EXCL (wx) and never overwrites getDbPath. */
 export async function decryptBackupFile(
   source: string,
   destination: string,
   key: Buffer,
   opts?: { exclusive?: boolean },
 ): Promise<void> {
+  if (opts?.exclusive === false) {
+    throw new Error("Database backup stopped: decrypt destination must use O_EXCL");
+  }
+  const dest = path.resolve(destination);
+  if (dest === liveDatabasePath()) {
+    throw new Error("Database backup stopped: refusing to overwrite the live database path");
+  }
   const stat = await fs.promises.stat(source);
   if (stat.size < HEADER_BYTES + GCM_TAG_BYTES) {
     throw new Error("Database backup stopped: encrypted payload is not readable");
@@ -293,7 +305,7 @@ export async function decryptBackupFile(
   const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv, { authTagLength: GCM_TAG_BYTES });
   decipher.setAuthTag(tag);
   const ciphertextEnd = stat.size - GCM_TAG_BYTES - 1;
-  const writeFlags = opts?.exclusive ? "wx" : "w";
+  const writeFlags = "wx";
   if (ciphertextEnd < HEADER_BYTES) {
     const plain = Buffer.concat([decipher.update(Buffer.alloc(0)), decipher.final()]);
     const fh = await fs.promises.open(destination, writeFlags);
