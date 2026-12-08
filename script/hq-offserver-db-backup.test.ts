@@ -13,17 +13,26 @@ import {
   BACKUP_STREAM_CHUNK_BYTES,
   OFF_SERVER_DAILY_RETENTION,
   R2_UNSIGNED_PAYLOAD,
+  V2_BACKUP_OBJECT_PREFIX,
   assertOffServerUploadAuthorized,
+  assertSafeOffServerPutObjectKey,
   backupStepFailure,
+  buildV2OffServerObjectKey,
   configureBackupConnection,
   createOffServerDatabaseBackup,
   dailyObjectKeysToExpire,
   decryptBackupBytes,
   decryptBackupFile,
+  isProtectedOctoberDailyObjectKey,
+  isV2OffServerObjectKey,
   offServerUploadEnabled,
   readOffServerBackupConfig,
   r2BackupUploader,
 } from "../server/hq/hqBackupService";
+
+const V2_FIXTURE_KEY = "v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/2026-10-14/ifcdc-2026-10-14T12-00-00-000Z.db.enc";
+const V2_SIGNED_PUT_KEY = "v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/2026-12-07/ifcdc-2026-12-07T12-00-00-000Z.db.enc";
+const V2_HTTPS_PUT_KEY = "v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/2026-12-07/ifcdc-2026-12-07T16-00-00-000Z.db.enc";
 
 const root = mkdtempSync(join(tmpdir(), "ifcdc-offserver-backup-"));
 const key = Buffer.from("0123456789abcdef0123456789abcdef");
@@ -82,7 +91,10 @@ test("a fixture snapshot is backed up, encrypted, restored, and the temp files a
     });
     assert.equal(result.restoreVerified, true);
     assert.equal(result.wrotePersistentDiskCopy, false);
-    assert.equal(result.objectKey, "daily/2026-10-14/ifcdc-2026-10-14T12-00-00-000Z.db.enc");
+    assert.equal(result.objectKey, V2_FIXTURE_KEY);
+    assert.equal(isV2OffServerObjectKey(result.objectKey), true);
+    assert.equal(result.objectKey.startsWith(V2_BACKUP_OBJECT_PREFIX), true);
+    assert.equal(isProtectedOctoberDailyObjectKey(result.objectKey), false);
     assert.equal(saved && saved.length > 0, true);
     assert.equal(networkCalls, 0);
     assert.throws(() => statSync(join(tempDir, "ifcdc-2026-10-14T12-00-00-000Z.db")));
@@ -207,8 +219,22 @@ test("overlapping backups stop instead of stacking", async () => {
   assert.equal(result.restoreVerified, true);
 });
 
-test("retention keeps ten daily keys and a signed upload does not reveal the secret", async () => {
-  const keys = Array.from({ length: 12 }, (_, i) => `daily/2026-10-${String(i + 1).padStart(2, "0")}/file.db.enc`);
+test("retention never expires October daily keys and only considers the v2 prefix", () => {
+  const october = Array.from({ length: 12 }, (_, i) => `daily/2026-10-${String(i + 1).padStart(2, "0")}/ifcdc-2026-10-${String(i + 1).padStart(2, "0")}T12-00-00-000Z.db.enc`);
+  assert.equal(dailyObjectKeysToExpire(october, OFF_SERVER_DAILY_RETENTION).length, 0);
+  const v2Keys = Array.from({ length: 12 }, (_, i) =>
+    buildV2OffServerObjectKey(`2026-12-${String(i + 1).padStart(2, "0")}`, `2026-12-${String(i + 1).padStart(2, "0")}T12-00-00-000Z`),
+  );
+  const expired = dailyObjectKeysToExpire([...october, ...v2Keys], OFF_SERVER_DAILY_RETENTION);
+  assert.equal(expired.length, 2);
+  assert.deepEqual(expired, v2Keys.slice(0, 2));
+  assert.equal(expired.some(isProtectedOctoberDailyObjectKey), false);
+});
+
+test("retention keeps ten v2 daily keys and a signed upload does not reveal the secret", async () => {
+  const keys = Array.from({ length: 12 }, (_, i) =>
+    buildV2OffServerObjectKey(`2026-12-${String(i + 1).padStart(2, "0")}`, `2026-12-${String(i + 1).padStart(2, "0")}T12-00-00-000Z`),
+  );
   const expired = dailyObjectKeysToExpire(keys, OFF_SERVER_DAILY_RETENTION);
   assert.equal(expired.length, 2);
   assert.deepEqual(expired, keys.slice(0, 2));
@@ -250,7 +276,7 @@ test("retention keeps ten daily keys and a signed upload does not reveal the sec
       secretAccessKey: secret,
       tempDir: join(root, "temp"),
     }).put({
-      objectKey: "daily/2026-10-14/file.db.enc",
+      objectKey: V2_SIGNED_PUT_KEY,
       filePath: file,
       sha256Ciphertext: "abc",
       bytes: statSync(file).size,
@@ -650,7 +676,7 @@ test("a local https server receives a streamed UNSIGNED-PAYLOAD put", async () =
   const accessKeyId = "local-test-access";
   const accountId = "exampleaccount";
   const bucket = "ifcdc-hq-db-backups";
-  const objectKey = "daily/2026-10-16/file.db.enc";
+  const objectKey = V2_HTTPS_PUT_KEY;
   let requestUrl = "";
   let authorization = "";
   let amzDate = "";
@@ -729,6 +755,107 @@ test("a local https server receives a streamed UNSIGNED-PAYLOAD put", async () =
   assert.equal(total, payload.length);
   assert.ok(received.length >= 2);
   assert.ok(received[0] > 0 && received[0] <= BACKUP_STREAM_CHUNK_BYTES);
+});
+
+test("v2 namespace construction never targets protected October daily keys", () => {
+  const key = buildV2OffServerObjectKey("2026-10-19", "2026-10-19T11-58-23-661Z");
+  assert.equal(
+    key,
+    "v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/2026-10-19/ifcdc-2026-10-19T11-58-23-661Z.db.enc",
+  );
+  assert.equal(isV2OffServerObjectKey(key), true);
+  assert.equal(isProtectedOctoberDailyObjectKey(key), false);
+  assert.equal(isProtectedOctoberDailyObjectKey("daily/2026-10-19/ifcdc-2026-10-19T11-58-23-661Z.db.enc"), true);
+  assert.throws(
+    () => assertSafeOffServerPutObjectKey("daily/2026-10-19/ifcdc-2026-10-19T11-58-23-661Z.db.enc"),
+    /protected October/,
+  );
+  assert.throws(
+    () => assertSafeOffServerPutObjectKey("daily/2026-12-07/ifcdc-2026-12-07T12-00-00-000Z.db.enc"),
+    /v2 generation namespace/,
+  );
+  assert.doesNotThrow(() => assertSafeOffServerPutObjectKey(V2_SIGNED_PUT_KEY));
+});
+
+test("uploader refuses protected October keys before any network call", async () => {
+  let network = 0;
+  const originalRequest = https.request;
+  https.request = ((..._args: unknown[]) => {
+    network += 1;
+    throw new Error("network should not run");
+  }) as typeof https.request;
+  try {
+    await assert.rejects(
+      () => r2BackupUploader({
+        encryptionKey: key,
+        accountId: "account",
+        bucket: "ifcdc-hq-db-backups",
+        accessKeyId: "example-access",
+        secretAccessKey: "secret",
+        tempDir: join(root, "temp"),
+      }).put({
+        objectKey: "daily/2026-10-17/ifcdc-2026-10-17T02-58-57-772Z.db.enc",
+        filePath: join(root, "cipher.bin"),
+        sha256Ciphertext: "abc",
+        bytes: 1,
+      }),
+      /protected October/,
+    );
+  } finally {
+    https.request = originalRequest;
+  }
+  assert.equal(network, 0);
+});
+
+test("exclusive decrypt uses O_EXCL and fails when the dest already exists", async () => {
+  const dir = mkdtempSync(join(root, "excl-"));
+  const plain = join(dir, "plain.db");
+  const enc = join(dir, "plain.db.enc");
+  const dest = join(dir, "restored.db");
+  writeFileSync(plain, Buffer.from("SQLite format 3\0exclusive-dest-fixture\n"));
+  const { encryptBackupFile } = await import("../server/hq/hqBackupService");
+  await encryptBackupFile(plain, enc, key);
+  await decryptBackupFile(enc, dest, key, { exclusive: true });
+  await assert.rejects(() => decryptBackupFile(enc, dest, key, { exclusive: true }), /EEXIST/);
+  await assert.rejects(() => decryptBackupFile(enc, join(dir, "overwrite.db"), key, { exclusive: false }), /O_EXCL/);
+});
+
+test("decrypt never overwrites getDbPath and tests never restoreFromBackup against production", async () => {
+  const dir = mkdtempSync(join(root, "live-dest-"));
+  const plain = join(dir, "plain.db");
+  const enc = join(dir, "plain.db.enc");
+  writeFileSync(plain, Buffer.from("SQLite format 3\0live-dest-fixture\n"));
+  const { encryptBackupFile } = await import("../server/hq/hqBackupService");
+  await encryptBackupFile(plain, enc, key);
+  const prior = process.env.IFCDC_DATA_DIR;
+  process.env.IFCDC_DATA_DIR = dir;
+  try {
+    const live = join(dir, "ifcdc.db");
+    writeFileSync(live, "production-fixture");
+    await assert.rejects(() => decryptBackupFile(enc, live, key, { exclusive: true }), /live database path/);
+    assert.equal(readFileSync(live, "utf8"), "production-fixture");
+  } finally {
+    if (prior === undefined) delete process.env.IFCDC_DATA_DIR;
+    else process.env.IFCDC_DATA_DIR = prior;
+  }
+
+  assert.equal(offServerUploadEnabled({}), false);
+  assert.equal(process.env.IFCDC_DB_BACKUP_UPLOAD_ENABLED, undefined);
+
+  const service = readFileSync(new URL("../server/hq/hqBackupService.ts", import.meta.url), "utf8");
+  const decryptFn = service.slice(
+    service.indexOf("export async function decryptBackupFile"),
+    service.indexOf("function r2Authorization"),
+  );
+  assert.match(decryptFn, /wx/);
+  assert.match(decryptFn, /live database path/);
+  assert.equal(decryptFn.includes('opts?.exclusive ? "wx" : "w"'), false);
+
+  const thisFile = readFileSync(new URL(import.meta.url), "utf8");
+  const imports = thisFile.slice(0, thisFile.indexOf("const V2_FIXTURE_KEY"));
+  assert.equal(imports.includes("restoreFromBackup"), false);
+  const schedulerTests = readFileSync(new URL("./hq-backup-scheduler-health.test.ts", import.meta.url), "utf8");
+  assert.equal(schedulerTests.includes("await restoreFromBackup"), false);
 });
 
 function expectedUnsignedPutAuthorization(opts: {
