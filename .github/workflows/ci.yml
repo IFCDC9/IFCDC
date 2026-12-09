@@ -63,6 +63,9 @@ jobs:
       - name: Off-server backup recovery tests
         run: npm run test:hq-offserver-backup
 
+      - name: AURA executive task engine (isolated)
+        run: npm run test:aura-executive-tasks
+
       - name: Run Tests
         run: npm test
 

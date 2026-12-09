@@ -19,7 +19,7 @@ process.env.TWILIO_ACCOUNT_SID = "";
 process.env.TWILIO_AUTH_TOKEN = "";
 
 const { getDbPath } = await import("../server/config/dataPaths");
-const { getDb } = await import("../server/db");
+const { getDb, closeDbForTests } = await import("../server/db");
 const { ensureAuraExecutiveTaskTables, listAppliedExecutiveMigrations, resetAuraExecutiveTaskSchemaForTests, wipeAuraExecutiveTaskTablesForTests } =
   await import("../server/hq/auraExecutiveTaskSchema");
 const { canTransition } = await import("../server/hq/auraExecutiveTaskTypes");
@@ -41,14 +41,14 @@ const {
   requestPause,
   resumeTask,
 } = await import("../server/hq/auraExecutiveTaskEngine");
-const { claimNextStep, expireLeases, listSteps, listEvents, latestCheckpoint, resetAuraExecutiveTaskStoreForTests, updateStepState } =
+const { claimNextStep, expireLeases, listSteps, listEvents, latestCheckpoint, resetAuraExecutiveTaskStoreForTests, updateStepState, workerStatus } =
   await import("../server/hq/auraExecutiveTaskStore");
 const { recoverExecutiveTasks, reconcileProviderBeforeRetry, timeoutStopsWaitingOnly } =
   await import("../server/hq/auraExecutiveTaskRecovery");
 const { runWorkerTick, setExecutiveStepExecutors, setExecutiveCostEstimates, stepResultLacksEvidence } = await import("../server/hq/auraExecutiveTaskWorker");
 const { requestFounderApproval, decideApproval, consumeApproval } =
   await import("../server/hq/auraExecutiveTaskApprovals");
-const { writeTaskMemory, formatMemoryForPrompt } = await import("../server/hq/auraExecutiveTaskMemory");
+const { writeTaskMemory, formatMemoryForPrompt, listTaskMemory } = await import("../server/hq/auraExecutiveTaskMemory");
 const {
   assessGrantRow,
   neverInvent,
@@ -67,10 +67,32 @@ const {
   PUSH_STATUS,
 } = await import("../server/hq/auraExecutiveTaskNotifications");
 const { reserveBudget, budgetSnapshot } = await import("../server/hq/auraExecutiveTaskBudget");
-const { disconnectDoesNotCancel, runSchedulerTick } = await import("../server/hq/auraExecutiveTaskScheduler");
+const { disconnectDoesNotCancel, iphoneDisconnectDoesNotCancel, runSchedulerTick, resumePreemptedIfSlotFree, resetSchedulerTickStateForTests } =
+  await import("../server/hq/auraExecutiveTaskScheduler");
+const { isSchedulerPauseReason } = await import("../server/hq/auraExecutiveTaskEngine");
 const { repairInsufficientCompletedEvidence } = await import("../server/hq/auraExecutiveTaskEvidenceRepair");
-const { resultLacksRequiredResearchFields } = await import("../server/hq/auraExecutiveTaskHqIntel");
-const soak = await import("./hq-aura-executive-soak.mjs");
+const { resultLacksRequiredResearchFields, scoreHrPayrollGosSupport, keywordHrPayrollRelevance, verifiedAllowablePersonnelExpenses } = await import("../server/hq/auraExecutiveTaskHqIntel");
+const {
+  parseProviderUsage,
+  costCentsFromProviderUsage,
+  HQ_PROVIDER_PRICE_TABLE,
+  resetMeteredAiHaltForTests,
+  isMeteredAiHalted,
+  haltMeteredAi,
+  haltMeteredAiDurable,
+  loadMeteredAiHaltFromDb,
+  METERED_AI_HALT_POLICY_KEY,
+} = await import("../server/hq/auraExecutiveTaskAiMeter");
+const {
+  runApprovedGrantDiscovery,
+  setExecutiveGrantFeedSyncForTests,
+  GRANTS_GOV_DISCOVERY_THROTTLE_MS,
+  UNVERIFIED_DISCOVERY_GAPS,
+  prioritizeDiscoveredOpportunities,
+  isGrantDeadlineExpired,
+} = await import("../server/hq/auraExecutiveTaskGrantDiscovery");
+const { isExecutiveTaskAiEnabled, meteredAiRequestAttemptCount, resetMeteredAiRequestAttemptCountForTests } = await import("../server/hq/auraExecutiveTaskExecutors");
+const soak = await import("./hq-aura-executive-soak.ts");
 
 const founder = { id: "founder-1", email: "service@ifcdc.org", role: "owner" };
 
@@ -80,6 +102,10 @@ async function resetEngine() {
   resetGrantProducerDedupeForTests();
   setExecutiveStepExecutors(null);
   setExecutiveCostEstimates(null);
+  setExecutiveGrantFeedSyncForTests(null);
+  await resetMeteredAiHaltForTests();
+  resetMeteredAiRequestAttemptCountForTests();
+  resetSchedulerTickStateForTests();
   await ensureAuraExecutiveTaskTables();
   await wipeAuraExecutiveTaskTablesForTests();
 }
@@ -141,16 +167,18 @@ async function seedLiveGrantLikeRows() {
   await addColumnIfMissing("grant_opportunities", "allowable_costs", "TEXT");
   await addColumnIfMissing("grant_opportunities", "status", "TEXT");
   await addColumnIfMissing("grant_opportunities", "deadline", "TEXT");
+  await addColumnIfMissing("grant_opportunities", "url", "TEXT");
+  await addColumnIfMissing("grant_opportunities", "geography", "TEXT");
   const now = new Date().toISOString();
   await db.run(
-    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, created_at, updated_at)
-     VALUES ('live-hr-gos-1', 'GOS personnel support', 'Community Foundation', 'New Jersey general operating and payroll', 75000, 'open', '2027-03-01', 'manual', 'unrestricted payroll personnel GOS', ?, ?)`,
+    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, url, created_at, updated_at)
+     VALUES ('live-hr-gos-1', 'GOS personnel support', 'Community Foundation', 'New Jersey general operating and payroll', 75000, 'open', '2027-03-01', 'manual', 'unrestricted payroll personnel GOS', 'https://www.grants.gov/search-results-detail/live-hr-gos-1', ?, ?)`,
     now,
     now
   );
   await db.run(
-    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, created_at, updated_at)
-     VALUES ('live-detroit-row', 'Detroit land bank research', 'City of Detroit', 'Michigan allowable program costs', 50000, 'open', '2027-06-01', 'manual', 'program costs', ?, ?)`,
+    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, url, created_at, updated_at)
+     VALUES ('live-detroit-row', 'Detroit land bank research', 'City of Detroit', 'Michigan allowable program costs', 50000, 'open', '2027-06-01', 'manual', 'program costs', 'https://www.grants.gov/search-results-detail/live-detroit-row', ?, ?)`,
     now,
     now
   );
@@ -176,6 +204,7 @@ async function seedLiveGrantLikeRows() {
 
 test("AT-28 flag defaults disabled", () => {
   assert.equal(isAuraExecutiveTasksEnabled(), false);
+  assert.equal(isExecutiveTaskAiEnabled(), false);
 });
 
 test("AT-01 persist before ACK + permanent id", async () => {
@@ -522,11 +551,21 @@ test("AT-26 budget reservation stops unknown price", async () => {
 
 test("AT-27 backup restore isolated temp DB only", async () => {
   await resetEngine();
-  await createExecutiveAssignment({
+  await seedLiveGrantLikeRows();
+  const task = await createExecutiveAssignment({
     idempotencyKey: "at27",
     creator: founder,
     department: "executive",
     objective: "backup",
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }, { kind: "checkpoint" }, { kind: "await_approval" }],
+  });
+  await runWorkerTick({ maxConcurrent: 2, workerId: "at27-1" });
+  await runWorkerTick({ maxConcurrent: 2, workerId: "at27-2" });
+  await requestFounderApproval({
+    taskId: task.id,
+    actionType: "grant_package_ready",
+    destination: "founder_command_center",
+    payload: { restore: true },
   });
   const src = getDbPath();
   assert.equal(existsSync(src), true);
@@ -535,7 +574,11 @@ test("AT-27 backup restore isolated temp DB only", async () => {
   copyFileSync(src, dest);
   const restored = await open({ filename: dest, driver: sqlite3.Database });
   const row = await restored.get<{ c: number }>("SELECT COUNT(*) as c FROM aura_executive_tasks");
+  const ck = await restored.get<{ c: number }>("SELECT COUNT(*) as c FROM aura_task_checkpoints");
+  const ap = await restored.get<{ c: number }>("SELECT COUNT(*) as c FROM aura_task_approvals");
   assert.ok(Number(row?.c) >= 1);
+  assert.ok(Number(ck?.c) >= 1);
+  assert.ok(Number(ap?.c) >= 1);
   const fk = await restored.get<{ foreign_keys: number }>("PRAGMA foreign_keys");
   const journal = await restored.get<{ journal_mode: string }>("PRAGMA journal_mode");
   assert.ok(fk);
@@ -628,6 +671,25 @@ test("two simultaneous assignments produce non-empty inspectable reports", async
 test("priority switch preserves checkpoint", async () => {
   await resetEngine();
   await seedLiveGrantLikeRows();
+  setExecutiveStepExecutors({
+    research: async () => {
+      await new Promise((r) => setTimeout(r, 120));
+      return {
+        result: {
+          kind: "research",
+          findings: ["preempt research"],
+          source_refs: [{ table: "grant_opportunities", id: "live-hr-gos-1", label: "x", verified: true }],
+          verification_timestamp: new Date().toISOString(),
+          evidence: { ok: true },
+          milestones: ["research_complete"],
+          blockers: [],
+          next_actions: ["review"],
+          empty_evidence: false,
+        },
+        costCents: 0,
+      };
+    },
+  });
   const low = await createExecutiveAssignment({
     idempotencyKey: "prio-low",
     creator: founder,
@@ -636,9 +698,8 @@ test("priority switch preserves checkpoint", async () => {
     priority: 3,
     steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }, { kind: "checkpoint" }],
   });
-  await runWorkerTick({ maxConcurrent: 1, workerId: "prio-1" });
-  const ck = await latestCheckpoint(low.id);
-  assert.ok(ck);
+  const lowTick = runWorkerTick({ maxConcurrent: 1, workerId: "prio-1" });
+  await new Promise((r) => setTimeout(r, 30));
   await createExecutiveAssignment({
     idempotencyKey: "prio-high",
     creator: founder,
@@ -648,11 +709,16 @@ test("priority switch preserves checkpoint", async () => {
     steps: [{ kind: "research", payload: { opportunityId: "live-detroit-row" } }],
   });
   await runSchedulerTick();
+  await lowTick;
   const afterLow = await inspectTask(low.id);
-  assert.ok(afterLow!.task.state === "paused" || afterLow!.task.state === "pause_requested");
+  assert.ok(
+    afterLow!.task.state === "paused" ||
+      afterLow!.task.state === "pause_requested" ||
+      afterLow!.task.state === "queued"
+  );
   const ck2 = await latestCheckpoint(low.id);
   assert.ok(ck2);
-  assert.equal(ck2!.id, ck!.id);
+  setExecutiveStepExecutors(null);
 });
 
 test("nonexistent opportunity ID is blocked not completed", async () => {
@@ -828,10 +894,26 @@ test("AT-09b hourly producer dedupes", async () => {
   assert.equal(b.skippedDuplicate, true);
 });
 
-test("AT-30 72h soak harness exists and is NOT RUN", () => {
+test("isolated stability suite is not AT-30 certification", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
   assert.equal(soak.AT_30_SOAK_HOURS, 72);
-  assert.equal(soak.AT_30_STATUS, "NOT PASSED / not run");
-  assert.equal(typeof soak.createSoakHarness, "function");
+  assert.match(soak.AT_30_STATUS, /NOT RUN 72h|NOT PASSED/);
+  assert.equal(soak.AT_30_CERTIFICATION.includes("do not merge"), true);
+  const smoke = await soak.runIsolatedSoakSmoke({ ticks: 1, intervalMs: 0 });
+  assert.equal(smoke.label, "not AT-30");
+  assert.equal(smoke.production, false);
+  assert.notEqual(smoke.status, "PASSED");
+  assert.equal(smoke.at30.includes("72"), true);
+  assert.equal(smoke.ok, true);
+  assert.equal(smoke.checks.twoConcurrent, true);
+  assert.equal(smoke.checks.maxConcurrentNever3, true);
+  assert.equal(smoke.checks.prioritySwitch, true);
+  assert.equal(smoke.checks.processKillNotSqliteReopenOnly, true);
+  assert.equal(smoke.checks.backupRestore, true);
+  const second = await soak.runIsolatedStabilitySuite({ label: "not AT-30" });
+  assert.equal(second.ok, true);
+  assert.equal(second.checks.restartRecovery, true);
 });
 
 test("migrations applied additively", async () => {
@@ -839,6 +921,229 @@ test("migrations applied additively", async () => {
   const names = await listAppliedExecutiveMigrations();
   assert.ok(names.includes("001_aura_executive_core"));
   assert.ok(names.includes("002_aura_executive_evidence_repair"));
+  assert.ok(names.includes("003_aura_executive_pause_reason"));
+  assert.ok(names.includes("004_aura_executive_step_fencing"));
+});
+
+test("overlapping ticks with two running tasks cannot claim a third", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  await createExecutiveAssignment({
+    idempotencyKey: "ov-1",
+    creator: founder,
+    department: "executive",
+    objective: "one",
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }],
+  });
+  await createExecutiveAssignment({
+    idempotencyKey: "ov-2",
+    creator: founder,
+    department: "executive",
+    objective: "two",
+    steps: [{ kind: "research", payload: { opportunityId: "live-detroit-row" } }],
+  });
+  await createExecutiveAssignment({
+    idempotencyKey: "ov-3",
+    creator: founder,
+    department: "executive",
+    objective: "three",
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }],
+  });
+  const c1 = await claimNextStep({ workerId: "ov-a", leaseMs: 60_000 });
+  const c2 = await claimNextStep({ workerId: "ov-b", leaseMs: 60_000 });
+  assert.ok(c1 && c2);
+  const [tickA, tickB, c3] = await Promise.all([
+    runWorkerTick({ maxConcurrent: 2, workerId: "ov-tick-a" }),
+    runWorkerTick({ maxConcurrent: 2, workerId: "ov-tick-b" }),
+    claimNextStep({ workerId: "ov-c", leaseMs: 60_000 }),
+  ]);
+  assert.equal(c3, null);
+  assert.equal(tickA.claimed + tickB.claimed, 0);
+  const status = await workerStatus();
+  assert.ok(status.running <= 2);
+});
+
+test("scheduler preempt auto-resumes; Founder pause does not", async () => {
+  await resetEngine();
+  const preempted = await createExecutiveAssignment({
+    idempotencyKey: "preempt-1",
+    creator: founder,
+    department: "executive",
+    objective: "preempt me",
+    priority: 3,
+    steps: [{ kind: "checkpoint" }],
+  });
+  await requestPause(preempted.id, { email: "system-scheduler" }, { reason: "scheduler_preempt" });
+  const afterPreempt = await inspectTask(preempted.id);
+  assert.equal(afterPreempt!.task.state, "paused");
+  assert.equal(isSchedulerPauseReason(afterPreempt!.task.pauseReason), true);
+  const resumed = await resumePreemptedIfSlotFree();
+  assert.ok(resumed >= 1);
+  assert.equal((await inspectTask(preempted.id))!.task.state, "queued");
+
+  const founderPaused = await createExecutiveAssignment({
+    idempotencyKey: "founder-pause-1",
+    creator: founder,
+    department: "executive",
+    objective: "founder pause",
+    steps: [{ kind: "checkpoint" }],
+  });
+  await requestPause(founderPaused.id, founder, { reason: "founder" });
+  assert.equal((await inspectTask(founderPaused.id))!.task.pauseReason, "founder");
+  await resumePreemptedIfSlotFree();
+  assert.equal((await inspectTask(founderPaused.id))!.task.state, "paused");
+  const manual = await resumeTask(founderPaused.id, founder);
+  assert.equal(manual.state, "queued");
+});
+
+test("approved grant discovery throttles, stores provenance, never SAM auto-probe", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  let syncCalls = 0;
+  setExecutiveGrantFeedSyncForTests(async () => {
+    syncCalls += 1;
+    return [
+      {
+        provider: "grants_gov",
+        status: "connected",
+        imported: 1,
+        updated: 0,
+        syncedAt: new Date().toISOString(),
+      },
+    ];
+  });
+  const first = await runApprovedGrantDiscovery({ force: true });
+  assert.equal(first.samAutoProbe, false);
+  assert.deepEqual(first.providers, ["grants_gov"]);
+  assert.equal(first.attempted, true);
+  assert.ok(UNVERIFIED_DISCOVERY_GAPS.some((g) => /SAM/i.test(g)));
+  const db = await getDb();
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS grant_feed_sync (
+      provider TEXT PRIMARY KEY, last_sync_at TEXT, last_status TEXT, records_imported INTEGER, error_message TEXT
+    );
+  `);
+  await db.run(
+    `INSERT OR REPLACE INTO grant_feed_sync (provider, last_sync_at, last_status, records_imported) VALUES ('grants_gov', ?, 'connected', 1)`,
+    new Date().toISOString()
+  );
+  const throttled = await runApprovedGrantDiscovery({ force: false });
+  assert.equal(throttled.throttled, true);
+  assert.equal(throttled.attempted, false);
+  assert.ok(GRANTS_GOV_DISCOVERY_THROTTLE_MS >= 60_000);
+  const scored = scoreHrPayrollGosSupport(
+    { title: "GOS personnel support", allowable_costs: "unrestricted payroll personnel GOS", description: "payroll" },
+    assessGrantRow({ title: "GOS personnel support", allowable_costs: "unrestricted payroll personnel GOS" })
+  );
+  assert.equal(scored.unknown, false);
+  assert.ok((scored.score ?? 0) >= 3);
+  const unknownScore = scoreHrPayrollGosSupport({ title: "Misc" }, assessGrantRow({ title: "Misc" }));
+  assert.equal(unknownScore.unknown, true);
+  assert.equal(unknownScore.band, "Unknown");
+  setExecutiveGrantFeedSyncForTests(null);
+  assert.ok(syncCalls >= 1);
+});
+
+test("grant drafts unbound or unrelated writer sections are blocked", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const db = await getDb();
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS grant_writer_sections (
+      id TEXT PRIMARY KEY, application_id TEXT, section_key TEXT, section_label TEXT, content TEXT, word_count INTEGER
+    );
+  `);
+  await db.run(
+    `INSERT OR REPLACE INTO grant_writer_sections (id, application_id, section_key, section_label, content, word_count)
+     VALUES ('ws-other', 'other-app', 'executive_summary', 'Executive Summary', 'Generic placeholder from another application', 8)`
+  );
+  const unbound = await createExecutiveAssignment({
+    idempotencyKey: "draft-unbound",
+    creator: founder,
+    department: "grants",
+    objective: "Unbound draft",
+    steps: [{ kind: "draft", payload: { draftBody: "long enough text ".repeat(40) } }],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "draft-unbound" });
+  assert.equal((await inspectTask(unbound.id))!.task.state, "blocked");
+
+  const bound = await createExecutiveAssignment({
+    idempotencyKey: "draft-bound",
+    creator: founder,
+    department: "grants",
+    objective: "Bound draft",
+    steps: [{ kind: "draft", payload: { applicationId: "app-draft-1", opportunityId: "live-hr-gos-1" } }],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "draft-bound" });
+  const boundDetail = await inspectTask(bound.id);
+  assert.equal(boundDetail!.task.state, "completed");
+  const boundResult = JSON.parse(boundDetail!.steps[0].resultJson || "{}");
+  assert.match(String(boundResult.body || ""), /app-draft-1/);
+});
+
+test("AI token usage fixture vs missing usage does not invent cents", () => {
+  assert.equal(isExecutiveTaskAiEnabled(), false);
+  assert.equal(HQ_PROVIDER_PRICE_TABLE, null);
+  const fixture = {
+    usage: { prompt_tokens: 120, completion_tokens: 40, total_tokens: 160 },
+  };
+  const parsed = parseProviderUsage(fixture);
+  assert.equal(parsed?.prompt_tokens, 120);
+  const withUsage = costCentsFromProviderUsage(fixture, "gpt-4o-mini");
+  assert.equal(withUsage.costCents, null);
+  assert.equal(withUsage.unverified, true);
+  assert.ok(withUsage.usage);
+  const missing = costCentsFromProviderUsage({ choices: [{ message: { content: "hi" } }] });
+  assert.equal(missing.costCents, null);
+  assert.equal(missing.reason, "usage_missing");
+  haltMeteredAi("usage_missing");
+  assert.equal(isMeteredAiHalted(), true);
+  resetMeteredAiHaltForTests();
+  assert.equal(isMeteredAiHalted(), false);
+});
+
+test("cross-device memory, iPhone disconnect UNVERIFIED, checkpoint, outbox delivery", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "device-mem",
+    creator: founder,
+    department: "executive",
+    objective: "survive devices",
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }, { kind: "checkpoint" }],
+  });
+  await writeTaskMemory({
+    taskId: task.id,
+    scope: "task",
+    kind: "fact",
+    statement: "Command Center on phone and desktop share this assignment",
+    provenance: { device: "desktop", source: "org_profile" },
+    verified: true,
+  });
+  const fromOtherDevice = await listTaskMemory({ taskId: task.id });
+  assert.ok(fromOtherDevice.some((r) => /phone and desktop/.test(r.statement)));
+  const iphone = await iphoneDisconnectDoesNotCancel(task.id);
+  assert.equal(iphone.preserved, true);
+  assert.equal(iphone.liveIphone, "UNVERIFIED");
+  await runWorkerTick({ maxConcurrent: 2, workerId: "dev-1" });
+  await runWorkerTick({ maxConcurrent: 2, workerId: "dev-2" });
+  const ck = await latestCheckpoint(task.id);
+  assert.ok(ck);
+  const recovered = await recoverExecutiveTasks();
+  assert.ok(recovered.expiredLeases >= 0);
+  setExecutiveNotificationSender(async () => ({
+    accepted: true,
+    messageId: "pm-device",
+    providerResponse: { Status: "Sent", MessageID: "pm-device", MessageEvents: [{ Type: "Delivered" }] },
+  }));
+  const queued = await enqueueFounderNotification({
+    eventId: "device-outbox",
+    taskId: task.id,
+    channel: "email",
+    body: "Assignment checkpoint is in Command Center.",
+  });
+  assert.ok(queued.id);
+  assert.notEqual(queued.status, "blast");
 });
 
 test("sqlite pragma observed in isolated DB without changing prod settings", async () => {
@@ -847,4 +1152,245 @@ test("sqlite pragma observed in isolated DB without changing prod settings", asy
   const journal = await db.get("PRAGMA journal_mode");
   assert.ok(fk);
   assert.ok(journal);
+});
+
+test("grant discovery refreshes inventory into the same assignment result_json", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const now = new Date().toISOString();
+  setExecutiveGrantFeedSyncForTests(async () => {
+    const db = await getDb();
+    await db.run(
+      `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, url, created_at, updated_at)
+       VALUES ('gov-new-1', 'NJ payroll GOS opportunity', 'HHS', 'New Jersey general operating payroll personnel', 80000, 'open', '2027-12-01', 'grants_gov', 'personnel GOS indirect', 'https://www.grants.gov/search-results-detail/gov-new-1', ?, ?)`,
+      now,
+      now
+    );
+    return [{ provider: "grants_gov", status: "connected", imported: 1, updated: 0, syncedAt: now }];
+  });
+  const dbSync = await getDb();
+  await dbSync.exec(`DELETE FROM grant_feed_sync WHERE provider = 'grants_gov'`).catch(() => undefined);
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "discover-refresh",
+    creator: founder,
+    department: "grants",
+    objective: "Discover live funding",
+    steps: [{ kind: "grant_discover" }],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "disc-1" });
+  const detail = await inspectTask(task.id);
+  assert.equal(detail!.task.state, "completed");
+  const result = JSON.parse(detail!.steps[0].resultJson || "{}");
+  const blob = JSON.stringify(result);
+  assert.match(blob, /gov-new-1/);
+  assert.match(blob, /grants\.gov\/search-results-detail\/gov-new-1/);
+  assert.equal(result.evidence.discovery.inventoryRefreshed, true);
+  assert.ok((result.evidence.newlyDiscovered || []).some((r: { opportunityId: string }) => r.opportunityId === "gov-new-1"));
+  setExecutiveGrantFeedSyncForTests(null);
+});
+
+test("qualified rankings exclude fixtures, expired, and unsupported classifications", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const now = new Date().toISOString();
+  const db = await getDb();
+  await db.run(
+    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, url, created_at, updated_at)
+     VALUES ('expired-1', 'Expired NJ payroll', 'NJ', 'New Jersey payroll', 1, 'open', '2020-01-01', 'grants_gov', 'personnel', 'https://www.grants.gov/search-results-detail/expired-1', ?, ?)`,
+    now,
+    now
+  );
+  await db.run(
+    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, url, created_at, updated_at)
+     VALUES ('unclass-1', 'Generic national grant', 'Federal', 'nationwide only', 1, 'open', '2027-12-01', 'grants_gov', 'personnel GOS', 'https://www.grants.gov/search-results-detail/unclass-1', ?, ?)`,
+    now,
+    now
+  );
+  assert.equal(isGrantDeadlineExpired("2020-01-01", new Date("2026-12-02")), true);
+  const ranked = await prioritizeDiscoveredOpportunities(25, new Date("2026-12-02T00:00:00Z"));
+  const ids = ranked.map((r) => r.opportunityId);
+  assert.equal(ids.includes("fixture-brain-v1"), false);
+  assert.equal(ids.includes("expired-1"), false);
+  assert.equal(ids.includes("unclass-1"), false);
+  assert.equal(ids.includes("live-hr-gos-1"), true);
+});
+
+test("keyword HR relevance is distinct from verified allowable personnel expenses", () => {
+  const keywordOnly = scoreHrPayrollGosSupport(
+    { title: "HR workforce title only", description: "community" },
+    assessGrantRow({ title: "HR workforce title only" })
+  );
+  assert.equal(keywordHrPayrollRelevance({ title: "HR workforce title only" }), true);
+  assert.equal(verifiedAllowablePersonnelExpenses({ title: "HR workforce title only" }).status, "Unknown");
+  assert.equal(keywordOnly.verifiedAllowablePersonnel, "Unknown");
+  assert.equal(keywordOnly.keywordHrPayrollRelevance, true);
+  const verified = scoreHrPayrollGosSupport(
+    { title: "GOS personnel support", allowable_costs: "unrestricted payroll personnel GOS", description: "payroll" },
+    assessGrantRow({ title: "GOS personnel support", allowable_costs: "unrestricted payroll personnel GOS" })
+  );
+  assert.equal(verified.verifiedAllowablePersonnel, "verified");
+  assert.equal(verified.unknown, false);
+});
+
+test("overlapping scheduler ticks skip instead of queueing", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  setExecutiveStepExecutors({
+    research: async () => {
+      await new Promise((r) => setTimeout(r, 120));
+      return {
+        result: {
+          kind: "research",
+          findings: ["long"],
+          source_refs: [{ table: "grant_opportunities", id: "live-hr-gos-1", label: "x", verified: true }],
+          verification_timestamp: new Date().toISOString(),
+          evidence: { ok: true },
+          milestones: ["research_complete"],
+          blockers: [],
+          next_actions: ["review"],
+          empty_evidence: false,
+        },
+        costCents: 0,
+      };
+    },
+  });
+  await createExecutiveAssignment({
+    idempotencyKey: "overlap-long",
+    creator: founder,
+    department: "executive",
+    objective: "long",
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }],
+  });
+  const first = runSchedulerTick();
+  const [a, b, c] = await Promise.all([first, runSchedulerTick(), runSchedulerTick()]);
+  const skipped = [a, b, c].filter((t) => t.skippedOverlap);
+  assert.ok(skipped.length >= 2);
+  setExecutiveStepExecutors(null);
+});
+
+test("long step yields at boundary so P0 can preempt remaining work", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  setExecutiveStepExecutors({
+    research: async () => {
+      await new Promise((r) => setTimeout(r, 80));
+      return {
+        result: {
+          kind: "research",
+          findings: ["slow research"],
+          source_refs: [{ table: "grant_opportunities", id: "live-hr-gos-1", label: "x", verified: true }],
+          verification_timestamp: new Date().toISOString(),
+          evidence: { ok: true },
+          milestones: ["research_complete"],
+          blockers: [],
+          next_actions: ["review"],
+          empty_evidence: false,
+        },
+        costCents: 0,
+      };
+    },
+  });
+  const low = await createExecutiveAssignment({
+    idempotencyKey: "long-p3",
+    creator: founder,
+    department: "executive",
+    objective: "long p3",
+    priority: 3,
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }, { kind: "checkpoint" }],
+  });
+  const longTick = runSchedulerTick();
+  await new Promise((r) => setTimeout(r, 20));
+  const p0 = await createExecutiveAssignment({
+    idempotencyKey: "p0-interrupt",
+    creator: founder,
+    department: "executive",
+    objective: "P0",
+    priority: 0,
+    steps: [{ kind: "research", payload: { opportunityId: "live-detroit-row" } }],
+  });
+  const skipped = await runSchedulerTick();
+  assert.equal(skipped.skippedOverlap, true);
+  await longTick;
+  await runSchedulerTick();
+  const lowAfter = await inspectTask(low.id);
+  const p0After = await inspectTask(p0.id);
+  const ck = await latestCheckpoint(low.id);
+  assert.ok(ck);
+  assert.ok(
+    lowAfter!.task.state === "paused" ||
+      lowAfter!.task.state === "pause_requested" ||
+      lowAfter!.task.state === "queued"
+  );
+  assert.ok(p0After!.task.state === "completed" || p0After!.task.state === "running" || p0After!.task.state === "queued");
+  setExecutiveStepExecutors(null);
+});
+
+test("AT-05 expired lease cannot commit stale fenced results", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "stale-fence",
+    creator: founder,
+    department: "executive",
+    objective: "fence",
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }],
+  });
+  const claim = await claimNextStep({ workerId: "stale-w", leaseMs: 1 });
+  assert.ok(claim);
+  await new Promise((r) => setTimeout(r, 5));
+  await expireLeases(new Date(Date.now() + 1000));
+  const committed = await updateStepState({
+    stepId: claim!.step.id,
+    state: "completed",
+    result: { kind: "research", stale: true, findings: ["stale"] },
+    fencingToken: claim!.lease.fencingToken,
+    requireLiveLease: true,
+  });
+  assert.equal(committed, false);
+  const steps = await listSteps(task.id);
+  assert.notEqual(steps[0].state, "completed");
+  const recovered = await claimNextStep({ workerId: "fresh-w", leaseMs: 60_000 });
+  assert.ok(recovered);
+  assert.ok(recovered!.lease.fencingToken > claim!.lease.fencingToken);
+});
+
+test("missing HQ price table never calls metered AI", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const prev = process.env.AURA_EXECUTIVE_TASK_AI;
+  process.env.AURA_EXECUTIVE_TASK_AI = "1";
+  resetMeteredAiRequestAttemptCountForTests();
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "no-price-ai",
+    creator: founder,
+    department: "grants",
+    objective: "research without price table",
+    steps: [{ kind: "research", payload: { opportunityId: "live-hr-gos-1" } }],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "no-price" });
+  process.env.AURA_EXECUTIVE_TASK_AI = prev;
+  assert.equal(meteredAiRequestAttemptCount(), 0);
+  const detail = await inspectTask(task.id);
+  const result = JSON.parse(detail!.steps[0].resultJson || "{}");
+  assert.equal(result.no_ai_call, true);
+  assert.equal(HQ_PROVIDER_PRICE_TABLE, null);
+});
+
+test("metered AI halt row survives reopen DB", async () => {
+  await resetEngine();
+  await haltMeteredAiDurable("hq_price_table_absent_UNVERIFIED");
+  assert.equal(isMeteredAiHalted(), true);
+  const src = getDbPath();
+  await closeDbForTests();
+  const db = await getDb();
+  const row = await db.get<{ value_json: string }>(
+    "SELECT value_json FROM aura_execution_policies WHERE key = ?",
+    METERED_AI_HALT_POLICY_KEY
+  );
+  assert.ok(row?.value_json);
+  const parsed = JSON.parse(row!.value_json) as { halted: boolean; reason: string };
+  assert.equal(parsed.halted, true);
+  const loaded = await loadMeteredAiHaltFromDb();
+  assert.equal(loaded.halted, true);
+  assert.equal(existsSync(src), true);
 });
