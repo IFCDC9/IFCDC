@@ -153,7 +153,7 @@ router.post("/", async (req: Request, res: Response) => {
 router.post("/:id/pause", async (req, res) => {
   const actor = founder(req);
   if (!actor) return res.status(403).json({ error: "Founder authentication required" });
-  res.json(await requestPause(String(req.params.id), actor));
+  res.json(await requestPause(String(req.params.id), actor, { reason: "founder" }));
 });
 
 router.post("/:id/resume", async (req, res) => {

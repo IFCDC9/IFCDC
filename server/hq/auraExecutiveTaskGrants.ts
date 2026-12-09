@@ -23,6 +23,8 @@ export type GrantAssessment = {
   matching: string;
   reimbursement: string;
   restrictedPayroll: "restricted" | "unrestricted" | "Unknown";
+  sourceUrl: string;
+  sourceType: string;
   invented: false;
   submission: "not_authorized";
   funderContact: "not_authorized";
@@ -68,6 +70,8 @@ export function assessGrantRow(row: Record<string, unknown>): GrantAssessment {
     matching: unknown(row.matching ?? row.match_requirement),
     reimbursement: unknown(row.reimbursement ?? row.payment_type),
     restrictedPayroll: restrictedVsUnrestrictedPayroll(row),
+    sourceUrl: unknown(row.url),
+    sourceType: unknown(row.source_type),
     invented: false,
     submission: "not_authorized",
     funderContact: "not_authorized",
