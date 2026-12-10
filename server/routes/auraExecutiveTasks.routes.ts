@@ -3,7 +3,7 @@
  */
 import { Router, type Request, type Response } from "express";
 import { hqAuthRequired, requireHQModule } from "../middleware/hqAuth";
-import { isAuthenticatedFounder, isAuraExecutiveTasksEnabled, isExecMailbox } from "../hq/auraExecutiveTaskPolicy";
+import { isAuthenticatedFounder, isAuraExecutiveHourlyEnabled, isAuraExecutiveTasksEnabled, isExecMailbox } from "../hq/auraExecutiveTaskPolicy";
 import { ensureAuraExecutiveTaskTables } from "../hq/auraExecutiveTaskSchema";
 import {
   cancelTask,
@@ -46,6 +46,7 @@ router.get("/status", async (_req, res) => {
   ]);
   res.json({
     enabled: isAuraExecutiveTasksEnabled(),
+    hourlyEnabled: isAuraExecutiveHourlyEnabled(),
     productionReady: false,
     workers,
     budget,
@@ -96,6 +97,7 @@ router.get("/", async (_req, res) => {
   ]);
   res.json({
     enabled: isAuraExecutiveTasksEnabled(),
+    hourlyEnabled: isAuraExecutiveHourlyEnabled(),
     productionReady: false,
     ...snapshot,
     approvals,

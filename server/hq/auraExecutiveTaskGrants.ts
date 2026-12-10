@@ -6,7 +6,7 @@
 import { getDb } from "../db";
 import { createExecutiveAssignment } from "./auraExecutiveTaskEngine";
 import { requestFounderApproval } from "./auraExecutiveTaskApprovals";
-import { isAuraExecutiveTasksEnabled } from "./auraExecutiveTaskPolicy";
+import { isAuraExecutiveHourlyEnabled } from "./auraExecutiveTaskPolicy";
 
 export type GrantClassification = "nj" | "detroit" | "shared" | "unknown";
 
@@ -89,9 +89,13 @@ export async function produceHourlyCycleAssignments(cycleId: string): Promise<{
   created: number;
   assessments: GrantAssessment[];
   skippedDuplicate: boolean;
+  skippedHourlyDisabled: boolean;
 }> {
+  if (!isAuraExecutiveHourlyEnabled()) {
+    return { created: 0, assessments: [], skippedDuplicate: false, skippedHourlyDisabled: true };
+  }
   const key = `cycle:${cycleId}`;
-  if (cycleDedupe.has(key)) return { created: 0, assessments: [], skippedDuplicate: true };
+  if (cycleDedupe.has(key)) return { created: 0, assessments: [], skippedDuplicate: true, skippedHourlyDisabled: false };
   cycleDedupe.add(key);
 
   const creator = { id: "aura-hourly-producer", email: "system-scheduler@ifcdc.org" };
@@ -99,10 +103,11 @@ export async function produceHourlyCycleAssignments(cycleId: string): Promise<{
     idempotencyKey: `hourly-cycle:${cycleId}`,
     creator,
     department: "executive",
-    objective: `Hourly autonomous cycle ${cycleId} produced durable assignments (monitoring/briefing remain on the existing cycle).`,
-    priority: 3,
+    objective: `Hourly cycle ${cycleId}: broad funding discovery (monitoring/briefing remain on the existing autonomous cycle).`,
+    priority: 1,
     kind: "hourly_cycle",
-    steps: [{ kind: "assess", payload: { cycleId } }, { kind: "checkpoint" }],
+    grantQualified: true,
+    steps: [{ kind: "grant_discover", payload: { cycleId } }, { kind: "checkpoint" }],
     requiresFounderApproval: false,
   });
 
@@ -113,8 +118,8 @@ export async function produceHourlyCycleAssignments(cycleId: string): Promise<{
       idempotencyKey: `grant-assess:${assessment.opportunityId}:${cycleId}`,
       creator,
       department: "grants",
-      objective: `Assess grant ${assessment.title} — no submit, no funder contact.`,
-      priority: 2,
+      objective: `Verify and package identified grant ${assessment.title} — no submit, no funder contact.`,
+      priority: 1,
       deadline: assessment.deadline === "Unknown" ? null : assessment.deadline,
       kind: "grant_assess",
       grantQualified: true,
@@ -123,10 +128,11 @@ export async function produceHourlyCycleAssignments(cycleId: string): Promise<{
         { kind: "grant_package", payload: { opportunityId: assessment.opportunityId, submit: false } },
         { kind: "await_approval", payload: { opportunityId: assessment.opportunityId } },
       ],
+      requiresFounderApproval: true,
     });
     created += 1;
   }
-  return { created, assessments, skippedDuplicate: false };
+  return { created, assessments, skippedDuplicate: false, skippedHourlyDisabled: false };
 }
 
 /** Columns that exist on Grant Center `grant_opportunities` after HQ migrations. Never SELECT invented names. */
@@ -250,5 +256,5 @@ export function neverInvent(value: string | null | undefined): string {
 }
 
 export function producerEnabled(): boolean {
-  return isAuraExecutiveTasksEnabled() || process.env.NODE_ENV === "test" || process.env.IFCDC_GRANTS_QA === "1";
+  return isAuraExecutiveHourlyEnabled();
 }

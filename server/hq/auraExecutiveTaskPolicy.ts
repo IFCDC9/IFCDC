@@ -14,14 +14,22 @@ import {
 
 export const EXEC_MAILBOX = "exec@ifcdc.org";
 
-export function isAuraExecutiveTasksEnabled(): boolean {
-  const v = (process.env.AURA_EXECUTIVE_TASKS_ENABLED || "").trim().toLowerCase();
+function envFlagTrue(name: string): boolean {
+  const v = (process.env[name] || "").trim().toLowerCase();
   return v === "1" || v === "true" || v === "yes";
 }
 
+export function isAuraExecutiveTasksEnabled(): boolean {
+  return envFlagTrue("AURA_EXECUTIVE_TASKS_ENABLED");
+}
+
+/** Hourly assignment producer. Unset / empty / anything except 1|true|yes is false. Independent of the worker flag. */
+export function isAuraExecutiveHourlyEnabled(): boolean {
+  return envFlagTrue("AURA_EXECUTIVE_HOURLY_ENABLED");
+}
+
 export function isAuraExecutiveEvidenceRepairEnabled(): boolean {
-  const v = (process.env.AURA_EXECUTIVE_EVIDENCE_REPAIR || "").trim().toLowerCase();
-  return v === "1" || v === "true" || v === "yes";
+  return envFlagTrue("AURA_EXECUTIVE_EVIDENCE_REPAIR");
 }
 
 export function isExecMailbox(email: string | null | undefined): boolean {

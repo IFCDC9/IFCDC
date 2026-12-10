@@ -3,7 +3,7 @@
  * Ticks are mutexed so overlapping ticks cannot exceed maxConcurrent=2.
  * Voice/app close must not cancel server work. Flag default-off.
  */
-import { isAuraExecutiveTasksEnabled } from "./auraExecutiveTaskPolicy";
+import { isAuraExecutiveHourlyEnabled, isAuraExecutiveTasksEnabled } from "./auraExecutiveTaskPolicy";
 import { IDLE_POLL_MS, PILOT_CONCURRENCY, type TaskPriority } from "./auraExecutiveTaskTypes";
 import { recoverExecutiveTasks } from "./auraExecutiveTaskRecovery";
 import { runWorkerTick } from "./auraExecutiveTaskWorker";
@@ -139,6 +139,9 @@ export async function resumePreemptedIfSlotFree(): Promise<number> {
 }
 
 export async function produceFromHourlyCycle(cycleId: string): Promise<void> {
+  if (!isAuraExecutiveHourlyEnabled()) {
+    return;
+  }
   if (!isAuraExecutiveTasksEnabled() && process.env.NODE_ENV !== "test" && process.env.IFCDC_GRANTS_QA !== "1") {
     return;
   }

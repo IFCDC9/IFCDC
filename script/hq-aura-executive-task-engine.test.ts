@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, copyFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { open } from "sqlite";
@@ -14,6 +14,7 @@ process.env.IFCDC_GRANTS_QA = "1";
 process.env.MASTER_OWNER_EMAIL = "service@ifcdc.org";
 process.env.FOUNDER_PHONE = "+15555550100";
 process.env.AURA_EXECUTIVE_TASKS_ENABLED = "";
+process.env.AURA_EXECUTIVE_HOURLY_ENABLED = "";
 process.env.POSTMARK_SERVER_TOKEN = "";
 process.env.TWILIO_ACCOUNT_SID = "";
 process.env.TWILIO_AUTH_TOKEN = "";
@@ -24,6 +25,7 @@ const { ensureAuraExecutiveTaskTables, listAppliedExecutiveMigrations, resetAura
   await import("../server/hq/auraExecutiveTaskSchema");
 const { canTransition } = await import("../server/hq/auraExecutiveTaskTypes");
 const {
+  isAuraExecutiveHourlyEnabled,
   isAuraExecutiveTasksEnabled,
   isAuthenticatedFounder,
   isExecMailbox,
@@ -41,7 +43,7 @@ const {
   requestPause,
   resumeTask,
 } = await import("../server/hq/auraExecutiveTaskEngine");
-const { claimNextStep, expireLeases, listSteps, listEvents, latestCheckpoint, resetAuraExecutiveTaskStoreForTests, updateStepState, workerStatus } =
+const { claimNextStep, expireLeases, listSteps, listEvents, listTasks, latestCheckpoint, resetAuraExecutiveTaskStoreForTests, updateStepState, workerStatus } =
   await import("../server/hq/auraExecutiveTaskStore");
 const { recoverExecutiveTasks, reconcileProviderBeforeRetry, timeoutStopsWaitingOnly } =
   await import("../server/hq/auraExecutiveTaskRecovery");
@@ -55,6 +57,7 @@ const {
   samAutoProbeForbidden,
   restrictedVsUnrestrictedPayroll,
   produceHourlyCycleAssignments,
+  producerEnabled,
   resetGrantProducerDedupeForTests,
   prepareFounderGrantPackage,
   discoverGrantCenterForCommandCenter,
@@ -67,7 +70,7 @@ const {
   PUSH_STATUS,
 } = await import("../server/hq/auraExecutiveTaskNotifications");
 const { reserveBudget, budgetSnapshot } = await import("../server/hq/auraExecutiveTaskBudget");
-const { disconnectDoesNotCancel, iphoneDisconnectDoesNotCancel, runSchedulerTick, resumePreemptedIfSlotFree, resetSchedulerTickStateForTests } =
+const { disconnectDoesNotCancel, iphoneDisconnectDoesNotCancel, produceFromHourlyCycle, runSchedulerTick, resumePreemptedIfSlotFree, resetSchedulerTickStateForTests } =
   await import("../server/hq/auraExecutiveTaskScheduler");
 const { isSchedulerPauseReason } = await import("../server/hq/auraExecutiveTaskEngine");
 const { repairInsufficientCompletedEvidence } = await import("../server/hq/auraExecutiveTaskEvidenceRepair");
@@ -169,10 +172,11 @@ async function seedLiveGrantLikeRows() {
   await addColumnIfMissing("grant_opportunities", "deadline", "TEXT");
   await addColumnIfMissing("grant_opportunities", "url", "TEXT");
   await addColumnIfMissing("grant_opportunities", "geography", "TEXT");
+  await addColumnIfMissing("grant_opportunities", "eligibility", "TEXT");
   const now = new Date().toISOString();
   await db.run(
-    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, url, created_at, updated_at)
-     VALUES ('live-hr-gos-1', 'GOS personnel support', 'Community Foundation', 'New Jersey general operating and payroll', 75000, 'open', '2027-03-01', 'manual', 'unrestricted payroll personnel GOS', 'https://www.grants.gov/search-results-detail/live-hr-gos-1', ?, ?)`,
+    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, url, eligibility, created_at, updated_at)
+     VALUES ('live-hr-gos-1', 'GOS personnel support', 'Community Foundation', 'New Jersey general operating and payroll', 75000, 'open', '2027-03-01', 'manual', 'unrestricted payroll personnel GOS', 'https://www.grants.gov/search-results-detail/live-hr-gos-1', '501(c)(3) nonprofit in New Jersey', ?, ?)`,
     now,
     now
   );
@@ -204,6 +208,8 @@ async function seedLiveGrantLikeRows() {
 
 test("AT-28 flag defaults disabled", () => {
   assert.equal(isAuraExecutiveTasksEnabled(), false);
+  assert.equal(isAuraExecutiveHourlyEnabled(), false);
+  assert.equal(producerEnabled(), false);
   assert.equal(isExecutiveTaskAiEnabled(), false);
 });
 
@@ -888,10 +894,22 @@ test("empty stub research cannot mark the assignment completed", async () => {
 
 test("AT-09b hourly producer dedupes", async () => {
   await resetEngine();
-  const a = await produceHourlyCycleAssignments("cycle-1");
-  const b = await produceHourlyCycleAssignments("cycle-1");
-  assert.ok(a.created >= 1);
-  assert.equal(b.skippedDuplicate, true);
+  const prev = process.env.AURA_EXECUTIVE_HOURLY_ENABLED;
+  process.env.AURA_EXECUTIVE_HOURLY_ENABLED = "true";
+  try {
+    const a = await produceHourlyCycleAssignments("cycle-1");
+    const b = await produceHourlyCycleAssignments("cycle-1");
+    assert.equal(a.skippedHourlyDisabled, false);
+    assert.ok(a.created >= 1);
+    assert.equal(b.skippedDuplicate, true);
+    const tasks = await listTasks({ limit: 50 });
+    assert.ok(tasks.some((t) => t.kind === "hourly_cycle"));
+    const cycle = tasks.find((t) => t.kind === "hourly_cycle");
+    const steps = await listSteps(cycle!.id);
+    assert.equal(steps[0].kind, "grant_discover");
+  } finally {
+    process.env.AURA_EXECUTIVE_HOURLY_ENABLED = prev;
+  }
 });
 
 test("isolated stability suite is not AT-30 certification", async () => {
@@ -1374,6 +1392,205 @@ test("missing HQ price table never calls metered AI", async () => {
   const result = JSON.parse(detail!.steps[0].resultJson || "{}");
   assert.equal(result.no_ai_call, true);
   assert.equal(HQ_PROVIDER_PRICE_TABLE, null);
+});
+
+test("independent hourly flag: worker runs Founder assignments while producer stays off", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const prevTasks = process.env.AURA_EXECUTIVE_TASKS_ENABLED;
+  const prevHourly = process.env.AURA_EXECUTIVE_HOURLY_ENABLED;
+  const prevAi = process.env.AURA_EXECUTIVE_TASK_AI;
+  process.env.AURA_EXECUTIVE_TASKS_ENABLED = "true";
+  process.env.AURA_EXECUTIVE_HOURLY_ENABLED = "";
+  delete process.env.AURA_EXECUTIVE_TASK_AI;
+  resetMeteredAiRequestAttemptCountForTests();
+  try {
+    assert.equal(isAuraExecutiveTasksEnabled(), true);
+    assert.equal(isAuraExecutiveHourlyEnabled(), false);
+    await produceFromHourlyCycle("cycle-independent-off");
+    const produced = await produceHourlyCycleAssignments("cycle-independent-off-direct");
+    assert.equal(produced.created, 0);
+    assert.equal(produced.skippedHourlyDisabled, true);
+    assert.equal((await listTasks({ limit: 50 })).some((t) => t.kind === "hourly_cycle"), false);
+
+    const p0 = await createExecutiveAssignment({
+      idempotencyKey: "founder-p0",
+      creator: founder,
+      department: "grants",
+      objective: "Founder P0 grant verify",
+      priority: 0,
+      grantQualified: true,
+      steps: [{ kind: "grant_verify", payload: { opportunityId: "live-hr-gos-1" } }, { kind: "await_approval" }],
+    });
+    const p1 = await createExecutiveAssignment({
+      idempotencyKey: "founder-p1",
+      creator: founder,
+      department: "grants",
+      objective: "Founder P1 discover",
+      priority: 1,
+      steps: [{ kind: "grant_discover" }],
+    });
+    assert.equal(p0.priority, 0);
+    assert.equal(p1.priority, 1);
+    await runWorkerTick({ maxConcurrent: 2, workerId: "ind-w" });
+    await runWorkerTick({ maxConcurrent: 2, workerId: "ind-w2" });
+    const p0After = await inspectTask(p0.id);
+    const p1After = await inspectTask(p1.id);
+    assert.ok(p0After);
+    assert.notEqual(p0After!.task.state, "queued");
+    assert.ok(p1After!.task.state === "completed" || p1After!.task.state === "running" || p1After!.task.state === "blocked");
+    assert.equal(isExecutiveTaskAiEnabled(), false);
+    assert.equal(meteredAiRequestAttemptCount(), 0);
+  } finally {
+    process.env.AURA_EXECUTIVE_TASKS_ENABLED = prevTasks;
+    process.env.AURA_EXECUTIVE_HOURLY_ENABLED = prevHourly;
+    process.env.AURA_EXECUTIVE_TASK_AI = prevAi;
+  }
+});
+
+test("claimNextStep never auto-resumes awaiting_approval or blocked", async () => {
+  await resetEngine();
+  const waiting = await createExecutiveAssignment({
+    idempotencyKey: "wait-approval",
+    creator: founder,
+    department: "executive",
+    objective: "waiting",
+    steps: [{ kind: "checkpoint" }],
+  });
+  const blocked = await createExecutiveAssignment({
+    idempotencyKey: "blocked-task",
+    creator: founder,
+    department: "executive",
+    objective: "blocked",
+    steps: [{ kind: "checkpoint" }],
+  });
+  await transitionTask({ taskId: waiting.id, to: "awaiting_approval" });
+  await transitionTask({ taskId: blocked.id, to: "blocked" });
+  const claim = await claimNextStep({ workerId: "no-resume", leaseMs: 60_000 });
+  assert.equal(claim, null);
+  await recoverExecutiveTasks();
+  assert.equal((await inspectTask(waiting.id))!.task.state, "awaiting_approval");
+  assert.equal((await inspectTask(blocked.id))!.task.state, "blocked");
+});
+
+test("explicit P0 and P1 priorities persist on create; invalid priority rejected", async () => {
+  await resetEngine();
+  const p0 = await createExecutiveAssignment({
+    idempotencyKey: "prio-p0",
+    creator: founder,
+    department: "executive",
+    objective: "P0",
+    priority: 0,
+    steps: [{ kind: "checkpoint" }],
+  });
+  const p1 = await createExecutiveAssignment({
+    idempotencyKey: "prio-p1",
+    creator: founder,
+    department: "executive",
+    objective: "P1",
+    priority: 1,
+    steps: [{ kind: "checkpoint" }],
+  });
+  assert.equal(p0.priority, 0);
+  assert.equal(p1.priority, 1);
+  await assert.rejects(
+    () =>
+      createExecutiveAssignment({
+        idempotencyKey: "prio-bad",
+        creator: founder,
+        department: "executive",
+        objective: "bad",
+        priority: 9 as never,
+        steps: [{ kind: "checkpoint" }],
+      }),
+    /priority must be explicit/
+  );
+});
+
+test("grant_verify requires source, eligibility, deadline, and allowable personnel", async () => {
+  await resetEngine();
+  await seedLiveGrantLikeRows();
+  const db = await getDb();
+  const now = new Date().toISOString();
+  await db.run(
+    `INSERT OR REPLACE INTO grant_opportunities (id, title, funder, description, amount_max, status, deadline, source_type, allowable_costs, url, eligibility, created_at, updated_at)
+     VALUES ('thin-verify-1', 'Thin NJ grant', 'Unknown Funder', 'New Jersey', 1000, 'open', NULL, 'manual', NULL, NULL, NULL, ?, ?)`,
+    now,
+    now
+  );
+  const thin = await createExecutiveAssignment({
+    idempotencyKey: "verify-thin",
+    creator: founder,
+    department: "grants",
+    objective: "Verify incomplete row",
+    priority: 1,
+    steps: [{ kind: "grant_verify", payload: { opportunityId: "thin-verify-1" } }],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "verify-thin" });
+  const thinDetail = await inspectTask(thin.id);
+  assert.equal(thinDetail!.task.state, "blocked");
+  const thinResult = JSON.parse(thinDetail!.steps[0].resultJson || "{}");
+  assert.match(JSON.stringify(thinResult), /source_evidence|eligibility|deadline|allowable_personnel/);
+
+  const full = await createExecutiveAssignment({
+    idempotencyKey: "verify-full",
+    creator: founder,
+    department: "grants",
+    objective: "Verify complete row",
+    priority: 0,
+    steps: [
+      { kind: "grant_verify", payload: { opportunityId: "live-hr-gos-1" } },
+      { kind: "grant_package", payload: { opportunityId: "live-hr-gos-1", submit: false } },
+      { kind: "await_approval", payload: { opportunityId: "live-hr-gos-1" } },
+    ],
+  });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "verify-full-1" });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "verify-full-2" });
+  await runWorkerTick({ maxConcurrent: 1, workerId: "verify-full-3" });
+  const fullDetail = await inspectTask(full.id);
+  assert.ok(fullDetail);
+  assert.notEqual(fullDetail!.task.state, "queued");
+  const verifyResult = JSON.parse(fullDetail!.steps[0].resultJson || "{}");
+  assert.equal(verifyResult.empty_evidence, false);
+  assert.equal(fullDetail!.task.state === "awaiting_approval" || fullDetail!.steps.some((s) => s.kind === "await_approval"), true);
+});
+
+test("notifications still enqueue with hourly producer off and zero metered AI", async () => {
+  await resetEngine();
+  process.env.AURA_EXECUTIVE_HOURLY_ENABLED = "";
+  delete process.env.AURA_EXECUTIVE_TASK_AI;
+  resetMeteredAiRequestAttemptCountForTests();
+  setExecutiveNotificationSender(async () => ({
+    accepted: true,
+    messageId: "pm-hourly-off",
+    providerResponse: { Status: "Sent", MessageID: "pm-hourly-off" },
+  }));
+  const task = await createExecutiveAssignment({
+    idempotencyKey: "notify-hourly-off",
+    creator: founder,
+    department: "executive",
+    objective: "notify",
+    priority: 1,
+    steps: [{ kind: "checkpoint" }],
+  });
+  const queued = await enqueueFounderNotification({
+    eventId: "hourly-off-outbox",
+    taskId: task.id,
+    channel: "email",
+    body: "Founder assignment update in Command Center.",
+  });
+  assert.ok(queued.id);
+  assert.notEqual(queued.status, "blast");
+  assert.equal(isAuraExecutiveHourlyEnabled(), false);
+  assert.equal(isExecutiveTaskAiEnabled(), false);
+  assert.equal(meteredAiRequestAttemptCount(), 0);
+});
+
+test("render.yaml keeps hourly producer default false", () => {
+  const yaml = readFileSync(new URL("../render.yaml", import.meta.url), "utf8");
+  assert.match(yaml, /AURA_EXECUTIVE_HOURLY_ENABLED/);
+  assert.match(yaml, /AURA_EXECUTIVE_TASKS_ENABLED/);
+  assert.match(yaml, /AURA_EXECUTIVE_TASK_AI/);
 });
 
 test("metered AI halt row survives reopen DB", async () => {

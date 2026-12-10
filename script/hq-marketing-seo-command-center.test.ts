@@ -605,6 +605,7 @@ test("route, flag, env names, and render.yaml stay freeze-safe", () => {
   const renderYaml = readFileSync(fileURLToPath(new URL("../render.yaml", import.meta.url)), "utf8");
   assert.equal(renderYaml.includes("HQ_MARKETING_SEO_ENABLED"), false);
   assert.match(renderYaml, /AURA_EXECUTIVE_TASKS_ENABLED/);
+  assert.match(renderYaml, /AURA_EXECUTIVE_HOURLY_ENABLED/);
   assert.match(renderYaml, /value: "false"/);
   assert.equal(GOOGLE_MARKETING_ENV_NAMES.gscClientSecret, "GOOGLE_SEARCH_CONSOLE_CLIENT_SECRET");
   assert.equal(GOOGLE_API_INVESTIGATION.searchConsole.officialApi, true);

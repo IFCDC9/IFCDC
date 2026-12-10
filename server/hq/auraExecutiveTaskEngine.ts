@@ -49,6 +49,12 @@ export type CreateAssignmentInput = {
   requiresFounderApproval?: boolean;
 };
 
+function normalizeTaskPriority(priority?: TaskPriority | number): TaskPriority {
+  if (priority === undefined || priority === null) return 2;
+  if (priority === 0 || priority === 1 || priority === 2 || priority === 3 || priority === 4) return priority;
+  throw Object.assign(new Error("priority must be explicit 0–4 (P0–P4)"), { code: "invalid_priority" });
+}
+
 export async function createExecutiveAssignment(input: CreateAssignmentInput): Promise<ExecutiveTask> {
   await ensureAuraExecutiveTaskTables();
   if (!input.creator?.id || !input.creator?.email) {
@@ -58,6 +64,7 @@ export async function createExecutiveAssignment(input: CreateAssignmentInput): P
     ? input.steps
     : [{ kind: "research" as StepKind, payload: { objective: input.objective } }, { kind: "checkpoint" as StepKind }];
   for (const step of steps) assertStepKindAllowed(step.kind);
+  const priority = normalizeTaskPriority(input.priority);
   const retryPolicy = { ...DEFAULT_RETRY_POLICY, ...input.retryPolicy };
   const auth = {
     ...DEFAULT_AUTH_POLICY,
@@ -72,7 +79,7 @@ export async function createExecutiveAssignment(input: CreateAssignmentInput): P
     creatorEmail: input.creator.email,
     department: input.department,
     objective: input.objective,
-    priority: input.priority ?? 2,
+    priority,
     deadline: input.deadline ?? null,
     state: initialState,
     retryPolicy,

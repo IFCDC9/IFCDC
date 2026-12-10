@@ -2,6 +2,7 @@
 
 **Status:** Founder review — **not production-ready**. Isolated engineering PR. **Not AURA certified.**  
 **Flag:** `AURA_EXECUTIVE_TASKS_ENABLED` default **false**.  
+**Hourly producer flag:** `AURA_EXECUTIVE_HOURLY_ENABLED` default **false** (unset = false). Independent of the worker.  
 **AI flag:** `AURA_EXECUTIVE_TASK_AI` default **false** — stays off pending Founder.  
 **Do not merge, deploy, enable autoDeploy, or modify live DB / Render credentials from this workstream.**
 
@@ -19,26 +20,31 @@ Genuine execution: a scheduler tick **claims up to two independent assignments**
 - No new `@ifcdc/*` packages, microservices, top-level folders, Redis, extra paid workers, or vector DB.
 - SQLite via existing `IFCDC_DATA_DIR` / `server/config/dataPaths.ts` (Render mount `/opt/render/project/src/data`).
 - Notifications reuse HQ Postmark/Twilio + `@ifcdc/notifications` outbox. Push remains **Unsupported**. No live blast from this engine.
-- Hourly `aura_autonomous_ops` job remains monitoring/briefing; when the flag is on it also **produces** durable assignments (deduped).
+- Hourly `aura_autonomous_ops` job remains monitoring/briefing even when the worker is on.
+- Worker (`AURA_EXECUTIVE_TASKS_ENABLED=true`) executes **Founder-created** assignments only unless `AURA_EXECUTIVE_HOURLY_ENABLED` is also true.
+- `produceFromHourlyCycle` / hourly_cycle producer **must not** create new hourly assignments when `AURA_EXECUTIVE_HOURLY_ENABLED` is false or unset.
+- When hourly is later authorized: producer creates `grant_discover` for broad discovery, then `grant_verify` + `grant_package` + `await_approval` for identified opportunities. Founder approval gates stay required.
 
 ## Exact activation (Founder only — do not perform from this PR)
 
 1. Confirm a current HQ SQLite backup exists and AT-27-style recoverability was checked on an **isolated copy** (not production).
-2. Set Render env `AURA_EXECUTIVE_TASKS_ENABLED=true` (or `1`).
-3. Leave `AURA_EXECUTIVE_TASK_AI=false` (or unset). **Do not enable metered executive AI** until Founder separately authorizes it.
-4. Do **not** raise daily/$60-window budgets, add paid infra, or turn on `autoDeploy`.
-5. Manual **Render restart** of the HQ web service so the scheduler process starts.
-6. Confirm `/hq/aura/executive-tasks` reports `enabled: true` and still `productionReady: false`.
-7. Confirm SAM.gov auto-probe remains off; grant submit and funder contact remain forbidden.
+2. Set Render env `AURA_EXECUTIVE_TASKS_ENABLED=true` (or `1`) to run the worker on Founder-created assignments.
+3. Leave `AURA_EXECUTIVE_HOURLY_ENABLED=false` (or unset) unless Founder separately authorizes the hourly producer.
+4. Leave `AURA_EXECUTIVE_TASK_AI=false` (or unset). **Do not enable metered executive AI** until Founder separately authorizes it.
+5. Do **not** raise daily/$60-window budgets, add paid infra, or turn on `autoDeploy`.
+6. Manual **Render restart** of the HQ web service so the scheduler process starts.
+7. Confirm `/hq/aura/executive-tasks` reports `enabled: true`, `hourlyEnabled: false` unless hourly was authorized, and still `productionReady: false`.
+8. Confirm SAM.gov auto-probe remains off; grant submit and funder contact remain forbidden.
 
 ## Exact rollback / emergency disable
 
 1. Set `AURA_EXECUTIVE_TASKS_ENABLED=false`.
-2. Keep `AURA_EXECUTIVE_TASK_AI=false`.
-3. **Render restart** HQ so the scheduler/worker do not start.
-4. Leave additive tables in place. Do not drop production tables without a Founder backup restore plan.
-5. UI at `/hq/aura/executive-tasks` is safe dark: `enabled: false`, `productionReady: false`.
-6. Emergency disable is the same three steps (flags false + restart). No extra paid workers to tear down.
+2. Keep `AURA_EXECUTIVE_HOURLY_ENABLED=false`.
+3. Keep `AURA_EXECUTIVE_TASK_AI=false`.
+4. **Render restart** HQ so the scheduler/worker do not start.
+5. Leave additive tables in place. Do not drop production tables without a Founder backup restore plan.
+6. UI at `/hq/aura/executive-tasks` is safe dark: `enabled: false`, `hourlyEnabled: false`, `productionReady: false`.
+7. Emergency disable is flags false + restart. No extra paid workers to tear down.
 
 ## States
 
@@ -48,6 +54,8 @@ Genuine execution: a scheduler tick **claims up to two independent assignments**
 
 - `scheduler_preempt` / `pause_requested_by_scheduler`: higher-priority interrupt. Work **auto-resumes** when a slot is free (`maxConcurrent=2`).
 - `founder`: Founder pause. **Does not** auto-resume. Founder resume only.
+
+`claimNextStep` claims **queued / running / retry_scheduled** only. It does **not** auto-resume `awaiting_approval` or `blocked`.
 
 Illegal transitions are rejected. Persist before ACK.
 
