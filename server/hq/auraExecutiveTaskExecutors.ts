@@ -30,6 +30,7 @@ import {
   payloadObject,
   resultLacksRequiredResearchFields,
   scoreHrPayrollGosSupport,
+  verifiedAllowablePersonnelExpenses,
   type InspectableResult,
 } from "./auraExecutiveTaskHqIntel";
 import { costCentsFromProviderUsage, haltMeteredAi, haltMeteredAiDurable, isMeteredAiHalted } from "./auraExecutiveTaskAiMeter";
@@ -206,6 +207,35 @@ async function executeGrantOrResearch(step: TaskStep, kind: string): Promise<{
     const assessment = loaded.assessment!;
     const priorityNotes = hrPayrollGosPriorityNotes(row, assessment);
     const eligibilityUnknown = assessment.eligibility === "Unknown";
+    if (kind === "grant_verify") {
+      const personnel = verifiedAllowablePersonnelExpenses(row, assessment);
+      const missing: string[] = [];
+      if (!assessment.sourceUrl || assessment.sourceUrl === "Unknown") missing.push("source_evidence");
+      if (!assessment.eligibility || assessment.eligibility === "Unknown") missing.push("eligibility");
+      if (!assessment.deadline || assessment.deadline === "Unknown") missing.push("deadline");
+      if (personnel.status === "Unknown") missing.push("allowable_personnel_expenses");
+      if (missing.length) {
+        return {
+          result: blockedResult(kind, "grant_verify_evidence_incomplete", {
+            findings: [`grant_verify requires source evidence, eligibility, deadline, and allowable personnel expenses. Missing: ${missing.join(", ")}.`],
+            evidence: { opportunityId, assessment, personnel, missing, submission: "not_authorized" },
+            briefing_label: briefing.pipelineLabel,
+            source_refs: [
+              {
+                table: "grant_opportunities",
+                id: opportunityId,
+                label: assessment.title,
+                verified: Boolean(assessment.sourceUrl && assessment.sourceUrl !== "Unknown"),
+              },
+            ],
+            blockers: missing,
+          }),
+          costCents: 0,
+          blocked: true,
+          milestone: "evidence_insufficient",
+        };
+      }
+    }
     const findings = [
       `Grant Center row ${opportunityId} loaded from grant_opportunities (${loaded.recordClass}).`,
       `Title: ${assessment.title}. Funder: ${row.funder || "Unknown"}. Deadline: ${assessment.deadline}. Amount on row: ${assessment.amount}.`,

@@ -1019,8 +1019,8 @@ async function executeScheduledJob(
         prepareCadences: true,
         includeFundingAlerts: opts?.catchUp !== true,
       });
-      const { isAuraExecutiveTasksEnabled } = await import("./auraExecutiveTaskPolicy");
-      if (isAuraExecutiveTasksEnabled()) {
+      const { isAuraExecutiveHourlyEnabled, isAuraExecutiveTasksEnabled } = await import("./auraExecutiveTaskPolicy");
+      if (isAuraExecutiveTasksEnabled() && isAuraExecutiveHourlyEnabled()) {
         const { produceFromHourlyCycle } = await import("./auraExecutiveTaskScheduler");
         await produceFromHourlyCycle(cycle.id).catch((err) => {
           console.warn("[aura-exec] hourly producer skipped:", err instanceof Error ? err.message : err);

@@ -410,6 +410,7 @@ export async function listDependencies(taskId: string): Promise<string[]> {
   return (rows as unknown as { depends_on_task_id: string }[]).map((r) => r.depends_on_task_id);
 }
 
+/** Claim only queued/running/retry_scheduled. Never auto-resume awaiting_approval or blocked (11cdc925). */
 export async function claimNextStep(opts: {
   workerId: string;
   leaseMs: number;
@@ -444,6 +445,7 @@ export async function claimNextStep(opts: {
         JOIN aura_executive_tasks t ON t.id = s.task_id
         WHERE s.state IN ('queued', 'retry_scheduled')
           AND t.state IN ('queued', 'running', 'retry_scheduled')
+          AND t.state NOT IN ('awaiting_approval', 'blocked')
           AND (s.next_retry_at IS NULL OR s.next_retry_at <= ?)
           AND NOT EXISTS (SELECT 1 FROM aura_worker_leases l WHERE l.step_id = s.id AND l.expires_at > ?)
         ORDER BY t.priority ASC, t.created_at ASC, s.seq ASC
@@ -455,6 +457,7 @@ export async function claimNextStep(opts: {
           JOIN aura_executive_tasks t ON t.id = s.task_id
           WHERE s.state IN ('queued', 'retry_scheduled')
             AND t.state IN ('queued', 'running', 'retry_scheduled')
+            AND t.state NOT IN ('awaiting_approval', 'blocked')
             AND t.grant_qualified = 1
             AND (s.next_retry_at IS NULL OR s.next_retry_at <= ?)
             AND NOT EXISTS (SELECT 1 FROM aura_worker_leases l WHERE l.step_id = s.id AND l.expires_at > ?)
