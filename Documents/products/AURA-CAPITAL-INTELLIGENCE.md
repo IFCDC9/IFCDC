@@ -4,7 +4,9 @@
 **Authorization:** Founder / KeeKee — isolated **development** only  
 **Date:** 2026-12-11  
 **Status:** DEVELOPMENT — **NOT ready for production**  
-**Live trading:** DISABLED (unconditional hard-block). No brokerage credentials. No merge. No deploy. `autoDeploy` remains **false**. Flags default **off**.
+**Live trading:** DISABLED (unconditional hard-block). No brokerage credentials. No merge. No deploy. `autoDeploy` remains **false**.  
+**Module gate:** `AURA_CAPITAL_ENABLED` defaults **FALSE** (independent of live-trading hard-block). Flags default **off**.  
+**Paper pilot:** **LONG-ONLY** (shorts / reversals rejected).
 
 ---
 
@@ -51,6 +53,10 @@ Webhook ACK is **202** (queued) so TradingView receives a response within the ty
 
 **HMAC is required. A JSON passphrase is not equivalent to HMAC and is insufficient.**
 
+- HMAC is computed over the **original raw HTTP body**, never over `JSON.stringify` of a parsed object
+- Bounded payload: **32 KiB** (`CAPITAL_WEBHOOK_MAX_BYTES`); larger → `413 payload_too_large`
+- Webhook rate limit (default 30 / 60s)
+- Notification **dedupe** on `aura_capital_notify_dedupe`
 - Required header: `X-IFCDC-Capital-Signature: sha256=<hex(HMAC_SHA256(secret, raw_body))>`
 - JSON `passphrase` / `X-IFCDC-Capital-Token` without HMAC → **401** `passphrase_insufficient_hmac_required`
 - Invalid HMAC → **401** `invalid_hmac`
@@ -103,7 +109,8 @@ Rejected unless all match:
 - Strategy name exact
 - Symbol SPY
 - Exchange NYSE / ARCA / NYSEARCA / AMEX / BATS
-- Timeframe 1h
+- Timeframe 1 hour — **only** TradingView/engine values `60`, `1h`, or `60m`. TradingView `interval: "1"` is **1 minute** and is **rejected** (`interval_1_is_one_minute_not_one_hour`). Aliases such as `1hour` / `1` are not accepted.
+- Action **long-only**: `buy` / `enter_long` / `close` / `exit_long`. `sell` / `short` / `enter_short` → `long_only_pilot`
 - Timestamp present, parseable, within `AURA_CAPITAL_MAX_SIGNAL_AGE_MS` (default 6h)
 - Quantity finite and &gt; 0
 - Price from `order_price` / `strategy.order.price` / `price`, else `close` fallback
@@ -124,13 +131,19 @@ Rejected unless all match:
 - Ledger namespace: `AURA_CAPITAL_PAPER`
 - Fund class: `FOUNDER_PERSONAL_PAPER_TRADING`
 - **Never** writes grants, donations, payroll, operating, or nonprofit finance tables
+- **Atomic SQLite transaction** for paper order + position + ledger + signal status. Kill mid-fill rolls back; boot replays `queued` signals with exactly-once ledger (`UNIQUE` on fill `signal_id`)
+- **DB unique constraint** on `order_identity_key` (plus delivery_key / dedupe_key)
+- **LONG-ONLY** first paper pilot: no short covering or reversals. Close flattens the full long `executedQty` and realizes P&amp;L net of transaction costs
 - Fill price = order price ± configurable slippage; minus configurable transaction cost bps
 - Position, notional, daily-trade, and max drawdown limits
 - Emergency shutdown **persisted** in `aura_capital_control`; **recovered on boot** (shutdown stays active until Founder resume-paper)
+- Durable queue: `status=queued` until the fill transaction commits `paper_filled`
 - Paper flag `AURA_CAPITAL_PAPER_TRADING_ENABLED` defaults **off**
+- Module flag `AURA_CAPITAL_ENABLED` defaults **FALSE** and independently gates initialization, webhook ingestion, monitor execution, and notifications (does **not** weaken the live brokerage hard-block)
 
 **Env (names only; no secrets):**
 
+- `AURA_CAPITAL_ENABLED` — default **false**; independent module gate
 - `AURA_CAPITAL_WEBHOOK_SECRET` (required for webhook; ≥32 chars)
 - `AURA_CAPITAL_LIVE_TRADING_ENABLED` — must remain **false**; even if true, execution is hard-blocked
 - `AURA_CAPITAL_PAPER_TRADING_ENABLED` — default **false**
@@ -145,7 +158,11 @@ Rejected unless all match:
 
 ## Performance (paper)
 
-Command Center reports cash, realized P&amp;L, unrealized P&amp;L, equity, and a Sharpe-style ratio of sequential paper fill-price returns. If fewer than two returns exist, `sharpeStatus` is `insufficient_data` (not a production track record).
+Command Center reports cash, realized P&amp;L, unrealized P&amp;L, and equity using **signal-based valuation** (last accepted webhook order/close price). This is **not** a live market quote (`valuationIsLiveMarket: false`).
+
+Sharpe is computed from **sequential paper portfolio equity marks** written in the fill transaction. If fewer than two equity returns exist, `sharpeStatus` is `insufficient_data`. No fake Sharpe is reported.
+
+Personal P&amp;L, positions, and capital alerts are **Founder-only** (email to Founder via `@ifcdc/notifications`). They are **not** written to HQ leadership alerts, which non-Founder leadership can read.
 
 ---
 
@@ -171,7 +188,9 @@ npm run aura:capital-test
 
 Runs `script/aura-capital-intelligence-test.mjs` against a temp `IFCDC_DATA_DIR`. No live network, no secrets committed.
 
-Integrated HQ CI (local, as HQ workflow): `npm run check` then `npm test` (`npm test` = `npm run build`).
+Mandatory GitHub CI step in `.github/workflows/ci.yml`: `npm run aura:capital-test`.
+
+Coverage includes process-kill during simulated fills, queued-signal recovery, concurrent duplicate order identity, emergency shutdown, accounting reconciliation, and `AURA_CAPITAL_ENABLED=false`.
 
 ---
 

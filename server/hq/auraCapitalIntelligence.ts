@@ -1,17 +1,22 @@
 /**
  * AURA Capital Intelligence — paper-trading engine (isolated development).
  *
+ * Module gate: AURA_CAPITAL_ENABLED defaults FALSE and independently gates
+ * initialization, webhook ingestion, monitor execution, and notifications.
+ * It is distinct from the unconditional live brokerage hard-block.
+ *
  * Live brokerage is UNCONDITIONALLY HARD-BLOCKED, even if
  * AURA_CAPITAL_LIVE_TRADING_ENABLED=true. Nonprofit / grant / donation /
  * payroll / operating ledgers are never written. Webhook secrets live in env only.
  *
- * Webhook auth: HMAC (X-IFCDC-Capital-Signature sha256) is required.
- * A JSON passphrase is NOT equivalent to HMAC and is insufficient.
+ * First paper pilot is LONG-ONLY (shorts/reversals rejected).
+ *
+ * Webhook auth: HMAC over the original raw body (X-IFCDC-Capital-Signature sha256).
+ * Parsed JSON must never be re-serialized for HMAC. A JSON passphrase is NOT HMAC.
  */
 import crypto from "crypto";
 import { getDb } from "../db";
 import { logHqAudit } from "./hqAuditLog";
-import { createLeadershipAlert } from "./criticalAlerts";
 import { getFounderEmail } from "./auraFounderTrustEngine";
 import { sendHqNotification } from "../lib/notifications";
 
@@ -28,6 +33,11 @@ export const HMAC_HEADER_NAME = "X-IFCDC-Capital-Signature";
 export const HMAC_SCHEME = "sha256";
 export const PASSPHRASE_EQUIVALENT_TO_HMAC = false;
 export const TRADINGVIEW_NATIVE_SETS_HMAC_HEADERS = false;
+/** TradingView `interval: "1"` is 1 minute, not 1 hour. Only explicit 60 / 1h / 60m map to 1h. */
+export const CAPITAL_ACCEPTED_HOUR_INTERVALS = ["60", "1h", "60m"] as const;
+export const CAPITAL_PAPER_PILOT = "LONG_ONLY" as const;
+export const CAPITAL_WEBHOOK_MAX_BYTES = 32 * 1024;
+export const CAPITAL_NOTIFY_FOUNDER_ONLY = true;
 
 /** Nonprofit / operating namespaces this paper engine must never touch. */
 export const FORBIDDEN_LEDGER_NAMESPACES = [
@@ -103,43 +113,92 @@ export interface IngestResult {
   duplicate?: boolean;
   duplicateKind?: "delivery" | "order" | null;
   blocked?: boolean;
-  paper?: { filled: boolean; reason: string; orderId?: string; fillPrice?: number };
+  paper?: { filled: boolean; reason: string; orderId?: string; fillPrice?: number; executedQty?: number };
   error?: string;
   signalId?: string;
   liveTrading: { enabled: false; hardBlock: true; reason: string };
 }
 
-type CapitalNotify = (evt: { kind: string; title: string; message: string }) => Promise<void>;
+type CapitalNotify = (evt: { kind: string; title: string; message: string; dedupeKey?: string }) => Promise<void>;
 
 let notifyImpl: CapitalNotify = defaultCapitalNotify;
 let paperChain: Promise<void> = Promise.resolve();
 const paperBySignal = new Map<string, Promise<{ filled: boolean; reason: string; orderId?: string; fillPrice?: number }>>();
+let crashHookForTests: string | null = null;
 
 export function setCapitalNotifyForTests(fn: CapitalNotify | null): void {
   notifyImpl = fn || defaultCapitalNotify;
 }
 
-async function defaultCapitalNotify(evt: { kind: string; title: string; message: string }): Promise<void> {
+export function setCapitalCrashHookForTests(hook: string | null): void {
+  crashHookForTests = hook;
+}
+
+function maybeCrash(point: string): void {
+  const hook = crashHookForTests || process.env.AURA_CAPITAL_CRASH_HOOK || "";
+  if (hook !== point) return;
+  if (process.env.AURA_CAPITAL_CRASH_KILL === "1") {
+    process.kill(process.pid, "SIGKILL");
+  }
+  throw new Error(`capital_crash_hook:${point}`);
+}
+
+function isUniqueConstraint(err: unknown): boolean {
+  const e = err as { code?: string; message?: string };
+  const msg = String(e?.message || "");
+  return e?.code === "SQLITE_CONSTRAINT" || /UNIQUE constraint failed/i.test(msg);
+}
+
+/**
+ * AURA_CAPITAL_ENABLED defaults FALSE. Independent of live-trading hard-block
+ * and of existing AURA executive / grant / marketing / backup flags.
+ */
+export function isCapitalModuleEnabled(): boolean {
+  const v = (process.env.AURA_CAPITAL_ENABLED || "false").trim().toLowerCase();
+  return v === "true" || v === "1" || v === "yes";
+}
+
+async function defaultCapitalNotify(evt: {
+  kind: string;
+  title: string;
+  message: string;
+  dedupeKey?: string;
+}): Promise<void> {
+  if (!isCapitalModuleEnabled()) return;
   try {
-    await createLeadershipAlert({
-      alertType: "aura_capital",
-      title: evt.title,
-      message: evt.message,
-      priority: evt.kind === "emergency" || evt.kind === "reject_burst" ? "high" : "normal",
-      sourceModule: CAPITAL_MODULE,
-      path: "/hq/aura-capital",
-    });
+    await ensureAuraCapitalTables();
+    const db = await getDb();
+    const key = String(evt.dedupeKey || `${evt.kind}|${evt.title}`).slice(0, 200);
+    try {
+      await db.run(
+        `INSERT INTO aura_capital_notify_dedupe (dedupe_key, created_at, kind) VALUES (?, ?, ?)`,
+        key,
+        new Date().toISOString(),
+        evt.kind,
+      );
+    } catch (err) {
+      if (isUniqueConstraint(err)) return;
+      throw err;
+    }
   } catch {
     /* never throw into webhook */
   }
   try {
     const to = getFounderEmail();
+    if (!to) return;
     await sendHqNotification({
       to,
       channel: "email",
       subject: evt.title,
-      body: `${evt.message}\n\nLedger: ${CAPITAL_LEDGER_NAMESPACE} (${CAPITAL_FUND_CLASS})\nLive trading: DISABLED\nHQ: /hq/aura-capital\n\n— AURA Capital Intelligence`,
-      metadata: { module: CAPITAL_MODULE, kind: evt.kind, fundClass: CAPITAL_FUND_CLASS },
+      body: `${evt.message}\n\nFOUNDER-ONLY personal paper trading notice. Do not forward to non-Founder leadership.\nLedger: ${CAPITAL_LEDGER_NAMESPACE} (${CAPITAL_FUND_CLASS})\nLive trading: DISABLED\nHQ: /hq/aura-capital\n\n— AURA Capital Intelligence`,
+      metadata: {
+        module: CAPITAL_MODULE,
+        kind: evt.kind,
+        fundClass: CAPITAL_FUND_CLASS,
+        founderOnly: true,
+        personalTrading: true,
+        recipients: "founder_only",
+      },
     });
   } catch {
     /* Founder email may be unset in unit tests */
@@ -276,6 +335,7 @@ function envFloat(name: string, fallback: number): number {
 }
 
 export function isPaperTradingEnabled(): boolean {
+  if (!isCapitalModuleEnabled()) return false;
   const v = (process.env.AURA_CAPITAL_PAPER_TRADING_ENABLED || "false").trim().toLowerCase();
   return v === "true" || v === "1" || v === "yes";
 }
@@ -321,15 +381,22 @@ export function normalizeExchange(raw: unknown): string | null {
 
 export function normalizeInterval(raw: unknown): string | null {
   const s = String(raw || "").trim().toLowerCase().replace(/\s+/g, "");
-  if (["60", "60m", "1h", "1hour", "60min", "1"].includes(s)) return "1h";
+  // TradingView interval "1" is 1 minute. Do not treat it as 1 hour.
+  if (s === "1" || s === "1m" || s === "1min" || s === "1minute") return null;
+  if ((CAPITAL_ACCEPTED_HOUR_INTERVALS as readonly string[]).includes(s)) return "1h";
   return null;
 }
 
 export function normalizeAction(raw: unknown): CapitalAction | null {
   const s = String(raw || "").trim().toLowerCase();
   if (["buy", "long", "enter_long"].includes(s)) return "buy";
-  if (["sell", "short", "enter_short"].includes(s)) return "sell";
-  if (["close", "exit", "flatten", "close_all", "exit_long", "exit_short"].includes(s)) return "close";
+  if (["close", "exit", "flatten", "close_all", "exit_long"].includes(s)) return "close";
+  return null;
+}
+
+export function longOnlyRejectReason(raw: unknown): string | null {
+  const s = String(raw || "").trim().toLowerCase();
+  if (["sell", "short", "enter_short", "exit_short"].includes(s)) return "long_only_pilot";
   return null;
 }
 
@@ -371,9 +438,18 @@ export function parseAndValidateSignal(payload: Record<string, unknown>): { ok: 
   }
   const interval = normalizeInterval(payload.interval || payload.timeframe || payload.tf);
   if (!interval) {
+    const rawIv = String(payload.interval || payload.timeframe || payload.tf || "").trim();
+    if (rawIv === "1" || rawIv.toLowerCase() === "1m") {
+      return { ok: false, error: "interval_1_is_one_minute_not_one_hour" };
+    }
     return { ok: false, error: "timeframe_must_be_1h" };
   }
-  const action = normalizeAction(payload.action || payload.side || payload.order_action);
+  const actionRaw = payload.action || payload.side || payload.order_action;
+  const longOnly = longOnlyRejectReason(actionRaw);
+  if (longOnly) {
+    return { ok: false, error: longOnly };
+  }
+  const action = normalizeAction(actionRaw);
   if (!action) {
     return { ok: false, error: "action_invalid" };
   }
@@ -517,11 +593,36 @@ export async function ensureAuraCapitalTables(): Promise<void> {
       ok INTEGER NOT NULL,
       metadata_json TEXT
     );
+    CREATE TABLE IF NOT EXISTS aura_capital_equity_marks (
+      id TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL,
+      equity REAL NOT NULL,
+      cash REAL NOT NULL,
+      position_qty REAL NOT NULL,
+      signal_id TEXT,
+      ledger_namespace TEXT NOT NULL,
+      fund_class TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS aura_capital_notify_dedupe (
+      dedupe_key TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL,
+      kind TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS aura_capital_rate_limit (
+      bucket TEXT PRIMARY KEY,
+      window_start INTEGER NOT NULL,
+      count INTEGER NOT NULL
+    );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_aura_capital_delivery_key
       ON aura_capital_signals(delivery_key) WHERE delivery_key IS NOT NULL AND delivery_key != '';
-    CREATE INDEX IF NOT EXISTS idx_aura_capital_order_identity ON aura_capital_signals(order_identity_key);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_aura_capital_order_identity_unique
+      ON aura_capital_signals(order_identity_key) WHERE order_identity_key IS NOT NULL AND order_identity_key != '';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_aura_capital_ledger_signal_once
+      ON aura_capital_paper_ledger(signal_id) WHERE signal_id IS NOT NULL AND entry_type = 'paper_fill';
     CREATE INDEX IF NOT EXISTS idx_aura_capital_signals_received ON aura_capital_signals(received_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_aura_capital_signals_status ON aura_capital_signals(status);
     CREATE INDEX IF NOT EXISTS idx_aura_capital_audit_created ON aura_capital_audit(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_aura_capital_equity_created ON aura_capital_equity_marks(created_at ASC);
   `);
   const row = await db.get<{ id: string }>("SELECT id FROM aura_capital_control WHERE id = 'default'");
   if (!row) {
@@ -587,6 +688,8 @@ export async function recoverCapitalEngineOnBoot(): Promise<{
   emergencyShutdown: boolean;
   recovered: true;
   liveTradingEnabled: false;
+  moduleEnabled: boolean;
+  queuedReplayed: number;
 }> {
   await ensureAuraCapitalTables();
   const db = await getDb();
@@ -596,15 +699,75 @@ export async function recoverCapitalEngineOnBoot(): Promise<{
   );
   const shutdown = Boolean(row?.emergency_shutdown);
   await db.run(`UPDATE aura_capital_control SET recovered_at = ?, updated_at = ? WHERE id = 'default'`, now, now);
+
+  let queuedReplayed = 0;
+  if (isCapitalModuleEnabled() && !shutdown) {
+    queuedReplayed = await replayQueuedSignals();
+  }
+
   await capitalAudit(
     "boot_recovery",
     shutdown
       ? `Persisted emergency shutdown recovered: ${row?.shutdown_reason || "no reason"}`
-      : "Paper engine recovered; live brokerage remains hard-blocked",
+      : `Paper engine recovered; queued replayed=${queuedReplayed}; live brokerage remains hard-blocked`,
     true,
-    { emergencyShutdown: shutdown },
+    { emergencyShutdown: shutdown, queuedReplayed, moduleEnabled: isCapitalModuleEnabled() },
   );
-  return { emergencyShutdown: shutdown, recovered: true, liveTradingEnabled: false };
+  return {
+    emergencyShutdown: shutdown,
+    recovered: true,
+    liveTradingEnabled: false,
+    moduleEnabled: isCapitalModuleEnabled(),
+    queuedReplayed,
+  };
+}
+
+async function replayQueuedSignals(): Promise<number> {
+  const db = await getDb();
+  const queued = await db.all<{
+    id: string;
+    action: string;
+    qty: number;
+    price: number;
+    price_source: string;
+    signal_time: string;
+    order_id: string | null;
+    delivery_key: string | null;
+    order_identity_key: string;
+    dedupe_key: string;
+    exchange: string | null;
+  }>(`SELECT id, action, qty, price, price_source, signal_time, order_id, delivery_key, order_identity_key, dedupe_key, exchange
+      FROM aura_capital_signals WHERE status = 'queued' ORDER BY received_at ASC`);
+  const rows = Array.isArray(queued) ? queued : [];
+  let n = 0;
+  for (const row of rows) {
+    const existingFill = await db.get<{ id: string }>(
+      `SELECT id FROM aura_capital_paper_ledger WHERE signal_id = ? AND entry_type = 'paper_fill'`,
+      row.id,
+    );
+    if (existingFill) {
+      await db.run(`UPDATE aura_capital_signals SET status = 'paper_filled', error = NULL WHERE id = ?`, row.id);
+      continue;
+    }
+    const signal: CapitalSignal = {
+      strategy: CAPITAL_STRATEGY,
+      ticker: CAPITAL_SYMBOL,
+      exchange: row.exchange || CAPITAL_EXCHANGE_DEFAULT,
+      interval: CAPITAL_TIMEFRAME,
+      action: row.action as CapitalAction,
+      qty: Number(row.qty),
+      price: Number(row.price),
+      priceSource: row.price_source === "close_fallback" ? "close_fallback" : "order_price",
+      timeIso: row.signal_time,
+      orderId: row.order_id,
+      deliveryKey: row.delivery_key,
+      orderIdentityKey: row.order_identity_key,
+      dedupeKey: row.dedupe_key,
+    };
+    await processQueuedPaper(signal, row.id);
+    n += 1;
+  }
+  return n;
 }
 
 export async function setEmergencyShutdown(opts: {
@@ -636,6 +799,7 @@ export async function setEmergencyShutdown(opts: {
       ? "AURA Capital — EMERGENCY SHUTDOWN"
       : "AURA Capital — paper engine resumed (live still DISABLED)",
     message: opts.reason,
+    dedupeKey: `emergency|${opts.shutdown ? "on" : "off"}|${now}`,
   });
   return { emergencyShutdown: opts.shutdown };
 }
@@ -696,15 +860,37 @@ async function enforceMaxDrawdown(equity: number): Promise<boolean> {
   return false;
 }
 
+async function withCapitalTransaction<T>(fn: (db: Awaited<ReturnType<typeof getDb>>) => Promise<T>): Promise<T> {
+  const db = await getDb();
+  await db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = await fn(db);
+    maybeCrash("before_commit");
+    await db.exec("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      await db.exec("ROLLBACK");
+    } catch {
+      /* already rolled back */
+    }
+    throw err;
+  }
+}
+
 export async function executePaperOrder(signal: CapitalSignal, signalId: string): Promise<{
   filled: boolean;
   reason: string;
   orderId?: string;
   fillPrice?: number;
+  executedQty?: number;
 }> {
   const live = liveTradingStatus();
   if (live.enabled || !LIVE_TRADING_HARD_BLOCK) {
     return { filled: false, reason: "live_trading_refused" };
+  }
+  if (!isCapitalModuleEnabled()) {
+    return { filled: false, reason: "module_disabled" };
   }
   if (!isPaperTradingEnabled()) {
     return { filled: false, reason: "paper_disabled" };
@@ -712,136 +898,191 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
   if (await isEmergencyShutdown()) {
     return { filled: false, reason: "emergency_shutdown" };
   }
+  if (signal.action === "sell") {
+    return { filled: false, reason: "long_only_pilot" };
+  }
+
+  await ensureAuraCapitalTables();
+  const dbPre = await getDb();
+  const priorFill = await dbPre.get<{ id: string }>(
+    `SELECT id FROM aura_capital_paper_ledger WHERE signal_id = ? AND entry_type = 'paper_fill'`,
+    signalId,
+  );
+  if (priorFill) {
+    await dbPre.run(`UPDATE aura_capital_signals SET status = 'paper_filled', error = NULL WHERE id = ?`, signalId);
+    return { filled: true, reason: "paper_fill_idempotent", fillPrice: signal.price };
+  }
 
   const maxQty = envInt("AURA_CAPITAL_MAX_POSITION_QTY", 100);
   const maxNotional = envInt("AURA_CAPITAL_MAX_NOTIONAL", 50_000);
   const maxDaily = envInt("AURA_CAPITAL_MAX_DAILY_TRADES", 10);
-  const adj = applyPaperFillAdjustments(signal.action, signal.price);
-  const notional = signal.qty * adj.fillPrice;
-  if (notional > maxNotional) {
-    return { filled: false, reason: "notional_limit" };
-  }
-  if ((await dailyTradeCount()) >= maxDaily) {
-    return { filled: false, reason: "daily_trade_limit" };
-  }
+  const adj = applyPaperFillAdjustments(signal.action === "close" ? "sell" : signal.action, signal.price);
 
-  await ensureAuraCapitalTables();
-  const db = await getDb();
-  const pos = await db.get<{ qty: number; avg_price: number; realized_pnl: number }>(
-    "SELECT qty, avg_price, realized_pnl FROM aura_capital_paper_positions WHERE ticker = ? AND ledger_namespace = ?",
-    CAPITAL_SYMBOL,
-    CAPITAL_LEDGER_NAMESPACE,
-  );
-  let qty = Number(pos?.qty ?? 0);
-  let avg = Number(pos?.avg_price ?? 0);
-  let realizedPnl = Number(pos?.realized_pnl ?? 0);
-  let cash = await cashBalance();
-  const txCost = adj.cost * signal.qty;
+  try {
+    const result = await withCapitalTransaction(async (db) => {
+      maybeCrash("after_begin");
+      const pos = await db.get<{ qty: number; avg_price: number; realized_pnl: number }>(
+        "SELECT qty, avg_price, realized_pnl FROM aura_capital_paper_positions WHERE ticker = ? AND ledger_namespace = ?",
+        CAPITAL_SYMBOL,
+        CAPITAL_LEDGER_NAMESPACE,
+      );
+      let qty = Number(pos?.qty ?? 0);
+      let avg = Number(pos?.avg_price ?? 0);
+      let realizedPnl = Number(pos?.realized_pnl ?? 0);
+      const cashRow = await db.get<{ cash_after: number }>(
+        `SELECT cash_after FROM aura_capital_paper_ledger
+         WHERE ledger_namespace = ? AND fund_class = ?
+         ORDER BY created_at DESC LIMIT 1`,
+        CAPITAL_LEDGER_NAMESPACE,
+        CAPITAL_FUND_CLASS,
+      );
+      let cash = Number(cashRow?.cash_after ?? 0);
+      const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const dailyRow = await db.get<{ c: number }>(
+        `SELECT COUNT(*) as c FROM aura_capital_paper_orders
+         WHERE created_at >= ? AND status = 'filled' AND ledger_namespace = ?`,
+        since,
+        CAPITAL_LEDGER_NAMESPACE,
+      );
+      if (Number(dailyRow?.c ?? 0) >= maxDaily) {
+        return { filled: false as const, reason: "daily_trade_limit" };
+      }
 
-  const realized: { cashDelta: number; note: string }[] = [];
-  if (signal.action === "buy") {
-    if (qty + signal.qty > maxQty) return { filled: false, reason: "position_limit" };
-    const cost = notional + txCost;
-    if (cash < cost) return { filled: false, reason: "insufficient_paper_cash" };
-    avg = qty + signal.qty === 0 ? 0 : (avg * qty + notional) / (qty + signal.qty);
-    qty += signal.qty;
-    cash -= cost;
-    realized.push({
-      cashDelta: -cost,
-      note: `BUY ${signal.qty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} (order ${signal.price}, ${signal.priceSource}) ns=${CAPITAL_LEDGER_NAMESPACE}`,
+      let executedQty = 0;
+      let cashDelta = 0;
+      let note = "";
+      let txCost = 0;
+      let notional = 0;
+
+      if (signal.action === "buy") {
+        executedQty = signal.qty;
+        notional = executedQty * adj.fillPrice;
+        txCost = adj.cost * executedQty;
+        if (notional > maxNotional) return { filled: false as const, reason: "notional_limit" };
+        if (qty + executedQty > maxQty) return { filled: false as const, reason: "position_limit" };
+        const cost = notional + txCost;
+        if (cash < cost) return { filled: false as const, reason: "insufficient_paper_cash" };
+        avg = (avg * qty + notional) / (qty + executedQty);
+        qty += executedQty;
+        cash -= cost;
+        cashDelta = -cost;
+        note = `BUY ${executedQty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} (order ${signal.price}, ${signal.priceSource}; costs ${txCost}) ns=${CAPITAL_LEDGER_NAMESPACE}`;
+      } else {
+        if (qty <= 0) return { filled: false as const, reason: "flat_already" };
+        executedQty = qty;
+        notional = executedQty * adj.fillPrice;
+        txCost = adj.cost * executedQty;
+        if (notional > maxNotional) return { filled: false as const, reason: "notional_limit" };
+        const proceeds = notional - txCost;
+        realizedPnl += (adj.fillPrice - avg) * executedQty - txCost;
+        cash += proceeds;
+        cashDelta = proceeds;
+        note = `CLOSE LONG ${executedQty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} (costs ${txCost}; realized included) ns=${CAPITAL_LEDGER_NAMESPACE}`;
+        qty = 0;
+        avg = 0;
+      }
+
+      const now = new Date().toISOString();
+      const orderId = crypto.randomUUID();
+      await db.run(
+        `INSERT INTO aura_capital_paper_orders
+          (id, signal_id, created_at, action, qty, price, fill_price, notional, costs, status, reason, ledger_namespace, fund_class)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'filled', 'paper_fill', ?, ?)`,
+        orderId,
+        signalId,
+        now,
+        signal.action,
+        executedQty,
+        signal.price,
+        adj.fillPrice,
+        notional,
+        txCost,
+        CAPITAL_LEDGER_NAMESPACE,
+        CAPITAL_FUND_CLASS,
+      );
+      maybeCrash("after_order_insert");
+      await db.run(
+        `INSERT INTO aura_capital_paper_positions (ticker, qty, avg_price, realized_pnl, updated_at, ledger_namespace, fund_class)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(ticker) DO UPDATE SET
+           qty = excluded.qty,
+           avg_price = excluded.avg_price,
+           realized_pnl = excluded.realized_pnl,
+           updated_at = excluded.updated_at,
+           ledger_namespace = excluded.ledger_namespace,
+           fund_class = excluded.fund_class`,
+        CAPITAL_SYMBOL,
+        qty,
+        avg,
+        realizedPnl,
+        now,
+        CAPITAL_LEDGER_NAMESPACE,
+        CAPITAL_FUND_CLASS,
+      );
+      await db.run(
+        `INSERT INTO aura_capital_paper_ledger
+          (id, created_at, entry_type, amount, cash_after, note, signal_id, ledger_namespace, fund_class)
+         VALUES (?, ?, 'paper_fill', ?, ?, ?, ?, ?, ?)`,
+        crypto.randomUUID(),
+        now,
+        cashDelta,
+        cash,
+        note,
+        signalId,
+        CAPITAL_LEDGER_NAMESPACE,
+        CAPITAL_FUND_CLASS,
+      );
+      const equity = cash + qty * adj.fillPrice;
+      await db.run(
+        `INSERT INTO aura_capital_equity_marks
+          (id, created_at, equity, cash, position_qty, signal_id, ledger_namespace, fund_class)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        crypto.randomUUID(),
+        now,
+        equity,
+        cash,
+        qty,
+        signalId,
+        CAPITAL_LEDGER_NAMESPACE,
+        CAPITAL_FUND_CLASS,
+      );
+      await db.run(
+        `UPDATE aura_capital_signals SET status = ?, error = NULL WHERE id = ?`,
+        "paper_filled",
+        signalId,
+      );
+      maybeCrash("after_ledger");
+      return {
+        filled: true as const,
+        reason: "paper_fill",
+        orderId,
+        fillPrice: adj.fillPrice,
+        executedQty,
+        equity,
+      };
     });
-  } else if (signal.action === "sell") {
-    if (qty <= 0) {
-      if (Math.abs(qty - signal.qty) > maxQty) return { filled: false, reason: "position_limit" };
-      const proceeds = notional - txCost;
-      avg = qty - signal.qty === 0 ? 0 : (avg * Math.abs(qty) + notional) / Math.abs(qty - signal.qty);
-      qty -= signal.qty;
-      cash += proceeds;
-      realized.push({
-        cashDelta: proceeds,
-        note: `SHORT ${signal.qty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} ns=${CAPITAL_LEDGER_NAMESPACE}`,
-      });
-    } else {
-      const closeQty = Math.min(qty, signal.qty);
-      const proceeds = closeQty * adj.fillPrice - adj.cost * closeQty;
-      realizedPnl += (adj.fillPrice - avg) * closeQty;
-      cash += proceeds;
-      qty -= closeQty;
-      if (qty === 0) avg = 0;
-      realized.push({
-        cashDelta: proceeds,
-        note: `SELL ${closeQty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} ns=${CAPITAL_LEDGER_NAMESPACE}`,
-      });
+
+    if (result.filled && result.equity != null) {
+      await enforceMaxDrawdown(result.equity);
     }
-  } else {
-    if (qty === 0) return { filled: false, reason: "flat_already" };
-    const proceeds = qty * adj.fillPrice - adj.cost * Math.abs(qty);
-    realizedPnl += (adj.fillPrice - avg) * qty;
-    cash += proceeds;
-    realized.push({
-      cashDelta: proceeds,
-      note: `CLOSE ${qty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} ns=${CAPITAL_LEDGER_NAMESPACE}`,
-    });
-    qty = 0;
-    avg = 0;
+    if (!result.filled) {
+      const db = await getDb();
+      await db.run(
+        `UPDATE aura_capital_signals SET status = ?, error = ? WHERE id = ?`,
+        `paper_${result.reason}`,
+        result.reason,
+        signalId,
+      );
+    }
+    return result;
+  } catch (err) {
+    if (isUniqueConstraint(err)) {
+      const db = await getDb();
+      await db.run(`UPDATE aura_capital_signals SET status = 'paper_filled', error = NULL WHERE id = ?`, signalId);
+      return { filled: true, reason: "paper_fill_idempotent", fillPrice: adj.fillPrice };
+    }
+    throw err;
   }
-
-  const now = new Date().toISOString();
-  const orderId = crypto.randomUUID();
-  await db.run(
-    `INSERT INTO aura_capital_paper_orders
-      (id, signal_id, created_at, action, qty, price, fill_price, notional, costs, status, reason, ledger_namespace, fund_class)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'filled', 'paper_fill', ?, ?)`,
-    orderId,
-    signalId,
-    now,
-    signal.action,
-    signal.qty,
-    signal.price,
-    adj.fillPrice,
-    notional,
-    txCost,
-    CAPITAL_LEDGER_NAMESPACE,
-    CAPITAL_FUND_CLASS,
-  );
-  await db.run(
-    `INSERT INTO aura_capital_paper_positions (ticker, qty, avg_price, realized_pnl, updated_at, ledger_namespace, fund_class)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(ticker) DO UPDATE SET
-       qty = excluded.qty,
-       avg_price = excluded.avg_price,
-       realized_pnl = excluded.realized_pnl,
-       updated_at = excluded.updated_at,
-       ledger_namespace = excluded.ledger_namespace,
-       fund_class = excluded.fund_class`,
-    CAPITAL_SYMBOL,
-    qty,
-    avg,
-    realizedPnl,
-    now,
-    CAPITAL_LEDGER_NAMESPACE,
-    CAPITAL_FUND_CLASS,
-  );
-  for (const r of realized) {
-    await db.run(
-      `INSERT INTO aura_capital_paper_ledger
-        (id, created_at, entry_type, amount, cash_after, note, signal_id, ledger_namespace, fund_class)
-       VALUES (?, ?, 'paper_fill', ?, ?, ?, ?, ?, ?)`,
-      crypto.randomUUID(),
-      now,
-      r.cashDelta,
-      cash,
-      r.note,
-      signalId,
-      CAPITAL_LEDGER_NAMESPACE,
-      CAPITAL_FUND_CLASS,
-    );
-  }
-
-  const equity = await markToMarketEquity(adj.fillPrice);
-  await enforceMaxDrawdown(equity);
-
-  return { filled: true, reason: "paper_fill", orderId, fillPrice: adj.fillPrice };
 }
 
 function redactPayload(raw: string): string {
@@ -862,13 +1103,6 @@ async function processQueuedPaper(signal: CapitalSignal, signalId: string): Prom
   fillPrice?: number;
 }> {
   const paper = await executePaperOrder(signal, signalId);
-  const db = await getDb();
-  await db.run(
-    `UPDATE aura_capital_signals SET status = ?, error = ? WHERE id = ?`,
-    paper.filled ? "paper_filled" : `paper_${paper.reason}`,
-    paper.filled ? null : paper.reason,
-    signalId,
-  );
   await capitalAudit("signal_ingest", `${signal.action} ${signal.ticker} paper=${paper.reason}`, paper.filled, {
     signalId,
   });
@@ -876,7 +1110,8 @@ async function processQueuedPaper(signal: CapitalSignal, signalId: string): Prom
     await notifyImpl({
       kind: "fill",
       title: `AURA Capital — paper ${signal.action.toUpperCase()} ${signal.ticker}`,
-      message: `Paper fill ${signal.qty} @ ${paper.fillPrice ?? signal.price} (order ${signal.price}, ${signal.priceSource}). Live trading DISABLED. Namespace ${CAPITAL_LEDGER_NAMESPACE}.`,
+      message: `Paper fill executedQty=${paper.executedQty ?? signal.qty} @ ${paper.fillPrice ?? signal.price} (order ${signal.price}, ${signal.priceSource}). Live trading DISABLED. Namespace ${CAPITAL_LEDGER_NAMESPACE}. FOUNDER-ONLY.`,
+      dedupeKey: `fill|${signalId}`,
     });
   }
   return paper;
@@ -890,6 +1125,31 @@ export async function waitForCapitalPaper(signalId?: string): Promise<void> {
   await paperChain;
 }
 
+async function enforceWebhookRateLimit(ip?: string | null): Promise<boolean> {
+  const max = envInt("AURA_CAPITAL_WEBHOOK_RATE_LIMIT", 30);
+  const windowMs = envInt("AURA_CAPITAL_WEBHOOK_RATE_WINDOW_MS", 60_000);
+  const bucket = `ip:${String(ip || "unknown").slice(0, 80)}`;
+  const now = Date.now();
+  await ensureAuraCapitalTables();
+  const db = await getDb();
+  const row = await db.get<{ window_start: number; count: number }>(
+    "SELECT window_start, count FROM aura_capital_rate_limit WHERE bucket = ?",
+    bucket,
+  );
+  if (!row || now - Number(row.window_start) >= windowMs) {
+    await db.run(
+      `INSERT INTO aura_capital_rate_limit (bucket, window_start, count) VALUES (?, ?, 1)
+       ON CONFLICT(bucket) DO UPDATE SET window_start = excluded.window_start, count = 1`,
+      bucket,
+      now,
+    );
+    return true;
+  }
+  if (Number(row.count) >= max) return false;
+  await db.run(`UPDATE aura_capital_rate_limit SET count = count + 1 WHERE bucket = ?`, bucket);
+  return true;
+}
+
 export async function ingestTradingViewWebhook(opts: {
   rawBody: string;
   signatureHeader?: string | null;
@@ -901,7 +1161,24 @@ export async function ingestTradingViewWebhook(opts: {
   const live = liveTradingStatus();
   const liveBlock = { enabled: false as const, hardBlock: true as const, reason: live.reason };
 
-  const auth = verifyWebhookAuth(opts.rawBody, {
+  if (!isCapitalModuleEnabled()) {
+    return { status: 503, accepted: false, error: "module_disabled", liveTrading: liveBlock };
+  }
+
+  const raw = typeof opts.rawBody === "string" ? opts.rawBody : "";
+  if (!raw) {
+    return { status: 400, accepted: false, error: "missing_raw_body", liveTrading: liveBlock };
+  }
+  if (Buffer.byteLength(raw, "utf8") > CAPITAL_WEBHOOK_MAX_BYTES) {
+    return { status: 413, accepted: false, error: "payload_too_large", liveTrading: liveBlock };
+  }
+
+  if (!(await enforceWebhookRateLimit(opts.ip))) {
+    await capitalAudit("webhook_rate_limited", String(opts.ip || "unknown"), false, {});
+    return { status: 429, accepted: false, error: "rate_limited", liveTrading: liveBlock };
+  }
+
+  const auth = verifyWebhookAuth(raw, {
     signature: opts.signatureHeader,
     token: opts.tokenHeader,
     ingressProof: opts.ingressProofHeader,
@@ -914,7 +1191,7 @@ export async function ingestTradingViewWebhook(opts: {
 
   let payload: Record<string, unknown>;
   try {
-    payload = JSON.parse(opts.rawBody) as Record<string, unknown>;
+    payload = JSON.parse(raw) as Record<string, unknown>;
   } catch {
     return { status: 400, accepted: false, error: "invalid_json", liveTrading: liveBlock };
   }
@@ -928,6 +1205,18 @@ export async function ingestTradingViewWebhook(opts: {
   await ensureAuraCapitalTables();
   const db = await getDb();
 
+  const duplicateFromRow = async (
+    kind: "delivery" | "order",
+    id: string,
+  ): Promise<IngestResult> => ({
+    status: 200,
+    accepted: false,
+    duplicate: true,
+    duplicateKind: kind,
+    signalId: id,
+    liveTrading: liveBlock,
+  });
+
   if (parsed.signal.deliveryKey) {
     const dupDelivery = await db.get<{ id: string }>(
       "SELECT id FROM aura_capital_signals WHERE delivery_key = ?",
@@ -935,14 +1224,7 @@ export async function ingestTradingViewWebhook(opts: {
     );
     if (dupDelivery) {
       await capitalAudit("duplicate_delivery", dupDelivery.id, true, { deliveryKey: parsed.signal.deliveryKey });
-      return {
-        status: 200,
-        accepted: false,
-        duplicate: true,
-        duplicateKind: "delivery",
-        signalId: dupDelivery.id,
-        liveTrading: liveBlock,
-      };
+      return duplicateFromRow("delivery", dupDelivery.id);
     }
   }
 
@@ -952,14 +1234,7 @@ export async function ingestTradingViewWebhook(opts: {
   );
   if (dupOrder) {
     await capitalAudit("duplicate_order", dupOrder.id, true, { orderIdentityKey: parsed.signal.orderIdentityKey });
-    return {
-      status: 200,
-      accepted: false,
-      duplicate: true,
-      duplicateKind: "order",
-      signalId: dupOrder.id,
-      liveTrading: liveBlock,
-    };
+    return duplicateFromRow("order", dupOrder.id);
   }
 
   const existing = await db.get<{ id: string }>(
@@ -968,45 +1243,57 @@ export async function ingestTradingViewWebhook(opts: {
   );
   if (existing) {
     await capitalAudit("duplicate_signal", existing.id, true, { dedupeKey: parsed.signal.dedupeKey });
-    return {
-      status: 200,
-      accepted: false,
-      duplicate: true,
-      duplicateKind: "delivery",
-      signalId: existing.id,
-      liveTrading: liveBlock,
-    };
+    return duplicateFromRow("delivery", existing.id);
   }
 
   const signalId = crypto.randomUUID();
   const shutdown = await isEmergencyShutdown();
   const status = shutdown ? "blocked_shutdown" : "queued";
-  await db.run(
-    `INSERT INTO aura_capital_signals
-      (id, received_at, dedupe_key, delivery_key, order_identity_key, strategy, ticker, exchange, interval, action, qty, price, price_source, signal_time,
-       order_id, auth_method, status, error, ledger_namespace, fund_class, payload_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
-    signalId,
-    new Date().toISOString(),
-    parsed.signal.dedupeKey,
-    parsed.signal.deliveryKey,
-    parsed.signal.orderIdentityKey,
-    parsed.signal.strategy,
-    parsed.signal.ticker,
-    parsed.signal.exchange,
-    parsed.signal.interval,
-    parsed.signal.action,
-    parsed.signal.qty,
-    parsed.signal.price,
-    parsed.signal.priceSource,
-    parsed.signal.timeIso,
-    parsed.signal.orderId,
-    auth.method,
-    status,
-    CAPITAL_LEDGER_NAMESPACE,
-    CAPITAL_FUND_CLASS,
-    redactPayload(opts.rawBody),
-  );
+  try {
+    await db.run(
+      `INSERT INTO aura_capital_signals
+        (id, received_at, dedupe_key, delivery_key, order_identity_key, strategy, ticker, exchange, interval, action, qty, price, price_source, signal_time,
+         order_id, auth_method, status, error, ledger_namespace, fund_class, payload_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+      signalId,
+      new Date().toISOString(),
+      parsed.signal.dedupeKey,
+      parsed.signal.deliveryKey,
+      parsed.signal.orderIdentityKey,
+      parsed.signal.strategy,
+      parsed.signal.ticker,
+      parsed.signal.exchange,
+      parsed.signal.interval,
+      parsed.signal.action,
+      parsed.signal.qty,
+      parsed.signal.price,
+      parsed.signal.priceSource,
+      parsed.signal.timeIso,
+      parsed.signal.orderId,
+      auth.method,
+      status,
+      CAPITAL_LEDGER_NAMESPACE,
+      CAPITAL_FUND_CLASS,
+      redactPayload(raw),
+    );
+  } catch (err) {
+    if (isUniqueConstraint(err)) {
+      const winner =
+        (parsed.signal.deliveryKey
+          ? await db.get<{ id: string }>("SELECT id FROM aura_capital_signals WHERE delivery_key = ?", parsed.signal.deliveryKey)
+          : null) ||
+        (await db.get<{ id: string }>(
+          "SELECT id FROM aura_capital_signals WHERE order_identity_key = ?",
+          parsed.signal.orderIdentityKey,
+        )) ||
+        (await db.get<{ id: string }>("SELECT id FROM aura_capital_signals WHERE dedupe_key = ?", parsed.signal.dedupeKey));
+      const kind: "delivery" | "order" = String(err instanceof Error ? err.message : "").includes("order_identity")
+        ? "order"
+        : "delivery";
+      return duplicateFromRow(kind, winner?.id || "unknown");
+    }
+    throw err;
+  }
 
   if (shutdown) {
     await capitalAudit("signal_blocked_shutdown", signalId, true, {});
@@ -1014,6 +1301,7 @@ export async function ingestTradingViewWebhook(opts: {
       kind: "blocked",
       title: "AURA Capital — signal blocked (emergency shutdown)",
       message: `${parsed.signal.action.toUpperCase()} ${parsed.signal.ticker} blocked while emergency shutdown is active.`,
+      dedupeKey: `blocked|${signalId}`,
     });
     return {
       status: 200,
@@ -1086,6 +1374,10 @@ export async function getCapitalAnalytics(): Promise<{
   sharpeStatus: string;
   sharpeSampleSize: number;
   winRateUnknown: boolean;
+  valuationBasis: "last_accepted_signal_price";
+  valuationIsLiveMarket: false;
+  valuationLabel: string;
+  paperPilot: typeof CAPITAL_PAPER_PILOT;
   ledgerNamespace: typeof CAPITAL_LEDGER_NAMESPACE;
   fundClass: typeof CAPITAL_FUND_CLASS;
 }> {
@@ -1113,16 +1405,16 @@ export async function getCapitalAnalytics(): Promise<{
   const lastPrice = last?.price != null ? Number(last.price) : null;
   const unrealized = lastPrice != null ? (lastPrice - avg) * qty : null;
   const equity = lastPrice != null ? cash + qty * lastPrice : cash;
-  const ordersRaw = await db.all<{ fill_price: number; action: string; qty: number }>(
-    `SELECT fill_price, action, qty FROM aura_capital_paper_orders
-     WHERE status = 'filled' AND ledger_namespace = ? ORDER BY created_at ASC`,
+  const marksRaw = await db.all<{ equity: number }>(
+    `SELECT equity FROM aura_capital_equity_marks
+     WHERE ledger_namespace = ? ORDER BY created_at ASC`,
     CAPITAL_LEDGER_NAMESPACE,
   );
-  const orders = Array.isArray(ordersRaw) ? ordersRaw : [];
+  const marks = Array.isArray(marksRaw) ? marksRaw : [];
   const returns: number[] = [];
-  for (let i = 1; i < orders.length; i++) {
-    const prev = Number(orders[i - 1]?.fill_price);
-    const cur = Number(orders[i]?.fill_price);
+  for (let i = 1; i < marks.length; i++) {
+    const prev = Number(marks[i - 1]?.equity);
+    const cur = Number(marks[i]?.equity);
     if (prev > 0) returns.push((cur - prev) / prev);
   }
   const sharpe = sharpeRatio(returns);
@@ -1140,9 +1432,74 @@ export async function getCapitalAnalytics(): Promise<{
     sharpeStatus: sharpe.status,
     sharpeSampleSize: sharpe.sampleSize,
     winRateUnknown: sharpe.status !== "ok",
+    valuationBasis: "last_accepted_signal_price",
+    valuationIsLiveMarket: false,
+    valuationLabel:
+      "Signal-based paper valuation using the last accepted webhook order/close price. Not a live market quote.",
+    paperPilot: CAPITAL_PAPER_PILOT,
     ledgerNamespace: CAPITAL_LEDGER_NAMESPACE,
     fundClass: CAPITAL_FUND_CLASS,
   };
+}
+
+export async function reconcileCapitalAccounting(): Promise<{
+  ok: boolean;
+  issues: string[];
+  cash: number;
+  positionQty: number;
+  fillCount: number;
+  ledgerFillCount: number;
+}> {
+  await ensureAuraCapitalTables();
+  const db = await getDb();
+  const issues: string[] = [];
+  const rows = await db.all<{ amount: number; cash_after: number; entry_type: string }>(
+    `SELECT amount, cash_after, entry_type FROM aura_capital_paper_ledger
+     WHERE ledger_namespace = ? AND fund_class = ? ORDER BY created_at ASC`,
+    CAPITAL_LEDGER_NAMESPACE,
+    CAPITAL_FUND_CLASS,
+  );
+  const ledger = Array.isArray(rows) ? rows : [];
+  let running = 0;
+  for (const row of ledger) {
+    running += Number(row.amount);
+    if (Math.abs(running - Number(row.cash_after)) > 0.0001) {
+      issues.push("ledger_cash_after_mismatch");
+      break;
+    }
+  }
+  const pos = await db.get<{ qty: number }>(
+    "SELECT qty FROM aura_capital_paper_positions WHERE ticker = ? AND ledger_namespace = ?",
+    CAPITAL_SYMBOL,
+    CAPITAL_LEDGER_NAMESPACE,
+  );
+  const qty = Number(pos?.qty ?? 0);
+  if (qty < 0) issues.push("negative_position_not_allowed_long_only");
+  const fillCount = Number(
+    (await db.get<{ c: number }>(
+      "SELECT COUNT(*) as c FROM aura_capital_paper_orders WHERE status = 'filled' AND ledger_namespace = ?",
+      CAPITAL_LEDGER_NAMESPACE,
+    ))?.c ?? 0,
+  );
+  const ledgerFillCount = Number(
+    (await db.get<{ c: number }>(
+      "SELECT COUNT(*) as c FROM aura_capital_paper_ledger WHERE entry_type = 'paper_fill' AND ledger_namespace = ?",
+      CAPITAL_LEDGER_NAMESPACE,
+    ))?.c ?? 0,
+  );
+  if (fillCount !== ledgerFillCount) issues.push("order_ledger_fill_count_mismatch");
+  const queuedWithFill = Number(
+    (
+      await db.get<{ c: number }>(
+        `SELECT COUNT(*) as c FROM aura_capital_signals s
+         JOIN aura_capital_paper_ledger l ON l.signal_id = s.id AND l.entry_type = 'paper_fill'
+         WHERE s.status = 'queued'`,
+      )
+    )?.c ?? 0,
+  );
+  if (queuedWithFill > 0) issues.push("queued_signal_already_has_ledger_effect");
+  const cash = await cashBalance();
+  return { ok: issues.length === 0, issues, cash, positionQty: qty, fillCount, ledgerFillCount };
 }
 
 export async function listCapitalSignals(limit = 50) {
@@ -1230,6 +1587,8 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     module: CAPITAL_MODULE,
     product: "AURA Capital Intelligence — Trading Command Center",
     branding: "ifcdc-black-gold",
+    moduleEnabled: isCapitalModuleEnabled(),
+    paperPilot: CAPITAL_PAPER_PILOT,
     strategy: CAPITAL_STRATEGY,
     symbol: CAPITAL_SYMBOL,
     timeframe: CAPITAL_TIMEFRAME,
@@ -1242,12 +1601,17 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
       hmacRequired: true,
       passphraseEquivalentToHmac: false,
       hmacHeader: HMAC_HEADER_NAME,
+      hmacSignsOriginalRawBody: true,
+      maxPayloadBytes: CAPITAL_WEBHOOK_MAX_BYTES,
+      founderOnlyNotifications: CAPITAL_NOTIFY_FOUNDER_ONLY,
       ingress,
       tradingViewCertificateIngress: tvIngress,
     },
     liveTrading: live,
     paperTrading: {
-      enabled: isPaperTradingEnabled() && !Boolean(control?.emergency_shutdown),
+      enabled: isCapitalModuleEnabled() && isPaperTradingEnabled() && !Boolean(control?.emergency_shutdown),
+      pilot: CAPITAL_PAPER_PILOT,
+      longOnly: true,
       emergencyShutdown: Boolean(control?.emergency_shutdown),
       shutdownReason: control?.shutdown_reason || null,
       shutdownAt: control?.shutdown_at || null,
@@ -1271,6 +1635,8 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
       strategy: CAPITAL_STRATEGY,
       symbol: CAPITAL_SYMBOL,
       timeframe: "1 hour",
+      acceptedIntervals: [...CAPITAL_ACCEPTED_HOUR_INTERVALS],
+      intervalOneRejected: true,
       exchange: CAPITAL_EXCHANGE_DEFAULT,
       twoFactorRequired: true,
       twoFactorVerifiedByHq: false,
@@ -1312,10 +1678,12 @@ export function getCapitalMonitorSnapshot() {
 }
 
 export async function tickCapitalMonitor(): Promise<void> {
+  if (!isCapitalModuleEnabled()) return;
   lastMonitorTick = new Date().toISOString();
   monitorTicks += 1;
   try {
     await ensureAuraCapitalTables();
+    await replayQueuedSignals();
     const db = await getDb();
     const since = new Date(Date.now() - 15 * 60 * 1000).toISOString();
     const rejects = Number(
@@ -1329,6 +1697,7 @@ export async function tickCapitalMonitor(): Promise<void> {
         kind: "reject_burst",
         title: "AURA Capital — webhook auth failures",
         message: `${rejects} failed webhook authentications in the last 15 minutes. Fail-closed HMAC. Live trading remains DISABLED.`,
+        dedupeKey: `reject_burst|${since}`,
       });
     }
   } catch {
@@ -1337,6 +1706,7 @@ export async function tickCapitalMonitor(): Promise<void> {
 }
 
 export function startCapitalSignalMonitor(): void {
+  if (!isCapitalModuleEnabled()) return;
   if (monitorTimer) return;
   const ms = envInt("AURA_CAPITAL_MONITOR_MS", 60_000);
   void recoverCapitalEngineOnBoot().then(() => tickCapitalMonitor());

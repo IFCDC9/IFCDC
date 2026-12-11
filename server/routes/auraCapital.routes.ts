@@ -21,14 +21,11 @@ const router = Router();
 
 type RawReq = Request & { rawBody?: string | Buffer };
 
-function rawBodyOf(req: RawReq): string {
+function rawBodyOf(req: RawReq): string | null {
   if (typeof req.rawBody === "string") return req.rawBody;
   if (Buffer.isBuffer(req.rawBody)) return req.rawBody.toString("utf8");
-  try {
-    return JSON.stringify(req.body ?? {});
-  } catch {
-    return "";
-  }
+  // Never HMAC-sign re-serialized JSON. Original raw body is required.
+  return null;
 }
 
 function requireFounder(req: Request, res: Response): boolean {
@@ -47,8 +44,17 @@ function requireFounder(req: Request, res: Response): boolean {
 /** TradingView / trusted-ingress webhook — HMAC required. ACK within TradingView timeout. */
 router.post("/webhooks/tradingview/capital-engine", async (req: Request, res: Response) => {
   try {
+    const rawBody = rawBodyOf(req as RawReq);
+    if (rawBody == null) {
+      res.status(400).json({
+        ok: false,
+        error: "missing_raw_body",
+        liveTrading: { enabled: false, hardBlock: true },
+      });
+      return;
+    }
     const result = await ingestTradingViewWebhook({
-      rawBody: rawBodyOf(req as RawReq),
+      rawBody,
       signatureHeader: req.header("X-IFCDC-Capital-Signature") || req.header("x-ifcdc-capital-signature"),
       tokenHeader: req.header("X-IFCDC-Capital-Token") || req.header("x-ifcdc-capital-token"),
       ingressProofHeader: req.header("X-IFCDC-Capital-Ingress") || req.header("x-ifcdc-capital-ingress"),

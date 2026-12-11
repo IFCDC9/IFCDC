@@ -187,10 +187,15 @@ export async function initializeHqModules(founder: FounderSeedConfig): Promise<v
 
   setTimeout(() => {
     void import("../hq/auraCapitalIntelligence")
-      .then(({ ensureAuraCapitalTables, startCapitalSignalMonitor }) =>
-        ensureAuraCapitalTables().then(() => startCapitalSignalMonitor()),
-      )
-      .then(() => console.log("AURA Capital Intelligence: in-process paper monitor started (live trading DISABLED)"))
+      .then(({ isCapitalModuleEnabled, ensureAuraCapitalTables, startCapitalSignalMonitor }) => {
+        if (!isCapitalModuleEnabled()) {
+          console.log("AURA Capital Intelligence: AURA_CAPITAL_ENABLED=false — init/monitor skipped (live trading still hard-blocked)");
+          return;
+        }
+        return ensureAuraCapitalTables()
+          .then(() => startCapitalSignalMonitor())
+          .then(() => console.log("AURA Capital Intelligence: in-process paper monitor started (live trading DISABLED)"));
+      })
       .catch((e) => console.warn("AURA Capital monitor skipped:", e?.message));
   }, 80_000);
 

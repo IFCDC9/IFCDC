@@ -12,6 +12,7 @@ import path from "node:path";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aura-capital-"));
 process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+process.env.AURA_CAPITAL_ENABLED = process.env.AURA_CAPITAL_ENABLED || "true";
 process.env.AURA_CAPITAL_WEBHOOK_SECRET = "ifcdc-capital-dev-secret-do-not-use-live-32";
 process.env.AURA_CAPITAL_LIVE_TRADING_ENABLED = "true";
 process.env.AURA_CAPITAL_PAPER_TRADING_ENABLED = "true";
@@ -41,7 +42,11 @@ const {
   waitForCapitalPaper,
   applyPaperFillAdjustments,
   setCapitalNotifyForTests,
+  setCapitalCrashHookForTests,
   stopCapitalSignalMonitor,
+  reconcileCapitalAccounting,
+  isCapitalModuleEnabled,
+  normalizeInterval,
   PASSPHRASE_EQUIVALENT_TO_HMAC,
   TRADINGVIEW_NATIVE_SETS_HMAC_HEADERS,
   CAPITAL_STRATEGY,
@@ -49,9 +54,31 @@ const {
   CAPITAL_FUND_CLASS,
   CAPITAL_WEBHOOK_PATH,
   LIVE_TRADING_HARD_BLOCK,
+  CAPITAL_PAPER_PILOT,
+  CAPITAL_NOTIFY_FOUNDER_ONLY,
+  CAPITAL_WEBHOOK_MAX_BYTES,
 } = await import("../server/hq/auraCapitalIntelligence.ts");
+import { closeDbForTests } from "../server/db.ts";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 setCapitalNotifyForTests(async () => {});
+
+if (process.argv.includes("--crash-child")) {
+  setCapitalCrashHookForTests("after_order_insert");
+  const crashPayload = payload({ order_id: "crash-fill-1" });
+  const crashSigned = signed(crashPayload);
+  try {
+    await ingestTradingViewWebhook({
+      rawBody: crashSigned.raw,
+      signatureHeader: crashSigned.sig,
+      processAsync: false,
+    });
+  } catch (error) {
+    console.error(String(error?.message || error));
+  }
+  process.exit(2);
+}
 
 const SECRET = process.env.AURA_CAPITAL_WEBHOOK_SECRET;
 let fail = 0;
@@ -132,6 +159,22 @@ const badSym = parseAndValidateSignal({ ...p1, ticker: "QQQ" });
 assert(!badSym.ok, "non-SPY rejected");
 const badTf = parseAndValidateSignal({ ...p1, interval: "5" });
 assert(!badTf.ok, "non-1h timeframe rejected");
+const intervalOne = parseAndValidateSignal({ ...p1, interval: "1" });
+assert(
+  !intervalOne.ok && intervalOne.error === "interval_1_is_one_minute_not_one_hour",
+  "TradingView interval 1 is 1 minute and is rejected (not 1 hour)",
+);
+assert(normalizeInterval("1") === null, "normalizeInterval(1) is not 1h");
+assert(normalizeInterval("60") === "1h", "interval 60 is 1 hour");
+assert(normalizeInterval("1h") === "1h", "interval 1h is 1 hour");
+assert(normalizeInterval("60m") === "1h", "interval 60m is 1 hour");
+assert(normalizeInterval("1hour") === null, "1hour alias is not accepted");
+const shortReject = parseAndValidateSignal({ ...p1, action: "sell" });
+assert(!shortReject.ok && shortReject.error === "long_only_pilot", "sell/short rejected in long-only pilot");
+const short2 = parseAndValidateSignal({ ...p1, action: "enter_short" });
+assert(!short2.ok && short2.error === "long_only_pilot", "enter_short rejected in long-only pilot");
+assert(CAPITAL_PAPER_PILOT === "LONG_ONLY", "paper pilot is LONG_ONLY");
+assert(CAPITAL_NOTIFY_FOUNDER_ONLY === true, "notifications are Founder-only");
 const badEx = parseAndValidateSignal({ ...p1, exchange: "BINANCE" });
 assert(!badEx.ok, "disallowed exchange rejected");
 const noTime = parseAndValidateSignal({ ...p1, time: "" });
@@ -205,7 +248,12 @@ assert(snap.segregation.neverMixPayroll === true, "payroll segregated");
 assert(snap.monitor.architecture.includes("in-process"), "in-process monitor documented");
 assert(typeof snap.analytics.realizedPnl === "number", "realized P&L reported");
 assert(snap.analytics.sharpeStatus === "insufficient_data" || snap.analytics.sharpeStatus === "ok" || snap.analytics.sharpeStatus === "insufficient_variance", `sharpe documented (${snap.analytics.sharpeStatus})`);
+assert(snap.analytics.valuationIsLiveMarket === false, "valuation is not live market");
+assert(String(snap.analytics.valuationLabel || "").toLowerCase().includes("signal"), "valuation labeled signal-based");
+assert(snap.paperTrading.longOnly === true && snap.paperPilot === "LONG_ONLY", "command center long-only pilot");
+assert(snap.webhook.hmacSignsOriginalRawBody === true, "HMAC signs original raw body");
 assert(snap.paperTrading.slippageBps === 10 && snap.paperTrading.costBps === 2, "slippage and costs configurable");
+assert(isCapitalModuleEnabled() === true, "module enabled in test host");
 
 const seg = await assertNonprofitSegregation();
 assert(seg.ok, "ledger namespace segregation");
@@ -214,6 +262,94 @@ assert(ledger.every((r) => r.ledgerNamespace === CAPITAL_LEDGER_NAMESPACE && r.f
 
 const hex = hmacSha256Hex(SECRET, s1.raw);
 assert(s1.sig === `sha256=${hex}`, "hmac helper matches header");
+
+const pretty = JSON.stringify(p1, null, 2);
+const prettySig = `sha256=${createHmac("sha256", SECRET).update(pretty, "utf8").digest("hex")}`;
+assert(verifyWebhookAuth(pretty, { signature: prettySig }).ok, "HMAC of original pretty raw body accepted");
+assert(
+  !verifyWebhookAuth(JSON.stringify(JSON.parse(pretty)), { signature: prettySig }).ok,
+  "HMAC fails if JSON is re-serialized",
+);
+
+const tooBig = `${"x".repeat(CAPITAL_WEBHOOK_MAX_BYTES + 8)}`;
+const tooBigIngest = await ingestTradingViewWebhook({
+  rawBody: tooBig,
+  signatureHeader: `sha256=${createHmac("sha256", SECRET).update(tooBig, "utf8").digest("hex")}`,
+});
+assert(tooBigIngest.status === 413 && tooBigIngest.error === "payload_too_large", "bounded webhook payload rejected");
+
+const missingRaw = await ingestTradingViewWebhook({
+  rawBody: "",
+  signatureHeader: s1.sig,
+});
+assert(missingRaw.error === "missing_raw_body", "empty body is missing_raw_body not HMAC of stringify");
+
+const tSame = new Date(Date.now() + 5000).toISOString();
+const concA = payload({ order_id: "concurrent-order", time: tSame, idempotency_key: "conc-a" });
+const concB = payload({ order_id: "concurrent-order", time: tSame, idempotency_key: "conc-b" });
+const sA = signed(concA);
+const sB = signed(concB);
+const [c1, c2] = await Promise.all([
+  ingestTradingViewWebhook({ rawBody: sA.raw, signatureHeader: sA.sig, processAsync: false }),
+  ingestTradingViewWebhook({ rawBody: sB.raw, signatureHeader: sB.sig, processAsync: false }),
+]);
+const acceptedN = [c1, c2].filter((r) => r.accepted).length;
+const dupN = [c1, c2].filter((r) => r.duplicate).length;
+assert(acceptedN === 1 && dupN === 1, `simultaneous duplicate order identity (${acceptedN} accepted, ${dupN} dup)`);
+
+const closeBody = payload({ action: "close", order_id: "close-long-1" });
+const sClose = signed(closeBody);
+const closedPos = await ingestTradingViewWebhook({
+  rawBody: sClose.raw,
+  signatureHeader: sClose.sig,
+  processAsync: false,
+});
+assert(closedPos.accepted && closedPos.paper?.filled, `long close fill (${closedPos.paper?.reason})`);
+assert(closedPos.paper?.executedQty > 0, "close uses executed long qty");
+
+const recon = await reconcileCapitalAccounting();
+assert(recon.ok, `accounting reconciliation (${recon.issues.join(",")})`);
+assert(recon.positionQty >= 0, "long-only position qty never negative");
+
+const recoveredQueue = await recoverCapitalEngineOnBoot();
+assert(recoveredQueue.liveTradingEnabled === false, "recovery never enables live");
+const recon2 = await reconcileCapitalAccounting();
+assert(recon2.ok && recon2.ledgerFillCount === recon2.fillCount, "exactly-once ledger after recovery replay");
+
+process.env.AURA_CAPITAL_ENABLED = "false";
+const flagOff = await ingestTradingViewWebhook({ rawBody: s1.raw, signatureHeader: s1.sig, processAsync: false });
+assert(flagOff.status === 503 && flagOff.error === "module_disabled", "AURA_CAPITAL_ENABLED=false blocks ingest");
+const snapOff = await getCommandCenterSnapshot("https://ifcdc.org");
+assert(snapOff.moduleEnabled === false, "snapshot reflects module flag off");
+process.env.AURA_CAPITAL_ENABLED = "true";
+
+const crashDir = path.join(tmp, "crash-data");
+fs.mkdirSync(crashDir, { recursive: true });
+const childEnv = {
+  ...process.env,
+  IFCDC_DATA_DIR: crashDir,
+  AURA_CAPITAL_ENABLED: "true",
+  AURA_CAPITAL_PAPER_TRADING_ENABLED: "true",
+  AURA_CAPITAL_CRASH_HOOK: "after_order_insert",
+  AURA_CAPITAL_CRASH_KILL: "1",
+};
+const scriptPath = fileURLToPath(import.meta.url);
+const child = spawn(process.execPath, ["./node_modules/tsx/dist/cli.mjs", scriptPath, "--crash-child"], {
+  env: childEnv,
+  cwd: process.cwd(),
+  stdio: "ignore",
+});
+const childCode = await new Promise((resolve) => child.on("close", resolve));
+assert(childCode !== 0, `process kill during simulated fill (exit ${childCode})`);
+await closeDbForTests();
+process.env.IFCDC_DATA_DIR = crashDir;
+const recoveredKill = await recoverCapitalEngineOnBoot();
+assert(recoveredKill.recovered === true, "queued-signal recovery after kill");
+const reconKill = await reconcileCapitalAccounting();
+assert(reconKill.ok, `kill recovery accounting (${reconKill.issues.join(",")})`);
+assert(reconKill.fillCount === reconKill.ledgerFillCount, "exactly-once ledger effects after crash recovery");
+const recoveredKill2 = await recoverCapitalEngineOnBoot();
+assert(recoveredKill2.queuedReplayed === 0, "second recovery does not double-apply ledger");
 
 stopCapitalSignalMonitor();
 

@@ -80,6 +80,11 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
       <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem", alignItems: "center" }}>
         <StatusBadge label="LIVE TRADING OFF" variant="danger" />
         <StatusBadge label="PAPER ONLY" variant="gold" pulse />
+        <StatusBadge label="LONG-ONLY PILOT" variant="muted" />
+        <StatusBadge
+          label={data?.moduleEnabled ? "MODULE ON" : "AURA_CAPITAL_ENABLED=false"}
+          variant={data?.moduleEnabled ? "success" : "warning"}
+        />
         <StatusBadge
           label={data?.paperTrading.emergencyShutdown ? "EMERGENCY SHUTDOWN" : "PAPER ENGINE"}
           variant={data?.paperTrading.emergencyShutdown ? "danger" : "success"}
@@ -105,8 +110,9 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                 icon={CandlestickChart}
               />
               <KpiCard
-                label="Unrealized (paper)"
+                label="Unrealized (signal-based)"
                 value={fmt(data.analytics.unrealized)}
+                meta={data.analytics.valuationLabel || "Not a live market quote"}
                 icon={Activity}
                 variant={(data.analytics.unrealized ?? 0) >= 0 ? "success" : "warning"}
               />

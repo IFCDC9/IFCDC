@@ -350,6 +350,8 @@ export interface AuraCapitalAuditRow {
 export interface AuraCapitalCommandCenter {
   module: string;
   product: string;
+  moduleEnabled?: boolean;
+  paperPilot?: string;
   strategy: string;
   symbol: string;
   timeframe: string;
@@ -415,6 +417,9 @@ export interface AuraCapitalCommandCenter {
     sharpe: number | null;
     sharpeStatus: string;
     sharpeSampleSize: number;
+    valuationBasis?: "last_accepted_signal_price";
+    valuationIsLiveMarket?: false;
+    valuationLabel?: string;
     ledgerNamespace: string;
     fundClass: string;
   };

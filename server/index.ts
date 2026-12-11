@@ -47,6 +47,25 @@ app.use("/api/public/radio", (error: any, _req: express.Request, res: express.Re
 app.use("/api/public/support", express.json({ limit: "100kb" }));
 app.use("/api/public/website", express.json({ limit: "7mb" }));
 app.use(
+  "/api/hq/webhooks/tradingview/capital-engine",
+  express.json({
+    limit: "32kb",
+    verify: (req, _res, buf) => {
+      (req as { rawBody?: string }).rawBody = buf.toString("utf8");
+    },
+  }),
+);
+app.use(
+  "/api/hq/webhooks/tradingview/capital-engine",
+  (error: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (error?.type === "entity.too.large") {
+      res.status(413).json({ error: "payload_too_large", liveTrading: { enabled: false, hardBlock: true } });
+      return;
+    }
+    next(error);
+  },
+);
+app.use(
   express.json({
     limit: process.env.JSON_BODY_LIMIT || "55mb",
     verify: (req, _res, buf) => {
