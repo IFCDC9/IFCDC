@@ -122,9 +122,9 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                 icon={TrendingUp}
               />
               <KpiCard
-                label="Sharpe (paper)"
+                label="Sharpe (fill-based, not MTM)"
                 value={data.analytics.sharpe == null ? "—" : data.analytics.sharpe.toFixed(2)}
-                meta={data.analytics.sharpeStatus}
+                meta={data.analytics.sharpeLabel || data.analytics.sharpeStatus}
                 icon={Activity}
               />
               <KpiCard label="Signals" value={data.analytics.signals} icon={Activity} />
@@ -203,13 +203,14 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                   className="hq-input"
                   value={shutdownReason}
                   onChange={(e) => setShutdownReason(e.target.value)}
+                  disabled={!data.moduleEnabled}
                   style={{ width: "100%", marginBottom: "0.75rem" }}
                 />
                 <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
                   <button
                     type="button"
                     className="hq-btn hq-btn-primary hq-btn-sm"
-                    disabled={shutdown.isPending}
+                    disabled={shutdown.isPending || !data.moduleEnabled}
                     onClick={() => shutdown.mutate()}
                   >
                     <Siren size={14} /> Emergency shutdown
@@ -217,7 +218,7 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                   <button
                     type="button"
                     className="hq-btn hq-btn-ghost hq-btn-sm"
-                    disabled={resume.isPending || !data.paperTrading.emergencyShutdown}
+                    disabled={resume.isPending || !data.moduleEnabled || !data.paperTrading.emergencyShutdown}
                     onClick={() => resume.mutate()}
                   >
                     Resume paper

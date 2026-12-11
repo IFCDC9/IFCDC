@@ -44,9 +44,14 @@ const {
   setCapitalNotifyForTests,
   setCapitalCrashHookForTests,
   stopCapitalSignalMonitor,
+  tickCapitalMonitor,
   reconcileCapitalAccounting,
   isCapitalModuleEnabled,
   normalizeInterval,
+  normalizeAction,
+  closeCapitalDbForTests,
+  getCapitalDbPath,
+  CAPITAL_TERMINAL_REJECT_PREFIX,
   PASSPHRASE_EQUIVALENT_TO_HMAC,
   TRADINGVIEW_NATIVE_SETS_HMAC_HEADERS,
   CAPITAL_STRATEGY,
@@ -59,6 +64,11 @@ const {
   CAPITAL_WEBHOOK_MAX_BYTES,
 } = await import("../server/hq/auraCapitalIntelligence.ts");
 import { closeDbForTests } from "../server/db.ts";
+
+async function closeTestDbs() {
+  await closeCapitalDbForTests();
+  await closeDbForTests();
+}
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -169,10 +179,13 @@ assert(normalizeInterval("60") === "1h", "interval 60 is 1 hour");
 assert(normalizeInterval("1h") === "1h", "interval 1h is 1 hour");
 assert(normalizeInterval("60m") === "1h", "interval 60m is 1 hour");
 assert(normalizeInterval("1hour") === null, "1hour alias is not accepted");
-const shortReject = parseAndValidateSignal({ ...p1, action: "sell" });
-assert(!shortReject.ok && shortReject.error === "long_only_pilot", "sell/short rejected in long-only pilot");
+const tvSell = parseAndValidateSignal({ ...p1, action: "sell" });
+assert(tvSell.ok && tvSell.signal.action === "close", "TV strategy.order.action sell is a long-exit (close), not a short");
+assert(normalizeAction("sell") === "close", "normalizeAction(sell) flattens long");
 const short2 = parseAndValidateSignal({ ...p1, action: "enter_short" });
 assert(!short2.ok && short2.error === "long_only_pilot", "enter_short rejected in long-only pilot");
+const shortPos = parseAndValidateSignal({ ...p1, action: "buy", market_position: "short" });
+assert(!shortPos.ok && shortPos.error === "long_only_pilot", "market_position short rejected");
 assert(CAPITAL_PAPER_PILOT === "LONG_ONLY", "paper pilot is LONG_ONLY");
 assert(CAPITAL_NOTIFY_FOUNDER_ONLY === true, "notifications are Founder-only");
 const badEx = parseAndValidateSignal({ ...p1, exchange: "BINANCE" });
@@ -226,6 +239,11 @@ const pLimit = payload({ contracts: 3, order_id: "limit-1" });
 const sLimit = signed(pLimit);
 const limited = await ingestTradingViewWebhook({ rawBody: sLimit.raw, signatureHeader: sLimit.sig, processAsync: false });
 assert(limited.accepted && limited.paper && limited.paper.filled === false && limited.paper.reason === "position_limit", `position limit (${limited.paper?.reason})`);
+const limitedSignals = await listCapitalSignals(20);
+assert(
+  limitedSignals.some((r) => r.id === limited.signalId && String(r.status).startsWith(CAPITAL_TERMINAL_REJECT_PREFIX)),
+  `position limit is explicit terminal rejected_* (${limitedSignals.find((r) => r.id === limited.signalId)?.status})`,
+);
 
 await setEmergencyShutdown({ shutdown: true, reason: "test halt" });
 const recovered = await recoverCapitalEngineOnBoot();
@@ -250,6 +268,8 @@ assert(typeof snap.analytics.realizedPnl === "number", "realized P&L reported");
 assert(snap.analytics.sharpeStatus === "insufficient_data" || snap.analytics.sharpeStatus === "ok" || snap.analytics.sharpeStatus === "insufficient_variance", `sharpe documented (${snap.analytics.sharpeStatus})`);
 assert(snap.analytics.valuationIsLiveMarket === false, "valuation is not live market");
 assert(String(snap.analytics.valuationLabel || "").toLowerCase().includes("signal"), "valuation labeled signal-based");
+assert(snap.analytics.riskMetricsAreLiveMarkToMarket === false, "Sharpe/risk metrics are not live MTM");
+assert(String(snap.analytics.sharpeLabel || "").toLowerCase().includes("fill-based"), "Sharpe labeled fill-based not MTM");
 assert(snap.paperTrading.longOnly === true && snap.paperPilot === "LONG_ONLY", "command center long-only pilot");
 assert(snap.webhook.hmacSignsOriginalRawBody === true, "HMAC signs original raw body");
 assert(snap.paperTrading.slippageBps === 10 && snap.paperTrading.costBps === 2, "slippage and costs configurable");
@@ -297,15 +317,50 @@ const acceptedN = [c1, c2].filter((r) => r.accepted).length;
 const dupN = [c1, c2].filter((r) => r.duplicate).length;
 assert(acceptedN === 1 && dupN === 1, `simultaneous duplicate order identity (${acceptedN} accepted, ${dupN} dup)`);
 
-const closeBody = payload({ action: "close", order_id: "close-long-1" });
-const sClose = signed(closeBody);
+const tvExit = {
+  strategy: CAPITAL_STRATEGY,
+  ticker: "SPY",
+  exchange: "NYSE",
+  interval: "60",
+  action: "sell",
+  "strategy.order.action": "sell",
+  contracts: 99,
+  "strategy.order.contracts": 99,
+  order_price: 510,
+  "strategy.order.price": 510,
+  close: 509,
+  time: new Date().toISOString(),
+  order_id: "tv-v5-sell-flatten",
+  "strategy.order.id": "tv-v5-sell-flatten",
+  idempotency_key: `tv-exit-${Date.now()}`,
+  market_position: "flat",
+  prev_market_position: "long",
+};
+const sClose = signed(tvExit);
 const closedPos = await ingestTradingViewWebhook({
   rawBody: sClose.raw,
   signatureHeader: sClose.sig,
   processAsync: false,
 });
-assert(closedPos.accepted && closedPos.paper?.filled, `long close fill (${closedPos.paper?.reason})`);
-assert(closedPos.paper?.executedQty > 0, "close uses executed long qty");
+assert(closedPos.accepted && closedPos.paper?.filled, `TV sell flattens existing long (${closedPos.paper?.reason})`);
+assert(closedPos.paper?.executedQty > 0, "TV sell covers/flattens existing long qty only");
+
+const shortWhileFlat = payload({ action: "sell", contracts: 1, order_id: "would-short-1" });
+const sShortFlat = signed(shortWhileFlat);
+const noShort = await ingestTradingViewWebhook({
+  rawBody: sShortFlat.raw,
+  signatureHeader: sShortFlat.sig,
+  processAsync: false,
+});
+assert(
+  noShort.accepted && noShort.paper && noShort.paper.filled === false && noShort.paper.reason === "would_open_short",
+  `sell while flat does not open a short (${noShort.paper?.reason})`,
+);
+const noShortRows = await listCapitalSignals(20);
+assert(
+  noShortRows.some((r) => r.id === noShort.signalId && r.status === `${CAPITAL_TERMINAL_REJECT_PREFIX}would_open_short`),
+  "flat sell reaches terminal rejected_would_open_short",
+);
 
 const recon = await reconcileCapitalAccounting();
 assert(recon.ok, `accounting reconciliation (${recon.issues.join(",")})`);
@@ -321,7 +376,51 @@ const flagOff = await ingestTradingViewWebhook({ rawBody: s1.raw, signatureHeade
 assert(flagOff.status === 503 && flagOff.error === "module_disabled", "AURA_CAPITAL_ENABLED=false blocks ingest");
 const snapOff = await getCommandCenterSnapshot("https://ifcdc.org");
 assert(snapOff.moduleEnabled === false, "snapshot reflects module flag off");
+assert(snapOff.dashboardReadOnly === true, "disabled dashboard is read-only");
 process.env.AURA_CAPITAL_ENABLED = "true";
+
+await closeTestDbs();
+const disabledDir = path.join(tmp, "disabled-dashboard");
+fs.mkdirSync(disabledDir, { recursive: true });
+process.env.IFCDC_DATA_DIR = disabledDir;
+process.env.AURA_CAPITAL_ENABLED = "false";
+const capitalPathBefore = getCapitalDbPath();
+assert(!fs.existsSync(capitalPathBefore), "disabled dashboard starts without capital sqlite");
+const snapDisabled = await getCommandCenterSnapshot("https://ifcdc.org");
+const ledgerDisabled = await listCapitalLedger(10);
+assert(snapDisabled.moduleEnabled === false && snapDisabled.dashboardReadOnly === true, "fresh disabled snapshot is read-only");
+assert(!fs.existsSync(capitalPathBefore), "disabled dashboard did not initialize paper ledger sqlite");
+assert(ledgerDisabled.length === 0, "disabled dashboard did not seed ledger rows");
+process.env.AURA_CAPITAL_ENABLED = "true";
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+
+const rejectShort = payload({ action: "enter_short", order_id: "reject-short-term" });
+const sRejectShort = signed(rejectShort);
+const rejectedIngest = await ingestTradingViewWebhook({
+  rawBody: sRejectShort.raw,
+  signatureHeader: sRejectShort.sig,
+  processAsync: false,
+});
+assert(rejectedIngest.accepted === false && rejectedIngest.error === "long_only_pilot", "enter_short ingest rejected");
+const rejectedRows = await listCapitalSignals(30);
+assert(
+  rejectedRows.some((r) => r.id === rejectedIngest.signalId && String(r.status).startsWith(CAPITAL_TERMINAL_REJECT_PREFIX)),
+  "rejected invalid signal persisted in terminal rejected_* state",
+);
+
+const notifyEvents = [];
+setCapitalNotifyForTests(async (evt) => {
+  notifyEvents.push(evt);
+});
+for (let i = 0; i < 8; i++) {
+  await ingestTradingViewWebhook({ rawBody: s1.raw, signatureHeader: "sha256=" + "ab".repeat(32) });
+}
+await tickCapitalMonitor();
+await tickCapitalMonitor();
+const burst = notifyEvents.filter((e) => e.kind === "reject_burst");
+assert(burst.length === 1, `reject_burst notification deduped across monitor ticks (${burst.length})`);
+setCapitalNotifyForTests(async () => {});
 
 const crashDir = path.join(tmp, "crash-data");
 fs.mkdirSync(crashDir, { recursive: true });
@@ -341,7 +440,7 @@ const child = spawn(process.execPath, ["./node_modules/tsx/dist/cli.mjs", script
 });
 const childCode = await new Promise((resolve) => child.on("close", resolve));
 assert(childCode !== 0, `process kill during simulated fill (exit ${childCode})`);
-await closeDbForTests();
+await closeTestDbs();
 process.env.IFCDC_DATA_DIR = crashDir;
 const recoveredKill = await recoverCapitalEngineOnBoot();
 assert(recoveredKill.recovered === true, "queued-signal recovery after kill");

@@ -110,7 +110,7 @@ Rejected unless all match:
 - Symbol SPY
 - Exchange NYSE / ARCA / NYSEARCA / AMEX / BATS
 - Timeframe 1 hour — **only** TradingView/engine values `60`, `1h`, or `60m`. TradingView `interval: "1"` is **1 minute** and is **rejected** (`interval_1_is_one_minute_not_one_hour`). Aliases such as `1hour` / `1` are not accepted.
-- Action **long-only**: `buy` / `enter_long` / `close` / `exit_long`. `sell` / `short` / `enter_short` → `long_only_pilot`
+- Action **long-only**: `buy` / `enter_long` / `close` / `exit_long`. TradingView `strategy.order.action` **`sell`** flattens an existing long only (cover; never opens or reverses to short). `short` / `enter_short` / `market_position=short` → `long_only_pilot`
 - Timestamp present, parseable, within `AURA_CAPITAL_MAX_SIGNAL_AGE_MS` (default 6h)
 - Quantity finite and &gt; 0
 - Price from `order_price` / `strategy.order.price` / `price`, else `close` fallback
@@ -127,13 +127,14 @@ Rejected unless all match:
 
 ## Paper engine & fund segregation
 
-- Simulated fills only; cash/positions in `aura_capital_*` tables
+- Simulated fills only; cash/positions in `aura_capital_*` tables on an isolated SQLite file (`aura_capital_paper.sqlite`), not mixed into unrelated HQ transactions
+- Webhook fills and boot/monitor recovery share **one** in-process worker/queue path
 - Ledger namespace: `AURA_CAPITAL_PAPER`
 - Fund class: `FOUNDER_PERSONAL_PAPER_TRADING`
 - **Never** writes grants, donations, payroll, operating, or nonprofit finance tables
 - **Atomic SQLite transaction** for paper order + position + ledger + signal status. Kill mid-fill rolls back; boot replays `queued` signals with exactly-once ledger (`UNIQUE` on fill `signal_id`)
 - **DB unique constraint** on `order_identity_key` (plus delivery_key / dedupe_key)
-- **LONG-ONLY** first paper pilot: no short covering or reversals. Close flattens the full long `executedQty` and realizes P&amp;L net of transaction costs
+- **LONG-ONLY** first paper pilot: TV `sell`/`close` covers `min(contracts, long qty)` only. Never negative qty. Realized P&amp;L includes **entry and exit** costs; cash/equity reconcile when flat
 - Fill price = order price ± configurable slippage; minus configurable transaction cost bps
 - Position, notional, daily-trade, and max drawdown limits
 - Emergency shutdown **persisted** in `aura_capital_control`; **recovered on boot** (shutdown stays active until Founder resume-paper)
@@ -160,7 +161,11 @@ Rejected unless all match:
 
 Command Center reports cash, realized P&amp;L, unrealized P&amp;L, and equity using **signal-based valuation** (last accepted webhook order/close price). This is **not** a live market quote (`valuationIsLiveMarket: false`).
 
-Sharpe is computed from **sequential paper portfolio equity marks** written in the fill transaction. If fewer than two equity returns exist, `sharpeStatus` is `insufficient_data`. No fake Sharpe is reported.
+Sharpe and other irregular fill-based risk metrics use **sequential paper fill equity marks** (`riskMetricBasis: fill_based_paper_equity_marks`). They are **not** live mark-to-market (`riskMetricsAreLiveMarkToMarket: false`). If fewer than two equity returns exist, `sharpeStatus` is `insufficient_data`. No fake Sharpe is reported.
+
+When `AURA_CAPITAL_ENABLED=false`, the Command Center is **read-only**: it does not create the capital sqlite file or seed/mutate the paper ledger.
+
+Rejected signals persist in explicit terminal `rejected_*` statuses. Monitor `reject_burst` notifications use a stable window key so dedupe holds across monitor intervals.
 
 Personal P&amp;L, positions, and capital alerts are **Founder-only** (email to Founder via `@ifcdc/notifications`). They are **not** written to HQ leadership alerts, which non-Founder leadership can read.
 

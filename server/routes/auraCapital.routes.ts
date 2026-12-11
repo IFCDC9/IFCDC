@@ -10,6 +10,7 @@ import { resolveIdentityFromHqUser } from "../hq/auraFounderTrustEngine";
 import {
   getCommandCenterSnapshot,
   ingestTradingViewWebhook,
+  isCapitalModuleEnabled,
   listCapitalAudit,
   listCapitalLedger,
   listCapitalSignals,
@@ -111,6 +112,10 @@ router.get("/aura/capital/audit", hqAuthRequired, requireHQModule("executive"), 
 
 router.post("/aura/capital/emergency-shutdown", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
   if (!requireFounder(req, res)) return;
+  if (!isCapitalModuleEnabled()) {
+    res.status(503).json({ error: "module_disabled", dashboardReadOnly: true, liveTrading: { enabled: false, hardBlock: true } });
+    return;
+  }
   const reason = String(req.body?.reason || "Founder emergency shutdown").trim().slice(0, 500);
   const result = await setEmergencyShutdown({
     shutdown: true,
@@ -122,6 +127,10 @@ router.post("/aura/capital/emergency-shutdown", hqAuthRequired, requireHQModule(
 
 router.post("/aura/capital/resume-paper", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
   if (!requireFounder(req, res)) return;
+  if (!isCapitalModuleEnabled()) {
+    res.status(503).json({ error: "module_disabled", dashboardReadOnly: true, liveTrading: { enabled: false, hardBlock: true } });
+    return;
+  }
   const reason = String(req.body?.reason || "Founder resumed paper engine").trim().slice(0, 500);
   const result = await setEmergencyShutdown({
     shutdown: false,

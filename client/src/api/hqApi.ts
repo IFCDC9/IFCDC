@@ -351,6 +351,7 @@ export interface AuraCapitalCommandCenter {
   module: string;
   product: string;
   moduleEnabled?: boolean;
+  dashboardReadOnly?: boolean;
   paperPilot?: string;
   strategy: string;
   symbol: string;
@@ -420,6 +421,9 @@ export interface AuraCapitalCommandCenter {
     valuationBasis?: "last_accepted_signal_price";
     valuationIsLiveMarket?: false;
     valuationLabel?: string;
+    riskMetricBasis?: "fill_based_paper_equity_marks";
+    riskMetricsAreLiveMarkToMarket?: false;
+    sharpeLabel?: string;
     ledgerNamespace: string;
     fundClass: string;
   };

@@ -16,7 +16,7 @@
 | Passphrase ≠ HMAC | PASS — passphrase-only → `passphrase_insufficient_hmac_required` |
 | Trusted ingress HMAC after cert/mTLS | PASS — contract + signer + optional ingress proof header; native TV cannot set HMAC |
 | Signal validation | PASS — strategy, exchange, SPY, 1h via `60`/`1h`/`60m` only; interval `1` rejected as 1 minute |
-| Long-only paper pilot | PASS — shorts/reversals rejected; close uses executed long qty; costs in realized P&amp;L |
+| Long-only paper pilot | PASS — shorts/reversals rejected; TV `strategy.order.action` sell flattens existing long only (no short / no reverse) |
 | Atomic fill transaction | PASS — order/position/ledger/signal-state in one SQLite transaction |
 | Queued recovery / exactly-once | PASS — persist queued; boot replay; unique ledger signal_id |
 | Order identity unique + concurrent | PASS — UNIQUE index; simultaneous duplicate requests |
@@ -27,7 +27,11 @@
 | Emergency shutdown persist + boot recovery | PASS |
 | Paper P&amp;L + Sharpe (or insufficient_data) | PASS — Sharpe from equity marks only; never fabricated |
 | Signal-based valuation labeling | PASS — not represented as live market |
-| AURA_CAPITAL_ENABLED default false | PASS — independent gate for init/webhook/monitor/notifications |
+| Fill-based risk metrics | PASS — Sharpe labeled fill-based paper marks, not live MTM; realized P&amp;L includes entry+exit costs |
+| Isolated capital DB + single worker | PASS — paper ledger sqlite separate from HQ tx; webhook + recovery share one queue |
+| Disabled dashboard read-only | PASS — `AURA_CAPITAL_ENABLED=false` does not init/mutate paper ledger |
+| Rejected terminal states + notify dedupe | PASS — `rejected_*` persisted; reject_burst window key stable across monitor ticks |
+| AURA_CAPITAL_ENABLED default false | PASS — independent gate for init/webhook/monitor/notifications
 | Nonprofit / grants / donations / payroll / operating segregation | PASS — `AURA_CAPITAL_PAPER` / `FOUNDER_PERSONAL_PAPER_TRADING` |
 | Existing executive / Grant Center / marketing / backup flags | UNCHANGED |
 | Founder notifications | PASS — Founder-only email via `@ifcdc/notifications`; **not** HQ leadership alerts; deduped |
