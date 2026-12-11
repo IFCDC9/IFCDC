@@ -185,5 +185,19 @@ export async function initializeHqModules(founder: FounderSeedConfig): Promise<v
     .then(({ scheduleEnterpriseMonitoringWatchdog }) => scheduleEnterpriseMonitoringWatchdog())
     .catch((e) => console.warn("Enterprise monitoring watchdog skipped:", e?.message));
 
+  setTimeout(() => {
+    void import("../hq/auraCapitalIntelligence")
+      .then(({ isCapitalModuleEnabled, ensureAuraCapitalTables, startCapitalSignalMonitor }) => {
+        if (!isCapitalModuleEnabled()) {
+          console.log("AURA Capital Intelligence: AURA_CAPITAL_ENABLED=false — init/monitor skipped (live trading still hard-blocked)");
+          return;
+        }
+        return ensureAuraCapitalTables()
+          .then(() => startCapitalSignalMonitor())
+          .then(() => console.log("AURA Capital Intelligence: in-process paper monitor started (live trading DISABLED)"));
+      })
+      .catch((e) => console.warn("AURA Capital monitor skipped:", e?.message));
+  }, 80_000);
+
   console.log("IFCDC HQ database and modules initialized");
 }

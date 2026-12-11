@@ -58,6 +58,7 @@
     "hq:module-api-verify": "node script/hq-module-api-verify.mjs",
     "hq:mission-control-verify": "node script/mission-control-verify.mjs",
     "hq:phase1-verify": "node script/phase1-production-hardening-verify.mjs",
+    "aura:capital-test": "node ./node_modules/tsx/dist/cli.mjs script/aura-capital-intelligence-test.mjs",
     "comms:readiness": "node script/communications-readiness.mjs",
     "docs:readiness": "node script/documents-readiness.mjs",
     "kb:readiness": "node script/knowledge-base-readiness.mjs",

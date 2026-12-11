@@ -1,0 +1,56 @@
+# AURA Capital Intelligence — isolated development certificate (no secrets)
+
+**Product:** AURA Capital Intelligence — Trading Command Center  
+**Prepared by:** Tessa (engineering)  
+**Authorized by:** Founder / KeeKee (isolated development)  
+**Date:** 2026-12-11  
+
+## Controls verified in code (this branch)
+
+| Control | Result |
+|---------|--------|
+| Live trading default / unconditional hard-block | PASS — `enabled: false` even if `AURA_CAPITAL_LIVE_TRADING_ENABLED=true`; no brokerage adapter |
+| HMAC webhook auth | PASS — `X-IFCDC-Capital-Signature` sha256 required; fail-closed without secret |
+| HMAC original raw body | PASS — never HMAC of re-serialized JSON; missing raw body rejected |
+| Bounded payload + rate limit | PASS — 32 KiB / 413; 429 rate_limited |
+| Passphrase ≠ HMAC | PASS — passphrase-only → `passphrase_insufficient_hmac_required` |
+| Trusted ingress HMAC after cert/mTLS | PASS — contract + signer + optional ingress proof header; native TV cannot set HMAC |
+| Signal validation | PASS — strategy, exchange, SPY, 1h via `60`/`1h`/`60m` only; interval `1` rejected as 1 minute |
+| Long-only paper pilot | PASS — shorts/reversals rejected; TV `strategy.order.action` sell flattens existing long only (no short / no reverse) |
+| Atomic fill transaction | PASS — order/position/ledger/signal-state in one SQLite transaction |
+| Queued recovery / exactly-once | PASS — persist queued; boot replay; unique ledger signal_id |
+| Order identity unique + concurrent | PASS — UNIQUE index; simultaneous duplicate requests |
+| Duplicate delivery vs repeated order | PASS — `idempotency_key` vs `order_id`+time |
+| Fill reporting uses order price | PASS — `strategy.order.price`; close only as fallback |
+| Paper slippage / costs / limits / drawdown | PASS — env-configurable |
+| Fast webhook ACK | PASS — 202 queued, paper async |
+| Emergency shutdown persist + boot recovery | PASS |
+| Paper P&amp;L + Sharpe (or insufficient_data) | PASS — Sharpe from equity marks only; never fabricated |
+| Signal-based valuation labeling | PASS — not represented as live market |
+| Fill-based risk metrics | PASS — Sharpe labeled fill-based paper marks, not live MTM; realized P&amp;L includes entry+exit costs |
+| Isolated capital DB + single worker | PASS — paper ledger sqlite separate from HQ tx; webhook + recovery share one queue |
+| Disabled dashboard read-only | PASS — `AURA_CAPITAL_ENABLED=false` does not init/mutate paper ledger |
+| Rejected terminal states + notify dedupe | PASS — `rejected_*` persisted; reject_burst window key stable across monitor ticks |
+| AURA_CAPITAL_ENABLED default false | PASS — independent gate for init/webhook/monitor/notifications
+| Nonprofit / grants / donations / payroll / operating segregation | PASS — `AURA_CAPITAL_PAPER` / `FOUNDER_PERSONAL_PAPER_TRADING` |
+| Existing executive / Grant Center / marketing / backup flags | UNCHANGED |
+| Founder notifications | PASS — Founder-only email via `@ifcdc/notifications`; **not** HQ leadership alerts; deduped |
+| In-process monitor (not a new microservice) | PASS |
+| Architecture freeze | PASS — HQ-only files |
+| Merge / deploy / autoDeploy / live flags | **NOT authorized** |
+
+## HMAC vs passphrase decision
+
+HMAC required. Passphrase is insufficient and is not treated as HMAC.
+
+## Ingress / certificate evaluation
+
+Native TradingView cannot set HMAC headers. Certificate-based auth is viable through a compatible trusted ingress (reverse proxy / Cloudflare mTLS / custom signer) that HMAC-signs the raw body after cert success. Direct passphrase-only TV webhooks are rejected.
+
+## Secrets
+
+No webhook secrets, brokerage keys, or Founder passwords appear in this report or in git.
+
+## Production
+
+**NOT READY.** Do not merge, deploy, enable TradingView live webhooks, or authorize financial transactions.
