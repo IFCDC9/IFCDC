@@ -1,6 +1,7 @@
 import { enterpriseGlobalSearch, type EnterpriseSearchResult } from "./enterpriseHub";
 
 const MODULE_ROUTES: { keywords: string[]; path: string; label: string }[] = [
+  { keywords: ["trading command center", "capital intelligence", "aura capital", "paper trading", "tradingview"], path: "/hq/aura-capital", label: "AURA Capital Intelligence — Trading Command Center" },
   { keywords: ["executive dashboard", "dashboard", "command center", "home"], path: "/hq", label: "Executive Dashboard" },
   { keywords: ["finance", "financial", "financial center", "ledger", "general ledger", "accounts payable", "accounts receivable", "budget", "invoice", "payroll"], path: "/hq/finance", label: "Financial Center" },
   { keywords: ["grant", "grants", "funder", "compliance deadline", "award"], path: "/hq/grants", label: "Grant Center" },

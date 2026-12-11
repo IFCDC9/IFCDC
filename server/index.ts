@@ -39,7 +39,17 @@ const GRANTS_OPERATOR = {
 
 // Lightweight middleware + health only — bind PORT before heavy route imports (Render stability).
 // Document Center and evidence ingest send base64 PDFs — default 100kb is too small.
-app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || "55mb" }));
+app.use(
+  express.json({
+    limit: process.env.JSON_BODY_LIMIT || "55mb",
+    verify: (req, _res, buf) => {
+      const url = String(req.url || "");
+      if (url.includes("/webhooks/tradingview/")) {
+        (req as { rawBody?: string }).rawBody = buf.toString("utf8");
+      }
+    },
+  }),
+);
 app.use(express.urlencoded({ extended: true, limit: process.env.JSON_BODY_LIMIT || "55mb" }));
 registerHealthRoutes(app);
 
