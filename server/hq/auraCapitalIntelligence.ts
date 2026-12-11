@@ -1552,7 +1552,7 @@ function sharpeRatio(returns: number[]): { sharpe: number | null; status: string
   return { sharpe: mean / std, status: "ok", sampleSize: returns.length };
 }
 
-export async function getCapitalAnalytics(): Promise<{
+type CapitalAnalytics = {
   fills: number;
   signals: number;
   cash: number;
@@ -1575,8 +1575,10 @@ export async function getCapitalAnalytics(): Promise<{
   paperPilot: typeof CAPITAL_PAPER_PILOT;
   ledgerNamespace: typeof CAPITAL_LEDGER_NAMESPACE;
   fundClass: typeof CAPITAL_FUND_CLASS;
-}> {
-  const empty = {
+};
+
+export async function getCapitalAnalytics(): Promise<CapitalAnalytics> {
+  const empty: CapitalAnalytics = {
     fills: 0,
     signals: 0,
     cash: 0,
