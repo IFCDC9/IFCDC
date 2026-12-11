@@ -272,6 +272,7 @@ export const ROUTE_PERMISSIONS: Record<string, Permission> = {
   "/hq/communications": "hq.notifications",
   "/hq/aura": "hq.aura",
   "/hq/aura-music": "hq.aura",
+  "/hq/aura-capital": "hq.executive",
   "/hq/aura-dj": "hq.aura",
   "/hq/aura-serato": "hq.aura",
   "/hq/executive-brain": "hq.aura",

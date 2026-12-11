@@ -315,6 +315,117 @@ export interface AuraMemoryTurn {
   createdAt: string;
 }
 
+export interface AuraCapitalSignalRow {
+  id: string;
+  receivedAt: string;
+  ticker: string;
+  interval: string;
+  action: string;
+  qty: number;
+  price: number;
+  status: string;
+  error: string | null;
+  authMethod: string;
+}
+
+export interface AuraCapitalLedgerRow {
+  id: string;
+  createdAt: string;
+  entryType: string;
+  amount: number;
+  cashAfter: number;
+  note: string | null;
+  ledgerNamespace: string;
+  fundClass: string;
+}
+
+export interface AuraCapitalAuditRow {
+  id: string;
+  createdAt: string;
+  action: string;
+  detail: string | null;
+  ok: number;
+}
+
+export interface AuraCapitalCommandCenter {
+  module: string;
+  product: string;
+  strategy: string;
+  symbol: string;
+  timeframe: string;
+  webhook: {
+    proposedUrl: string;
+    path: string;
+    secretConfigured: boolean;
+    failClosed: boolean;
+    liveEnabled: boolean;
+  };
+  liveTrading: {
+    envFlag: boolean;
+    brokerageConfigured: boolean;
+    enabled: boolean;
+    hardBlock: boolean;
+    reason: string;
+  };
+  paperTrading: {
+    enabled: boolean;
+    emergencyShutdown: boolean;
+    shutdownReason: string | null;
+    shutdownAt: string | null;
+    startingCash: number;
+  };
+  segregation: {
+    ledgerNamespace: string;
+    fundClass: string;
+    mixesNonprofitFunds: boolean;
+    neverMixGrantsOperatingDonations: boolean;
+  };
+  tradingView: {
+    strategy: string;
+    symbol: string;
+    timeframe: string;
+    twoFactorRequired: boolean;
+    twoFactorVerifiedByHq: boolean;
+    twoFactorStatus: string;
+    webhookUrlFieldUnlocked: string;
+    appAndEmailNotificationsEnabled: string;
+  };
+  monitor: {
+    running: boolean;
+    lastTickAt: string | null;
+    ticks: number;
+    process: string;
+    independentCloud: string;
+    lastSignalAt: string | null;
+    lastSignalAgeMs: number | null;
+    lastSignalStatus: string | null;
+    stale: boolean;
+    architecture: string;
+  };
+  analytics: {
+    fills: number;
+    signals: number;
+    cash: number;
+    positionQty: number;
+    avgPrice: number;
+    realizedPnl: number;
+    unrealized: number | null;
+    lastPrice: number | null;
+    equity: number | null;
+    sharpe: number | null;
+    sharpeStatus: string;
+    sharpeSampleSize: number;
+    ledgerNamespace: string;
+    fundClass: string;
+  };
+  deployment: {
+    readyForProduction: boolean;
+    merge: boolean;
+    autoDeploy: boolean;
+    liveBrokerage: boolean;
+  };
+}
+
 import { hqApiFetch } from "./hqApiFetch";
 import { EXECUTIVE_OVERVIEW_FETCH_TIMEOUT_MS } from "../data/founderDashboardDefaults";
 import { getOrCreateFounderDeviceId } from "../lib/founderTrustedDevice";
@@ -1300,4 +1411,36 @@ export const hqApi = {
       headers: { "Content-Type": "application/json" },
       body: "{}",
     }),
+  auraCapitalCommandCenter: () => hqFetch<AuraCapitalCommandCenter>("/aura/capital/command-center"),
+  auraCapitalSignals: (limit = 50) =>
+    hqFetch<{ signals: AuraCapitalSignalRow[]; liveTrading: { enabled: boolean } }>(
+      `/aura/capital/signals?limit=${limit}`,
+    ),
+  auraCapitalLedger: (limit = 50) =>
+    hqFetch<{
+      ledger: AuraCapitalLedgerRow[];
+      liveTrading: { enabled: boolean };
+    }>(`/aura/capital/ledger?limit=${limit}`),
+  auraCapitalAudit: (limit = 50) =>
+    hqFetch<{ audit: AuraCapitalAuditRow[]; liveTrading: { enabled: boolean } }>(
+      `/aura/capital/audit?limit=${limit}`,
+    ),
+  auraCapitalEmergencyShutdown: (reason: string) =>
+    hqFetch<{ ok: boolean; emergencyShutdown: boolean; liveTrading: { enabled: boolean } }>(
+      "/aura/capital/emergency-shutdown",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason }),
+      },
+    ),
+  auraCapitalResumePaper: (reason: string) =>
+    hqFetch<{ ok: boolean; emergencyShutdown: boolean; note?: string }>(
+      "/aura/capital/resume-paper",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason }),
+      },
+    ),
 };

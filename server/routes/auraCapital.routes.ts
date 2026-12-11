@@ -1,0 +1,133 @@
+/**
+ * AURA Capital Intelligence routes.
+ * Webhook requires HMAC (X-IFCDC-Capital-Signature sha256). JSON passphrase is not HMAC.
+ * Command Center APIs are Founder-only.
+ */
+import { Router } from "express";
+import type { Request, Response } from "express";
+import { hqAuthRequired, requireHQModule } from "../middleware/hqAuth";
+import { resolveIdentityFromHqUser } from "../hq/auraFounderTrustEngine";
+import {
+  getCommandCenterSnapshot,
+  ingestTradingViewWebhook,
+  listCapitalAudit,
+  listCapitalLedger,
+  listCapitalSignals,
+  setEmergencyShutdown,
+  CAPITAL_WEBHOOK_PATH,
+} from "../hq/auraCapitalIntelligence";
+
+const router = Router();
+
+type RawReq = Request & { rawBody?: string | Buffer };
+
+function rawBodyOf(req: RawReq): string {
+  if (typeof req.rawBody === "string") return req.rawBody;
+  if (Buffer.isBuffer(req.rawBody)) return req.rawBody.toString("utf8");
+  try {
+    return JSON.stringify(req.body ?? {});
+  } catch {
+    return "";
+  }
+}
+
+function requireFounder(req: Request, res: Response): boolean {
+  const identity = resolveIdentityFromHqUser({
+    user: req.hqUser,
+    channel: "hq_web",
+    sessionKey: req.hqUser?.email || req.hqUser?.id || "hq",
+  });
+  if (!identity.founderMode && !identity.isFounder) {
+    res.status(403).json({ error: "AURA Capital Intelligence requires Founder access." });
+    return false;
+  }
+  return true;
+}
+
+/** TradingView / trusted-ingress webhook — HMAC required. ACK within TradingView timeout. */
+router.post("/webhooks/tradingview/capital-engine", async (req: Request, res: Response) => {
+  try {
+    const result = await ingestTradingViewWebhook({
+      rawBody: rawBodyOf(req as RawReq),
+      signatureHeader: req.header("X-IFCDC-Capital-Signature") || req.header("x-ifcdc-capital-signature"),
+      tokenHeader: req.header("X-IFCDC-Capital-Token") || req.header("x-ifcdc-capital-token"),
+      ingressProofHeader: req.header("X-IFCDC-Capital-Ingress") || req.header("x-ifcdc-capital-ingress"),
+      ip: req.ip,
+      processAsync: true,
+    });
+    res.status(result.status).json({
+      ok: result.accepted,
+      queued: Boolean(result.queued),
+      duplicate: Boolean(result.duplicate),
+      duplicateKind: result.duplicateKind || null,
+      blocked: Boolean(result.blocked),
+      error: result.error || null,
+      signalId: result.signalId || null,
+      paper: result.paper || null,
+      liveTrading: result.liveTrading,
+      webhook: CAPITAL_WEBHOOK_PATH,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "webhook_failed";
+    console.error("AURA Capital webhook error:", message);
+    res.status(500).json({ ok: false, error: "webhook_failed", liveTrading: { enabled: false, hardBlock: true } });
+  }
+});
+
+router.get("/aura/capital/command-center", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
+  if (!requireFounder(req, res)) return;
+  try {
+    const publicBase = process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get("host") || "ifcdc.org"}`;
+    res.json(await getCommandCenterSnapshot(publicBase));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "unavailable";
+    res.status(500).json({ error: "AURA Capital command center unavailable", detail: message });
+  }
+});
+
+router.get("/aura/capital/signals", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
+  if (!requireFounder(req, res)) return;
+  const limit = Number(req.query.limit || 50);
+  res.json({ signals: await listCapitalSignals(limit), liveTrading: { enabled: false } });
+});
+
+router.get("/aura/capital/ledger", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
+  if (!requireFounder(req, res)) return;
+  const limit = Number(req.query.limit || 50);
+  res.json({ ledger: await listCapitalLedger(limit), liveTrading: { enabled: false } });
+});
+
+router.get("/aura/capital/audit", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
+  if (!requireFounder(req, res)) return;
+  const limit = Number(req.query.limit || 50);
+  res.json({ audit: await listCapitalAudit(limit), liveTrading: { enabled: false } });
+});
+
+router.post("/aura/capital/emergency-shutdown", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
+  if (!requireFounder(req, res)) return;
+  const reason = String(req.body?.reason || "Founder emergency shutdown").trim().slice(0, 500);
+  const result = await setEmergencyShutdown({
+    shutdown: true,
+    reason,
+    actorEmail: req.hqUser?.email,
+  });
+  res.json({ ok: true, ...result, liveTrading: { enabled: false, hardBlock: true } });
+});
+
+router.post("/aura/capital/resume-paper", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
+  if (!requireFounder(req, res)) return;
+  const reason = String(req.body?.reason || "Founder resumed paper engine").trim().slice(0, 500);
+  const result = await setEmergencyShutdown({
+    shutdown: false,
+    reason,
+    actorEmail: req.hqUser?.email,
+  });
+  res.json({
+    ok: true,
+    ...result,
+    liveTrading: { enabled: false, hardBlock: true },
+    note: "Paper engine resumed only. Live trading remains DISABLED.",
+  });
+});
+
+export default router;

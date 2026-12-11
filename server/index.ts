@@ -46,7 +46,17 @@ app.use("/api/public/radio", express.json({ limit: "8kb" }));
 app.use("/api/public/radio", (error: any, _req: express.Request, res: express.Response, next: express.NextFunction) => { if(error?.type === "entity.too.large") { res.status(413).json({error:"Listener request exceeds 8 KB."}); return; } next(error); });
 app.use("/api/public/support", express.json({ limit: "100kb" }));
 app.use("/api/public/website", express.json({ limit: "7mb" }));
-app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || "55mb" }));
+app.use(
+  express.json({
+    limit: process.env.JSON_BODY_LIMIT || "55mb",
+    verify: (req, _res, buf) => {
+      const url = String(req.url || "");
+      if (url.includes("/webhooks/tradingview/")) {
+        (req as { rawBody?: string }).rawBody = buf.toString("utf8");
+      }
+    },
+  }),
+);
 app.use(express.urlencoded({ extended: true, limit: process.env.JSON_BODY_LIMIT || "55mb" }));
 registerHealthRoutes(app);
 
