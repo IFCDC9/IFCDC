@@ -8,6 +8,8 @@ const dataDir = mkdtempSync(join(tmpdir(), "ifcdc-hq-evidence-split-"));
 process.env.IFCDC_DATA_DIR = dataDir;
 
 const MORNING_KEY = "daily/2026-10-19/ifcdc-2026-10-19T11-58-23-661Z.db.enc";
+const DEC9_KEY = "v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/2026-12-09/ifcdc-2026-12-09T12-04-32-603Z.db.enc";
+const DEC9_HASH = "936cfee530184672a606b843c032764d7de8bacf95be45fe07698c1b0d620a42";
 const AFTERNOON_KEY = "daily/2026-10-19/ifcdc-2026-10-19T15-58-58-133Z.db.enc";
 const OTHER_KEY = "daily/2026-10-18/ifcdc-2026-10-18T01-02-03-004Z.db.enc";
 const MORNING_HASH = "82a36aa544d787592e92f29c32241809ac3e35f60c3c6d8b4c7a85eb23b76dd8";
@@ -41,12 +43,16 @@ test("morning evidence stays on its key and the 15:58:58Z key can be stored only
   );
 
   const morningBefore = await getBackupHealth();
-  assert.equal(morningBefore.offServerBackup.objectKey, MORNING_KEY);
-  assert.equal(morningBefore.offServerBackup.ciphertextSha256, MORNING_HASH);
+  assert.equal(morningBefore.offServerBackup.objectKey, DEC9_KEY);
+  assert.equal(morningBefore.offServerBackup.ciphertextSha256, DEC9_HASH);
+  assert.equal(morningBefore.historicalOffServerBackup.objectKey, MORNING_KEY);
+  assert.equal(morningBefore.historicalOffServerBackup.ciphertextSha256, MORNING_HASH);
   assert.equal(morningBefore.offServerBackup.integrityCheck, "ok");
   assert.equal(morningBefore.offServerBackup.databaseIntegrity, "passed");
   assert.equal(morningBefore.offServerBackup.fullRecoveryVerified, false);
   assert.equal(morningBefore.offServerBackup.externalCopy, "not_verified");
+  assert.equal(morningBefore.lastBackup?.filename, DEC9_KEY);
+  assert.notEqual(morningBefore.lastBackup?.filename, MORNING_KEY);
   assert.equal(
     morningBefore.offServerEvidence.some((item: { objectKey: string }) => item.objectKey === AFTERNOON_KEY),
     false,
@@ -55,8 +61,9 @@ test("morning evidence stays on its key and the 15:58:58Z key can be stored only
     morningBefore.offServerEvidence.find((item: { objectKey: string }) => item.objectKey === AFTERNOON_KEY),
     undefined,
   );
-  assert.equal(morningBefore.offServerBackup.applicationRecovery, "readable_scheduled_jobs_and_snapshots");
-  assert.equal(morningBefore.offServerBackup.sourceBytes, 794116132);
+  assert.equal(morningBefore.offServerBackup.applicationRecovery, "not_confirmed");
+  assert.equal(morningBefore.historicalOffServerBackup.applicationRecovery, "readable_scheduled_jobs_and_snapshots");
+  assert.equal(morningBefore.historicalOffServerBackup.sourceBytes, 794116132);
   assert.equal(parseStoredOffServerEvidence(JSON.stringify({
     objectKey: AFTERNOON_KEY,
     bucket: "ifcdc-hq-db-backups",
@@ -224,8 +231,10 @@ test("morning evidence stays on its key and the 15:58:58Z key can be stored only
   assert.equal(afternoonStored.offServerRestoreVerified, false);
 
   const health = await getBackupHealth();
-  assert.equal(health.offServerBackup.objectKey, MORNING_KEY);
-  assert.equal(health.offServerBackup.ciphertextSha256, MORNING_HASH);
+  assert.equal(health.offServerBackup.objectKey, DEC9_KEY);
+  assert.equal(health.offServerBackup.ciphertextSha256, DEC9_HASH);
+  assert.equal(health.historicalOffServerBackup.objectKey, MORNING_KEY);
+  assert.equal(health.historicalOffServerBackup.ciphertextSha256, MORNING_HASH);
   assert.equal(health.offServerBackup.integrityCheck, "ok");
   assert.equal(health.offServerBackup.fullRecoveryVerified, false);
   assert.equal(health.offServerRestoreVerified, false);
@@ -234,9 +243,10 @@ test("morning evidence stays on its key and the 15:58:58Z key can be stored only
   assert.equal(afternoonEvidence?.integrityCheck, "ok");
   assert.equal(afternoonEvidence?.databaseIntegrity, "passed");
   assert.equal(afternoonEvidence?.applicationRecovery, "not_confirmed");
-  assert.notEqual(afternoonEvidence?.applicationRecovery, health.offServerBackup.applicationRecovery);
+  assert.notEqual(afternoonEvidence?.applicationRecovery, health.historicalOffServerBackup.applicationRecovery);
   assert.equal(afternoonEvidence?.fullRecoveryVerified, false);
   assert.equal(afternoonEvidence?.externalCopy, "not_verified");
+  assert.notEqual(afternoonEvidence?.ciphertextSha256, health.historicalOffServerBackup.ciphertextSha256);
   assert.notEqual(afternoonEvidence?.ciphertextSha256, health.offServerBackup.ciphertextSha256);
   assert.equal(health.offServerEvidence.some((item: { objectKey: string }) => item.objectKey === OTHER_KEY), false);
   assert.equal(parseStoredOffServerEvidence(afternoonRow?.metadata_json, OTHER_KEY), null);
@@ -398,8 +408,10 @@ test("morning evidence stays on its key and the 15:58:58Z key can be stored only
   assert.equal(morningStill?.c, 1);
 
   const healthAfter = await getBackupHealth();
-  assert.equal(healthAfter.offServerBackup.objectKey, MORNING_KEY);
-  assert.equal(healthAfter.offServerBackup.ciphertextSha256, MORNING_HASH);
+  assert.equal(healthAfter.offServerBackup.objectKey, DEC9_KEY);
+  assert.equal(healthAfter.offServerBackup.ciphertextSha256, DEC9_HASH);
+  assert.equal(healthAfter.historicalOffServerBackup.objectKey, MORNING_KEY);
+  assert.equal(healthAfter.historicalOffServerBackup.ciphertextSha256, MORNING_HASH);
   assert.equal(healthAfter.offServerBackup.fullRecoveryVerified, false);
   assert.equal(healthAfter.offServerBackup.externalCopy, "not_verified");
   const afternoonAfter = healthAfter.offServerEvidence.filter((item: { objectKey: string }) => item.objectKey === AFTERNOON_KEY);

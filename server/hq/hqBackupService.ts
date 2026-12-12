@@ -10,6 +10,10 @@ import { getBackupDir, getDbPath } from "../config/dataPaths";
 
 /** Daily objects kept off the production disk. Ten copies of ~780 MB stay under the 10 GB-month R2 free allowance. */
 export const OFF_SERVER_DAILY_RETENTION = 10;
+/** Proposed RPO for authorized daily encrypted backups. Not activated while the upload flag is not true. */
+export const PROPOSED_BACKUP_RPO_HOURS = 24;
+/** Policy document only. This PR does not enable uploads or new spend. */
+export const BACKUP_DAILY_POLICY_ACTIVATED = false;
 const BACKUP_MAGIC = Buffer.from("IFCDCDB1");
 const GCM_IV_BYTES = 12;
 const GCM_TAG_BYTES = 16;
@@ -90,16 +94,34 @@ export type OffServerBackupResult = {
 
 /** Default off. A live R2 upload starts only when this value is exactly "true". */
 export const OFF_SERVER_UPLOAD_FLAG = "IFCDC_DB_BACKUP_UPLOAD_ENABLED";
+export const UNAUTHORIZED_UPLOAD_NOT_OUTAGE_MESSAGE =
+  "Off-server upload is not authorized (IFCDC_DB_BACKUP_UPLOAD_ENABLED is not true). This is not an infrastructure outage.";
+
+export class OffServerUploadUnauthorizedError extends Error {
+  readonly code = "UPLOAD_NOT_AUTHORIZED" as const;
+  constructor(message = UNAUTHORIZED_UPLOAD_NOT_OUTAGE_MESSAGE) {
+    super(message);
+    this.name = "OffServerUploadUnauthorizedError";
+  }
+}
 
 export function offServerUploadEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[OFF_SERVER_UPLOAD_FLAG] === "true";
 }
 
+export function isOffServerUploadUnauthorizedError(err: unknown): boolean {
+  if (err instanceof OffServerUploadUnauthorizedError) return true;
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  return /IFCDC_DB_BACKUP_UPLOAD_ENABLED/.test(message) && /not authorized/.test(message);
+}
+
+export function classifyBackupRunFailure(err: unknown): "upload_not_authorized" | "infrastructure_failure" {
+  return isOffServerUploadUnauthorizedError(err) ? "upload_not_authorized" : "infrastructure_failure";
+}
+
 export function assertOffServerUploadAuthorized(env: NodeJS.ProcessEnv = process.env): void {
   if (!offServerUploadEnabled(env)) {
-    throw new Error(
-      "Database backup stopped: off-server upload is not authorized (IFCDC_DB_BACKUP_UPLOAD_ENABLED)",
-    );
+    throw new OffServerUploadUnauthorizedError();
   }
 }
 
@@ -691,6 +713,41 @@ export const ACCEPTED_OFFSERVER_BACKUP = {
   externalCopy: "not_verified",
   fullRecoveryVerified: false,
   offServerRestoreVerified: false,
+  evidenceRole: "historical" as const,
+} as const;
+
+/**
+ * Founder-accepted Dec 9 v2 isolated integrity_check=ok only.
+ * This is not a full production DR certificate. Application recovery is not confirmed.
+ * Historical October ciphertext stays at daily/2026-10-* and is not this object.
+ */
+export const INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP = {
+  objectKey: "v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/2026-12-09/ifcdc-2026-12-09T12-04-32-603Z.db.enc",
+  bucket: "ifcdc-hq-db-backups",
+  capturedAt: "2026-12-09T12:04:32.603Z",
+  sourceBytes: 1313116196,
+  ciphertextBytes: 1313116196,
+  ciphertextSha256: "936cfee530184672a606b843c032764d7de8bacf95be45fe07698c1b0d620a42",
+  plaintextBytes: null as number | null,
+  plaintextSha256: "07af2ec65618fda00dd8713494dba48e6a5231635a4da1b0fca7aef4f384e0a0",
+  envelopeOverheadBytes: 36,
+  integrityCheck: "ok" as const,
+  userTableCount: null as number | null,
+  scheduledJobRows: null as number | null,
+  backupSnapshotRows: null as number | null,
+  plaintextDeleted: true,
+  productionOverwritten: false,
+  productionDatabaseOpened: false,
+  databaseIntegrity: "passed" as const,
+  applicationRecovery: "not_confirmed" as const,
+  applicationRecoveryAutomatedCriteria: "not_run_on_this_object",
+  applicationRecoveryDetail:
+    "Founder accepted isolated integrity_check=ok only. Application recovery is not confirmed. Full production DR is not certified. This v2 object is not the October 19 historical record.",
+  externalCopy: "not_verified" as const,
+  fullRecoveryVerified: false,
+  offServerRestoreVerified: false,
+  founderAccepted: "integrity_check_ok_only" as const,
+  evidenceRole: "independently_verified" as const,
 } as const;
 
 export const OFFSERVER_BACKUP_EVIDENCE_ACTION = "offserver_backup_evidence";
@@ -850,7 +907,35 @@ export async function persistAcceptedOffServerBackupEvidence(): Promise<void> {
     OFFSERVER_BACKUP_EVIDENCE_ACTION,
     "backup",
     evidence.objectKey,
-    "Accepted off-server backup evidence. Database integrity passed. Application recovery is limited to readable scheduled-job and snapshot rows. External copy is not verified. Full recovery is not verified. Production was not overwritten.",
+    "Accepted off-server backup evidence. Database integrity passed. Application recovery is limited to readable scheduled-job and snapshot rows. External copy is not verified. Full recovery is not verified. Production was not overwritten. Historical October 19 record — not a v2 object.",
+    null,
+    "system",
+    null,
+    JSON.stringify(evidence),
+    new Date().toISOString(),
+  );
+}
+
+export async function persistIndependentlyVerifiedDec9V2Evidence(): Promise<void> {
+  const { ensureHqAuditTables } = await import("./hqAuditLog");
+  await ensureHqAuditTables();
+  const db = await getDb();
+  const evidence = INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP;
+  const existing = await db.get<{ id: string }>(
+    "SELECT id FROM hq_audit_log WHERE action = ? AND entity_id = ? LIMIT 1",
+    OFFSERVER_BACKUP_EVIDENCE_ACTION,
+    evidence.objectKey,
+  );
+  if (existing) return;
+  const { auditId } = await import("./hqAuditLog");
+  await db.run(
+    `INSERT INTO hq_audit_log (id, action, entity_type, entity_id, detail, actor_id, actor_email, ip_address, metadata_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    auditId(),
+    OFFSERVER_BACKUP_EVIDENCE_ACTION,
+    "backup",
+    evidence.objectKey,
+    "Independently verified v2 object. Founder accepted isolated integrity_check=ok only. Application recovery is not confirmed. Full production DR is not certified. This is not the October 19 historical object.",
     null,
     "system",
     null,
@@ -882,6 +967,7 @@ export type StoredOffServerEvidence = {
   offServerRestoreVerified: false;
   productionOverwritten: false;
   productionDatabaseOpened: false;
+  evidenceRole?: "historical" | "independently_verified" | "listed_unverified";
 };
 
 export type OffServerEvidenceWriteResult = {
@@ -969,7 +1055,24 @@ export function parseStoredOffServerEvidence(
     offServerRestoreVerified: false,
     productionOverwritten: false,
     productionDatabaseOpened: false,
+    evidenceRole: parsed.objectKey === ACCEPTED_OFFSERVER_BACKUP.objectKey
+      ? "historical"
+      : parsed.objectKey === INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.objectKey
+        ? "independently_verified"
+        : undefined,
   };
+}
+
+export function latestIndependentlyVerifiedEvidence(
+  rows: readonly StoredOffServerEvidence[],
+): StoredOffServerEvidence | null {
+  const verified = rows.filter((row) => row.integrityCheck === "ok" && row.databaseIntegrity === "passed");
+  if (!verified.length) return null;
+  return [...verified].sort((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt) || b.objectKey.localeCompare(a.objectKey))[0] ?? null;
+}
+
+export function listedUnverifiedV2ObjectKeys(listedKeys: readonly string[], verifiedKeys: ReadonlySet<string>): string[] {
+  return listedKeys.filter((key) => isV2OffServerObjectKey(key) && !verifiedKeys.has(key));
 }
 
 /** Backup Health and the snapshot card show one current level. A later readable audit wins; earlier audits stay stored. */
@@ -1058,13 +1161,23 @@ export async function persistVerifiedOffServerObjectEvidence(input: {
     await persistAcceptedOffServerBackupEvidence();
     return { stored: false, reason: "morning_record_preserved" };
   }
+  if (input.objectKey === INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.objectKey) {
+    if (input.ciphertextSha256 !== INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.ciphertextSha256 || input.integrityCheck !== "ok") {
+      return { stored: false, reason: "already_recorded" };
+    }
+    await persistIndependentlyVerifiedDec9V2Evidence();
+    return { stored: false, reason: "already_recorded" };
+  }
   if (!isRecognizedOffServerObjectKey(input.objectKey)) return { stored: false, reason: "object_key" };
   if (input.integrityCheck !== "ok") return { stored: false, reason: "integrity_check" };
   if (input.databaseIntegrity !== "passed") return { stored: false, reason: "database_integrity" };
   if (!SHA256_HEX.test(input.ciphertextSha256)) return { stored: false, reason: "ciphertext_sha256" };
   if (
     input.ciphertextSha256 === ACCEPTED_OFFSERVER_BACKUP.ciphertextSha256 ||
-    input.plaintextSha256 === ACCEPTED_OFFSERVER_BACKUP.ciphertextSha256
+    input.plaintextSha256 === ACCEPTED_OFFSERVER_BACKUP.ciphertextSha256 ||
+    input.ciphertextSha256 === INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.ciphertextSha256 ||
+    input.plaintextSha256 === INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.ciphertextSha256 ||
+    input.plaintextSha256 === INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.plaintextSha256
   ) {
     return { stored: false, reason: "morning_hash" };
   }
@@ -1195,6 +1308,7 @@ export async function ensureBackupTables(): Promise<void> {
   `);
   try {
     await persistAcceptedOffServerBackupEvidence();
+    await persistIndependentlyVerifiedDec9V2Evidence();
   } catch {
     console.error("Off-server backup evidence was not stored");
   }
@@ -1306,7 +1420,35 @@ export async function restoreFromBackup(snapshotId: string, actorEmail?: string)
   return { success: true, message: `Restored from ${snap.filename}` };
 }
 
-export async function getBackupHealth() {
+function storedEvidenceFromKnownRecord(
+  record: typeof ACCEPTED_OFFSERVER_BACKUP | typeof INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP,
+): StoredOffServerEvidence {
+  return {
+    objectKey: record.objectKey,
+    bucket: "ifcdc-hq-db-backups",
+    capturedAt: record.capturedAt,
+    sourceBytes: record.sourceBytes,
+    ciphertextBytes: record.ciphertextBytes,
+    ciphertextSha256: record.ciphertextSha256,
+    plaintextBytes: record.plaintextBytes,
+    plaintextSha256: "plaintextSha256" in record && typeof record.plaintextSha256 === "string"
+      ? record.plaintextSha256
+      : null,
+    integrityCheck: "ok",
+    databaseIntegrity: "passed",
+    applicationRecovery: record.applicationRecovery,
+    externalCopy: "not_verified",
+    fullRecoveryVerified: false,
+    offServerRestoreVerified: false,
+    productionOverwritten: false,
+    productionDatabaseOpened: false,
+    evidenceRole: record.evidenceRole,
+  };
+}
+
+export async function getBackupHealth(opts?: {
+  listedObjectKeys?: string[];
+}) {
   await ensureBackupTables();
   const db = await getDb();
   const latest = await db.get<{ created_at: string; size_bytes: number; filename: string }>(
@@ -1328,7 +1470,7 @@ export async function getBackupHealth() {
   } catch {
     stored = undefined;
   }
-  const evidence = storedOffServerEvidence(stored?.metadata_json) ?? ACCEPTED_OFFSERVER_BACKUP;
+  const historicalOctober = storedOffServerEvidence(stored?.metadata_json) ?? ACCEPTED_OFFSERVER_BACKUP;
   let evidenceRows: { entity_id: string | null; metadata_json: string | null }[] = [];
   try {
     evidenceRows = (await db.all(
@@ -1338,18 +1480,53 @@ export async function getBackupHealth() {
   } catch {
     evidenceRows = [];
   }
-  const offServerEvidence = currentOffServerEvidenceRows(evidenceRows.flatMap((row) => {
+  const parsedEvidence = currentOffServerEvidenceRows(evidenceRows.flatMap((row) => {
     const parsed = parseStoredOffServerEvidence(row.metadata_json, row.entity_id ?? "");
     return parsed ? [parsed] : [];
   }));
-  const separateEvidence = offServerEvidence.filter((item) => item.objectKey !== evidence.objectKey);
+  const seeded = [
+    storedEvidenceFromKnownRecord({ ...ACCEPTED_OFFSERVER_BACKUP, ...historicalOctober, evidenceRole: "historical" }),
+    storedEvidenceFromKnownRecord(INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP),
+  ];
+  const byKey = new Map<string, StoredOffServerEvidence>();
+  for (const row of [...seeded, ...parsedEvidence]) byKey.set(row.objectKey, row);
+  const offServerEvidence = [...byKey.values()].sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
+  const independentlyVerified = latestIndependentlyVerifiedEvidence(offServerEvidence)
+    ?? storedEvidenceFromKnownRecord(INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP);
+  const listedUnverified = listedUnverifiedV2ObjectKeys(
+    opts?.listedObjectKeys ?? [],
+    new Set(offServerEvidence.map((item) => item.objectKey)),
+  );
+  let unverifiedAuditKeys: string[] = [];
+  try {
+    const audits = (await db.all(
+      "SELECT detail FROM hq_audit_log WHERE action = 'database_backup_unverified' ORDER BY created_at ASC",
+    ) as unknown) as { detail: string | null }[];
+    unverifiedAuditKeys = audits.flatMap((row) => {
+      const match = String(row.detail ?? "").match(/object=(\S+)/);
+      const key = match?.[1] ?? "";
+      return isV2OffServerObjectKey(key) && key !== independentlyVerified.objectKey ? [key] : [];
+    });
+  } catch {
+    unverifiedAuditKeys = [];
+  }
+  const historicalStored = storedEvidenceFromKnownRecord({
+    ...ACCEPTED_OFFSERVER_BACKUP,
+    ...historicalOctober,
+    evidenceRole: "historical",
+  });
+  const separateEvidence = offServerEvidence.filter((item) => item.objectKey !== independentlyVerified.objectKey);
   const separateSentence = (item: StoredOffServerEvidence) => {
+    const historical = item.objectKey === ACCEPTED_OFFSERVER_BACKUP.objectKey
+      ? " Historical October 19 evidence — not a v2 object."
+      : "";
     const recovery = item.applicationRecovery === "readable_scheduled_jobs_and_snapshots"
       ? "Application recovery for that object is limited to readable scheduled-job and snapshot rows."
       : "Application recovery is not confirmed for that object.";
-    return `Separate off-server object ${item.objectKey}. Database integrity passed for that object only. ${recovery} External copy is not verified. Full recovery is not verified.`;
+    return `Separate off-server object ${item.objectKey}.${historical} Database integrity passed for that object only. ${recovery} External copy is not verified. Full recovery is not verified.`;
   };
-  const offServerAgeHours = (Date.now() - new Date(evidence.capturedAt).getTime()) / 3600000;
+  const offServerAgeHours = (Date.now() - new Date(independentlyVerified.capturedAt).getTime()) / 3600000;
+  const uploadAuthorized = offServerUploadEnabled();
 
   let onDiskAgeHours: number | null = null;
   let onDiskStatus: "healthy" | "warning" | "critical" = "critical";
@@ -1366,6 +1543,17 @@ export async function getBackupHealth() {
     ? { filename: latest.filename, createdAt: latest.created_at, sizeBytes: latest.size_bytes, ageHours: onDiskAgeHours ?? 0, status: onDiskStatus }
     : null;
 
+  const latestDisplay = independentlyVerified.objectKey === INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.objectKey
+    ? INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP
+    : independentlyVerified;
+
+  const latestSentence =
+    `Latest independently verified off-server object: ${independentlyVerified.objectKey}. `
+    + `List/audit/v2 prefix ${V2_BACKUP_OBJECT_PREFIX}. `
+    + `Database integrity passed (integrity_check ok). Application recovery is not confirmed. `
+    + `Founder accepted isolated integrity_check=ok only. Full production DR is not certified. `
+    + `This v2 object is not daily/2026-10-19. External copy is not verified. Full recovery is not verified.`;
+
   return {
     status: "warning" as const,
     dbPath: "data/ifcdc.db",
@@ -1374,19 +1562,120 @@ export async function getBackupHealth() {
     backupDirExists: dirExists,
     restorePointCount: count,
     lastBackup: {
-      filename: evidence.objectKey,
-      createdAt: evidence.capturedAt,
-      sizeBytes: evidence.ciphertextBytes,
+      filename: independentlyVerified.objectKey,
+      createdAt: independentlyVerified.capturedAt,
+      sizeBytes: independentlyVerified.ciphertextBytes,
       ageHours: offServerAgeHours,
+      namespace: isV2OffServerObjectKey(independentlyVerified.objectKey) ? "v2" : "legacy-daily",
+      independentlyVerified: true,
     },
     onDiskSnapshot,
-    offServerBackup: evidence,
+    offServerBackup: latestDisplay,
+    historicalOffServerBackup: historicalOctober,
     offServerEvidence,
+    listedUnverifiedV2ObjectKeys: listedUnverified,
+    unverifiedAuditV2ObjectKeys: [...new Set(unverifiedAuditKeys)],
+    v2ObjectPrefix: V2_BACKUP_OBJECT_PREFIX,
+    uploadAuthorization: {
+      flag: OFF_SERVER_UPLOAD_FLAG,
+      enabled: uploadAuthorized,
+      outage: false,
+      detail: uploadAuthorized
+        ? "Off-server upload is authorized."
+        : UNAUTHORIZED_UPLOAD_NOT_OUTAGE_MESSAGE,
+    },
+    proposedRpoHours: PROPOSED_BACKUP_RPO_HOURS,
+    backupDailyPolicyActivated: BACKUP_DAILY_POLICY_ACTIVATED,
     offServerObjectRecorder: OFFSERVER_OBJECT_EVIDENCE_RECORDER,
     offServerRestoreVerified: false as const,
     message: separateEvidence.length
-      ? `Latest off-server backup: ${evidence.objectKey}. Database integrity passed. Application recovery is limited to readable scheduled-job and snapshot rows. External copy is not verified. Full recovery is not verified. ${separateEvidence.map(separateSentence).join(" ")}`
-      : `Latest off-server backup: ${evidence.objectKey}. Database integrity passed. Application recovery is limited to readable scheduled-job and snapshot rows. External copy is not verified. Full recovery is not verified.`,
+      ? `${latestSentence} ${separateEvidence.map(separateSentence).join(" ")}`
+      : latestSentence,
     timestamp: new Date().toISOString(),
   };
+}
+
+export const ISOLATED_RESTORE_MUST_NOT_POST_PRODUCTION = true;
+
+export function isolatedRestoreProcedureSteps(): string[] {
+  return [
+    "Copy ciphertext to an isolated workstation path. Do not write onto the production database file.",
+    "Decrypt with the existing v2 key. Do not rotate keys. Do not delete historical ciphertext.",
+    "Open the restored file readonly. Run PRAGMA integrity_check. Stop if it is not ok.",
+    "Measure application recovery on the isolated restored file against a non-production path.",
+    "Reconcile table counts with reconcileIsolatedDatabases using a comparison snapshot, never the live production file.",
+    "Do not POST /api/hq/security/backup/restore on production. Do not overwrite data/ifcdc.db.",
+  ];
+}
+
+export function reconcileIsolatedDatabases(input: {
+  restoredPath: string;
+  comparisonSnapshotPath: string;
+  productionDbPath: string;
+  tables?: string[];
+  openDatabase?: (filePath: string) => Database.Database;
+}): {
+  productionPathOpened: false;
+  refused: boolean;
+  detail: string;
+  matched: string[];
+  mismatches: { table: string; restored: number | null; comparison: number | null }[];
+} {
+  const tables = input.tables ?? ["hq_scheduled_jobs", "hq_backup_snapshots"];
+  const production = path.resolve(input.productionDbPath);
+  const restored = path.resolve(input.restoredPath);
+  const comparison = path.resolve(input.comparisonSnapshotPath);
+  if (restored === production || comparison === production) {
+    return {
+      productionPathOpened: false,
+      refused: true,
+      detail: "Refused to open the production database path",
+      matched: [],
+      mismatches: [],
+    };
+  }
+  const open = input.openDatabase ?? ((filePath: string) => new Database(filePath, { readonly: true, fileMustExist: true }));
+  let restoredDb: Database.Database | undefined;
+  let comparisonDb: Database.Database | undefined;
+  try {
+    restoredDb = open(restored);
+    comparisonDb = open(comparison);
+    const matched: string[] = [];
+    const mismatches: { table: string; restored: number | null; comparison: number | null }[] = [];
+    for (const table of tables) {
+      if (!/^[a-z_]+$/.test(table)) continue;
+      const count = (db: Database.Database): number | null => {
+        try {
+          const row = db.prepare(`SELECT COUNT(*) AS c FROM "${table}"`).get() as { c: number };
+          return Number(row.c);
+        } catch {
+          return null;
+        }
+      };
+      const restoredCount = count(restoredDb);
+      const comparisonCount = count(comparisonDb);
+      if (restoredCount != null && restoredCount === comparisonCount) matched.push(table);
+      else mismatches.push({ table, restored: restoredCount, comparison: comparisonCount });
+    }
+    return {
+      productionPathOpened: false,
+      refused: false,
+      detail: mismatches.length
+        ? "Isolated reconciliation found table-count differences. Production was not opened."
+        : "Isolated table counts match the comparison snapshot. Production was not opened.",
+      matched,
+      mismatches,
+    };
+  } catch (err) {
+    return {
+      productionPathOpened: false,
+      refused: true,
+      detail: err instanceof Error ? err.message : "Isolated reconciliation could not open both files",
+      matched: [],
+      mismatches: [],
+    };
+  } finally {
+    restoredDb?.close();
+    comparisonDb?.close();
+  }
 }

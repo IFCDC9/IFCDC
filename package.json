@@ -27,7 +27,7 @@
     "test:hq-education-pcs-package-export": "node --import tsx --test --test-concurrency=1 script/hq-education-pcs-package-export.test.ts",
     "test:hq-education-barbering-package-export": "node --import tsx --test --test-concurrency=1 script/hq-education-barbering-package-export.test.ts",
     "test:hq-marketing-seo": "node --import tsx --test --test-concurrency=1 script/hq-marketing-seo-command-center.test.ts",
-    "test:hq-offserver-backup": "node --import tsx --test --test-concurrency=1 script/hq-offserver-db-backup.test.ts script/hq-backup-scheduler-health.test.ts",
+    "test:hq-offserver-backup": "node --import tsx --test --test-concurrency=1 script/hq-offserver-db-backup.test.ts script/hq-backup-scheduler-health.test.ts script/hq-offserver-evidence-split.test.ts script/hq-backup-reliability-monitor.test.ts",
     "test:aura-executive-tasks": "node --import tsx --test --test-concurrency=1 script/hq-aura-executive-task-engine.test.ts",
     "build:client": "vite build",
     "people:readiness": "node script/people-phase3-readiness.mjs",

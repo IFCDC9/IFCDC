@@ -241,7 +241,7 @@ const WorkflowAutomationPage: React.FC = () => {
                       </div>
                     </div>
                     <StatusBadge
-                      label={job.runStatus === "failed" ? "Failed" : job.enabled ? (job.runStatus === "never_run" ? "Ready" : "Enabled") : "Off"}
+                      label={job.runStatus === "failed" ? "Failed" : job.runStatus === "skipped_unauthorized" ? "Authorized off" : job.enabled ? (job.runStatus === "never_run" ? "Ready" : "Enabled") : "Off"}
                       variant={job.enabled ? jobStatusVariant(job.runStatus) : "muted"}
                     />
                   </li>
