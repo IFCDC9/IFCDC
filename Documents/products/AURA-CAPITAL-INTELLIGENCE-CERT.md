@@ -39,8 +39,8 @@
 | Architecture freeze | PASS — HQ-only files |
 | Merge / deploy / autoDeploy / live flags | **NOT authorized** |
 | Rejected signals excluded from valuation | PASS — lastPrice ignores `rejected_*` / `blocked_shutdown` |
-| Isolated capital sqlite backup/restore | PASS — `aura_capital_paper.sqlite` only; refuses `ifcdc.db` / AT-30 paths; Render upload frozen false |
-| Emergency shutdown during active fill | PASS — in-memory latch aborts in-transaction fill |
+| Isolated capital sqlite backup/restore | PASS — paper identity (`aura_capital_paper.sqlite` / `AURA_CAPITAL_PAPER`); refuses `ifcdc.db`, production dests, existing dest files, symlink aliases, AT-30 v2 HQ paths; restored file opened for integrity_check + P&amp;L reconciliation |
+| Emergency shutdown during active fill | PASS — independent `aura_capital_shutdown.sqlite` latch; uncommitted fills after order/ledger insert abort and roll back; latch survives rollback and process-kill |
 | Simulated long-only buy then flatten sell | PASS — isolated temp dir; not live TV |
 | Founder HQ API flags-off | PASS — authenticated GET command-center/signals/ledger/audit **200** read-only; unauthenticated **401**; shutdown/webhook **503** `module_disabled` |
 
@@ -50,7 +50,7 @@ HMAC required. Passphrase is insufficient and is not treated as HMAC.
 
 ## Ingress / certificate evaluation
 
-Native TradingView cannot set HMAC headers. Certificate-based auth is viable through a compatible trusted ingress (reverse proxy / Cloudflare mTLS / custom signer) that HMAC-signs the raw body after cert success. Direct passphrase-only TV webhooks are rejected.
+Native TradingView cannot set HMAC headers. Certificate-based auth is viable through a compatible trusted ingress (reverse proxy / Cloudflare mTLS / custom signer) that HMAC-signs the raw body after cert success. Direct passphrase-only TV webhooks are rejected. Secure ingress implementation plan is documented only (`AURA-CAPITAL-TRADINGVIEW-INGRESS-PLAN.md`): reuse existing HQ / ifcdc.org / Render; no purchase; no deploy.
 
 ## Secrets
 

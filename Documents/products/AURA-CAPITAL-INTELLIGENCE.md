@@ -262,22 +262,26 @@ Flag-off Command Center GETs are **read-only 200 with empty/safe payload**. Flag
 | Payload bound | 32 KiB → **413** `payload_too_large` |
 | ACK | **202** queued when ingest is enabled (not enabled in production) |
 
-Trusted ingress: native TradingView **cannot** set HMAC headers. Viable path is cert/mTLS at a reverse proxy (Cloudflare mTLS or equivalent), then HMAC-sign the **unmodified raw body** and forward the headers above. HQ never treats passphrase as HMAC.
+Trusted ingress: native TradingView **cannot** set HMAC headers. Viable path is cert/mTLS at a reverse proxy (Cloudflare mTLS or equivalent **already on the current plan**), then HMAC-sign the **unmodified raw body** and forward the headers above. HQ never treats passphrase as HMAC.
+
+**Implementation plan (document only):** `Documents/products/AURA-CAPITAL-TRADINGVIEW-INGRESS-PLAN.md`. No purchase, no ingress deploy, no extra spend.
 
 **Do not paste the URL into production TradingView. Do not enable webhook ingestion / `AURA_CAPITAL_ENABLED`.**
 
 ### 3. Isolated Capital SQLite backup and recovery
 
-- Source file **only:** `aura_capital_paper.sqlite` (under `IFCDC_DATA_DIR`)
+- Source file **only:** `aura_capital_paper.sqlite` (under `IFCDC_DATA_DIR`). Identity is verified (basename + paper ledger tables/namespace). `ifcdc.db` / nonprofit tables are refused.
 - Destination subdir: `aura_capital_backups/`
-- **Never** `ifcdc.db`, grants, nonprofit, or AT-30 v2 production backup paths (refused in code)
-- Procedure: WAL checkpoint → `VACUUM INTO` isolated dest → restore only onto a file named `aura_capital_paper.sqlite`
+- **Never** `ifcdc.db`, grants, nonprofit, production (`/opt/render`, `ifcdc.db.prod`), or AT-30 v2 HQ backup paths (refused in code; not mixed with AT-30 backups)
+- Path aliases: `realpath` / symlink resolution before backup or restore
+- Existing destination files are refused
+- Procedure: identity check → WAL checkpoint → `VACUUM INTO` isolated dest → restore only onto a **non-existing** file named `aura_capital_paper.sqlite` → open restored file for `PRAGMA integrity_check` **and** accounting reconciliation of actual rows/P&amp;L
 - `CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` is **frozen false** (no Render upload)
-- Tests: `npm run aura:capital-test` (backup, restore, refuse `ifcdc.db` dest, refuse AT-30-like dest)
+- Tests: `npm run aura:capital-test` (open restored DB; assert tables/rows/P&amp;L; refuse `ifcdc.db`, existing dest, production dest, AT-30 / symlink aliases)
 
 ### 4. Emergency shutdown during active processing
 
-Persisted in `aura_capital_control`, recovered on boot, **in-memory latch** set immediately so a fill already inside `BEGIN IMMEDIATE` aborts and rolls back. Signal is `blocked_shutdown` / not filled. Covered by `aura:capital-test` (`emergency_shutdown` after-begin hook). Founder shutdown POST remains **503** while the module flag is off.
+Latch is persisted in **`aura_capital_shutdown.sqlite`** (separate file from the paper fill DB). It is **not** part of the fill `BEGIN IMMEDIATE` transaction and is **not** lost on fill `ROLLBACK`. In-memory latch is set immediately. Uncommitted fills abort after order insert, after ledger insert, and before commit (`blocked_shutdown` / not filled). Process-kill after insert persists the latch then dies; recovery finds shutdown and does not fill. Covered by `aura:capital-test`. Founder shutdown POST remains **503** while the module flag is off.
 
 ### 5. Rejected signals excluded from portfolio valuations
 
