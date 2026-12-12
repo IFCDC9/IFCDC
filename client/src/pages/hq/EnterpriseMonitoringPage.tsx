@@ -248,7 +248,7 @@ const EnterpriseMonitoringPage: React.FC = () => {
                       </div>
                       <StatusBadge
                         label={j.runStatus}
-                        variant={j.runStatus === "failed" ? "danger" : j.runStatus === "success" ? "success" : "muted"}
+                        variant={j.runStatus === "failed" ? "danger" : j.runStatus === "skipped_unauthorized" ? "muted" : j.runStatus === "success" ? "success" : "muted"}
                       />
                     </li>
                   ))}

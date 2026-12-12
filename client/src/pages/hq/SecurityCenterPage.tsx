@@ -62,7 +62,7 @@ const SecurityCenterPage: React.FC = () => {
   const backup = data?.backup as {
     status?: string;
     message?: string;
-    lastBackup?: { createdAt?: string; filename?: string };
+    lastBackup?: { createdAt?: string; filename?: string; independentlyVerified?: boolean; namespace?: string };
     onDiskSnapshot?: { createdAt?: string; filename?: string } | null;
     offServerBackup?: {
       objectKey?: string;
@@ -70,7 +70,16 @@ const SecurityCenterPage: React.FC = () => {
       applicationRecovery?: string;
       externalCopy?: string;
       fullRecoveryVerified?: boolean;
+      evidenceRole?: string;
     };
+    historicalOffServerBackup?: {
+      objectKey?: string;
+      capturedAt?: string;
+      databaseIntegrity?: string;
+      applicationRecovery?: string;
+    };
+    v2ObjectPrefix?: string;
+    uploadAuthorization?: { enabled?: boolean; outage?: boolean; detail?: string };
     offServerEvidence?: {
       objectKey?: string;
       databaseIntegrity?: string;
@@ -83,11 +92,14 @@ const SecurityCenterPage: React.FC = () => {
     if (!item.objectKey) return false;
     if (item.objectKey === backup?.offServerBackup?.objectKey) return false;
     if (item.objectKey === backup?.lastBackup?.filename) return false;
+    if (item.objectKey === backup?.historicalOffServerBackup?.objectKey) return false;
     return item.fullRecoveryVerified !== true && item.externalCopy !== "verified";
   });
   const recoveryLabel = backup?.offServerBackup?.applicationRecovery === "readable_scheduled_jobs_and_snapshots"
     ? "readable scheduled-job and snapshot rows"
-    : (backup?.offServerBackup?.applicationRecovery ?? "not run");
+    : backup?.offServerBackup?.applicationRecovery === "not_confirmed"
+      ? "not confirmed"
+      : (backup?.offServerBackup?.applicationRecovery ?? "not run");
 
   function startOneBackup() {
     if (backupClickLock.current || createBackup.isPending) return;
@@ -153,13 +165,36 @@ const SecurityCenterPage: React.FC = () => {
             </HqPanel>
             <HqPanel title="Backup Health" subtitle={backup?.status ?? "—"}>
               <p className="hq-muted-text">{backup?.message}</p>
+              {backup?.uploadAuthorization && (
+                <p className="hq-muted-text" style={{ fontSize: "0.8rem" }}>
+                  Upload authorization: {backup.uploadAuthorization.enabled ? "authorized" : "authorized-off"} · {backup.uploadAuthorization.outage ? "outage" : "not an infrastructure outage"}
+                </p>
+              )}
+              {backup?.v2ObjectPrefix && (
+                <p style={{ fontSize: "0.75rem", color: "var(--hq-text-dim)" }}>
+                  List/audit/v2 prefix: {backup.v2ObjectPrefix}
+                </p>
+              )}
               {backup?.offServerBackup && (
                 <ul className="hq-muted-text" style={{ fontSize: "0.8rem", margin: "0.5rem 0", paddingLeft: "1.1rem" }}>
+                  <li>Latest independently verified object (not October 19): {backup.offServerBackup.objectKey}</li>
                   <li>Database integrity: {backup.offServerBackup.databaseIntegrity === "passed" ? "passed" : backup.offServerBackup.databaseIntegrity}</li>
                   <li>Application recovery: {recoveryLabel}</li>
                   <li>External copy: {backup.offServerBackup.externalCopy === "not_verified" ? "not verified" : backup.offServerBackup.externalCopy}</li>
                   <li>Full recovery: {backup.offServerBackup.fullRecoveryVerified ? "verified" : "not verified"}</li>
                 </ul>
+              )}
+              {backup?.historicalOffServerBackup?.objectKey && (
+                <div>
+                  <p style={{ fontSize: "0.75rem", color: "var(--hq-text-dim)" }}>
+                    Historical October 19 evidence: {backup.historicalOffServerBackup.objectKey}
+                  </p>
+                  <ul className="hq-muted-text" style={{ fontSize: "0.8rem", margin: "0.5rem 0", paddingLeft: "1.1rem" }}>
+                    <li>This historical object is not the v2 Dec 9 object</li>
+                    <li>Database integrity: {backup.historicalOffServerBackup.databaseIntegrity === "passed" ? "passed" : (backup.historicalOffServerBackup.databaseIntegrity ?? "unknown")}</li>
+                    <li>Application recovery: {backup.historicalOffServerBackup.applicationRecovery === "readable_scheduled_jobs_and_snapshots" ? "readable scheduled-job and snapshot rows" : (backup.historicalOffServerBackup.applicationRecovery ?? "not run")}</li>
+                  </ul>
+                </div>
               )}
               {separateOffServerEvidence.map((item) => (
                 <div key={item.objectKey}>
