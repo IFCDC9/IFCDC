@@ -211,3 +211,92 @@ Coverage includes process-kill during simulated fills, queued-signal recovery, c
 | Nonprofit fund mixing | **Forbidden** (enforced by namespace) |
 
 **Verdict: NOT READY FOR PRODUCTION.**
+
+---
+
+## Operational preparation (2026-12-11) — flags remain FALSE
+
+**Authorization:** Founder confirmed the complete Capital Intelligence dashboard is visible in HQ. This section is **operational preparation only**. No production activation, real trades, TradingView paste, Render upload, extra spend, or merge.
+
+**Activation flags (all stay default FALSE in production):**
+
+| Flag | Production |
+|------|------------|
+| `AURA_CAPITAL_ENABLED` | **false** (do not enable) |
+| `AURA_CAPITAL_PAPER_TRADING_ENABLED` | **false** (paper/monitor ingest stays off) |
+| `AURA_CAPITAL_LIVE_TRADING_ENABLED` | **false** (unconditional live brokerage hard-block still applies even if true) |
+| Capital Render backup upload | **false** (`CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` frozen false; no upload flag on) |
+
+Founder-only Command Center access, nonprofit fund segregation (`AURA_CAPITAL_PAPER` / `FOUNDER_PERSONAL_PAPER_TRADING` vs `ifcdc.db` grants/AT-30), and the live brokerage hard-block are unchanged.
+
+### 1. Authenticated Capital API (production HQ, flags off)
+
+Probed from the existing Founder HQ browser session (`https://ifcdc.org/hq`). **No seed-password login.**
+
+| Endpoint | Auth | Flags off | HTTP |
+|----------|------|-----------|------|
+| `GET /api/hq/aura/capital/command-center` | Founder session | read-only snapshot (`moduleEnabled: false`, `dashboardReadOnly: true`, `liveTrading.enabled: false`, `hardBlock: true`, paper disabled) | **200** |
+| `GET /api/hq/aura/capital/signals` | Founder session | empty `signals: []` | **200** |
+| `GET /api/hq/aura/capital/ledger` | Founder session | empty `ledger: []` | **200** |
+| `GET /api/hq/aura/capital/audit` | Founder session | empty `audit: []` | **200** |
+| `GET /api/hq/aura/capital/command-center` | no cookies (`credentials: omit`) / unauthenticated | — | **401** |
+| `POST /api/hq/aura/capital/emergency-shutdown` | Founder session | `module_disabled` | **503** |
+| `POST /api/hq/webhooks/tradingview/capital-engine` | none (HMAC unused because module gate) | `module_disabled`; live still `enabled: false` | **503** |
+| `POST /api/hq/aura/capital/resume-paper` | Founder (code path) | `module_disabled` | **503** (not invoked in HQ session — mutating resume was not run) |
+| Non-Founder authenticated HQ user | `requireFounder` | — | **403** `AURA Capital Intelligence requires Founder access.` (code; not live-probed against a second account) |
+
+Flag-off Command Center GETs are **read-only 200 with empty/safe payload**. Flags were **not** enabled to obtain 200.
+
+### 2. TradingView webhook ingress (HMAC, raw body) — not pasted into production TV
+
+| Item | Contract |
+|------|----------|
+| Path | `/api/hq/webhooks/tradingview/capital-engine` |
+| Proposed public URL | `https://ifcdc.org/api/hq/webhooks/tradingview/capital-engine` (**not live-enabled**) |
+| HMAC header | `X-IFCDC-Capital-Signature: sha256=<hex(HMAC_SHA256(secret, raw_body))>` |
+| Optional ingress proof | `X-IFCDC-Capital-Ingress: sha256=<hex(HMAC_SHA256(secret, "ingress\|" + raw_body))>` |
+| Token / JSON passphrase | Insufficient → **401** `passphrase_insufficient_hmac_required` |
+| Invalid HMAC | **401** `invalid_hmac` |
+| Missing/short `AURA_CAPITAL_WEBHOOK_SECRET` | **503** `webhook_secret_not_configured` |
+| Module flag off | **503** `module_disabled` (production observation) |
+| Payload bound | 32 KiB → **413** `payload_too_large` |
+| ACK | **202** queued when ingest is enabled (not enabled in production) |
+
+Trusted ingress: native TradingView **cannot** set HMAC headers. Viable path is cert/mTLS at a reverse proxy (Cloudflare mTLS or equivalent), then HMAC-sign the **unmodified raw body** and forward the headers above. HQ never treats passphrase as HMAC.
+
+**Do not paste the URL into production TradingView. Do not enable webhook ingestion / `AURA_CAPITAL_ENABLED`.**
+
+### 3. Isolated Capital SQLite backup and recovery
+
+- Source file **only:** `aura_capital_paper.sqlite` (under `IFCDC_DATA_DIR`)
+- Destination subdir: `aura_capital_backups/`
+- **Never** `ifcdc.db`, grants, nonprofit, or AT-30 v2 production backup paths (refused in code)
+- Procedure: WAL checkpoint → `VACUUM INTO` isolated dest → restore only onto a file named `aura_capital_paper.sqlite`
+- `CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` is **frozen false** (no Render upload)
+- Tests: `npm run aura:capital-test` (backup, restore, refuse `ifcdc.db` dest, refuse AT-30-like dest)
+
+### 4. Emergency shutdown during active processing
+
+Persisted in `aura_capital_control`, recovered on boot, **in-memory latch** set immediately so a fill already inside `BEGIN IMMEDIATE` aborts and rolls back. Signal is `blocked_shutdown` / not filled. Covered by `aura:capital-test` (`emergency_shutdown` after-begin hook). Founder shutdown POST remains **503** while the module flag is off.
+
+### 5. Rejected signals excluded from portfolio valuations
+
+`getCapitalAnalytics` last price / unrealized / equity mark uses the last signal whose status is **not** `rejected_*` and **not** `blocked_shutdown`. A rejected `enter_short` at 999 does not revalue an open long. Tests assert lastPrice stays on the last accepted fill price.
+
+### 6. Controlled simulated buy-and-sell (long-only flatten)
+
+**Local isolated tests only** (`IFCDC_DATA_DIR` temp). Do **not** run live TradingView. Do **not** enable flags in production.
+
+Procedure (automated in `script/aura-capital-intelligence-test.mjs`):
+
+1. Isolated temp dir; test-only flags in that process (never production env).
+2. HMAC-signed simulated **buy** (SPY 1h) → paper fill, qty 1.
+3. Rejected short must not change valuation.
+4. HMAC-signed TV **sell** flattens the long (`min(contracts, long qty)`); qty 0; accounting reconciles.
+5. Sell while already flat → `rejected_would_open_short` (no short).
+
+### 7. Server-side operation (independent of Founder’s phone/computer)
+
+`startCapitalSignalMonitor()` is scheduled from HQ Express `initializeHqModules` (deferred ~80s after boot) inside the **ifcdc-hq** process. Architecture: `in-process HQ Express process / in-process monitor (not client-only; not a microservice)`. When `AURA_CAPITAL_ENABLED=false`, init/monitor are skipped (production log path); Command Center reads remain server-rendered APIs, not a browser-only engine. No new port or `@ifcdc/*` package.
+
+**Unknowns:** TradingView 2FA state (Founder account; HQ does not log in); Cloudflare mTLS ingress not deployed; production Render env must keep all Capital flags false (not re-read from Render dashboard this pass); 403 not live-probed with a non-Founder user; PR #118 is already **MERGED** — this prep rides a follow-up review PR, still **do not merge** further until Founder authorizes.

@@ -404,6 +404,12 @@ export interface AuraCapitalCommandCenter {
     lastSignalStatus: string | null;
     stale: boolean;
     architecture: string;
+    independentOfFounderDevice?: boolean;
+  };
+  backup?: {
+    sourceFilename: string;
+    isolatedFromHqNonprofitDb: boolean;
+    renderUploadEnabled: false;
   };
   analytics: {
     fills: number;

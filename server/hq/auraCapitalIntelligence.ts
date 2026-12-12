@@ -105,10 +105,11 @@ export interface IngressContract {
   hmacRequired: true;
   passphraseEquivalentToHmac: false;
   nativeTradingViewSetsHmacHeaders: false;
-  hmacHeader: typeof HMAC_HEADER_NAME;
-  hmacScheme: typeof HMAC_SCHEME;
-  recommendedPath: "trusted_ingress_mtls_then_hmac";
-  steps: string[];
+    hmacHeader: typeof HMAC_HEADER_NAME;
+    ingressProofHeader: typeof INGRESS_PROOF_HEADER_NAME;
+    hmacScheme: typeof HMAC_SCHEME;
+    recommendedPath: "trusted_ingress_mtls_then_hmac";
+    steps: string[];
 }
 
 export interface IngestResult {
@@ -129,12 +130,18 @@ type CapitalNotify = (evt: { kind: string; title: string; message: string; dedup
 export const CAPITAL_DB_FILENAME = "aura_capital_paper.sqlite";
 export const CAPITAL_NOTIFY_WINDOW_MS = 15 * 60 * 1000;
 export const CAPITAL_TERMINAL_REJECT_PREFIX = "rejected_";
+/** Frozen false — Capital backups are local-only and never mix with HQ/AT-30/grants uploads. */
+export const CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED = false;
+export const CAPITAL_BACKUP_SUBDIR = "aura_capital_backups";
+export const INGRESS_PROOF_HEADER_NAME = "X-IFCDC-Capital-Ingress";
+export const HQ_NONPROFIT_DB_FILENAME = "ifcdc.db";
 
 let notifyImpl: CapitalNotify = defaultCapitalNotify;
 /** Single worker: webhook fills and recovery replay share this path. */
 let capitalWorker: Promise<void> = Promise.resolve();
 const paperBySignal = new Map<string, Promise<{ filled: boolean; reason: string; orderId?: string; fillPrice?: number }>>();
 let crashHookForTests: string | null = null;
+let capitalEmergencyShutdownLatch = false;
 let capitalDb: Database | null = null;
 let capitalOpening: Promise<Database> | null = null;
 let capitalDbPathOpen: string | null = null;
@@ -142,6 +149,69 @@ let capitalDbPathOpen: string | null = null;
 export function getCapitalDbPath(): string {
   const dir = (process.env.IFCDC_DATA_DIR || "").trim() || path.join(process.cwd(), "data");
   return path.join(dir, CAPITAL_DB_FILENAME);
+}
+
+export function getCapitalBackupDir(): string {
+  const dir = (process.env.IFCDC_DATA_DIR || "").trim() || path.join(process.cwd(), "data");
+  return path.join(dir, CAPITAL_BACKUP_SUBDIR);
+}
+
+export function getCapitalBackupContract() {
+  return {
+    sourceFilename: CAPITAL_DB_FILENAME,
+    isolatedFromHqNonprofitDb: true,
+    hqNonprofitDbFilename: HQ_NONPROFIT_DB_FILENAME,
+    neverMixGrantsAt30ProductionBackup: true,
+    renderUploadEnabled: CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED,
+    subdir: CAPITAL_BACKUP_SUBDIR,
+    procedure: [
+      "Checkpoint WAL on aura_capital_paper.sqlite only.",
+      "VACUUM INTO an isolated aura_capital_backups destination (never ifcdc.db, grants, or AT-30 v2 production backup paths).",
+      "Restore only onto a file named aura_capital_paper.sqlite in an isolated directory.",
+      "Render/object-store upload remains frozen false — no production upload flag.",
+    ],
+  };
+}
+
+function sqlLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+export async function backupCapitalPaperSqlite(opts?: {
+  destDir?: string;
+}): Promise<{ ok: boolean; reason?: string; file?: string; source?: string; renderUploadEnabled: false }> {
+  const source = getCapitalDbPath();
+  if (!fs.existsSync(source)) {
+    return { ok: false, reason: "no_source_sqlite", renderUploadEnabled: false };
+  }
+  const destDir = path.resolve(opts?.destDir || getCapitalBackupDir());
+  if (isHqNonprofitOrAt30Path(destDir)) {
+    return { ok: false, reason: "capital_backup_refused_hq_nonprofit_or_at30_path", renderUploadEnabled: false };
+  }
+  if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const dest = path.join(destDir, `aura_capital_paper.${stamp}.sqlite`);
+  assertIsolatedCapitalSqlitePath(dest, "backup");
+  const db = await getCapitalDb();
+  await db.exec("PRAGMA wal_checkpoint(FULL)");
+  await db.exec(`VACUUM INTO ${sqlLiteral(dest)}`);
+  return { ok: true, file: dest, source, renderUploadEnabled: false };
+}
+
+export async function restoreCapitalPaperSqlite(opts: {
+  backupFile: string;
+  destFile: string;
+}): Promise<{ ok: boolean; destFile: string; renderUploadEnabled: false }> {
+  const backupFile = path.resolve(opts.backupFile);
+  const destFile = path.resolve(opts.destFile);
+  if (!fs.existsSync(backupFile)) throw new Error("capital_restore_backup_missing");
+  assertIsolatedCapitalSqlitePath(destFile, "restore");
+  if (isHqNonprofitOrAt30Path(backupFile)) throw new Error("capital_restore_refused_hq_nonprofit_or_at30_path");
+  const destDir = path.dirname(destFile);
+  if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+  await closeCapitalDbForTests();
+  fs.copyFileSync(backupFile, destFile);
+  return { ok: true, destFile, renderUploadEnabled: false };
 }
 
 function enqueueCapitalWork<T>(fn: () => Promise<T>): Promise<T> {
@@ -160,6 +230,7 @@ export async function closeCapitalDbForTests(): Promise<void> {
   capitalDbPathOpen = null;
   capitalWorker = Promise.resolve();
   paperBySignal.clear();
+  capitalEmergencyShutdownLatch = false;
   if (connection) await connection.close();
 }
 
@@ -208,11 +279,36 @@ export function setCapitalCrashHookForTests(hook: string | null): void {
 
 function maybeCrash(point: string): void {
   const hook = crashHookForTests || process.env.AURA_CAPITAL_CRASH_HOOK || "";
+  if (hook === "emergency_shutdown" && point === "after_begin") {
+    capitalEmergencyShutdownLatch = true;
+    return;
+  }
   if (hook !== point) return;
   if (process.env.AURA_CAPITAL_CRASH_KILL === "1") {
     process.kill(process.pid, "SIGKILL");
   }
   throw new Error(`capital_crash_hook:${point}`);
+}
+
+function isHqNonprofitOrAt30Path(target: string): boolean {
+  const resolved = path.resolve(target).replace(/\\/g, "/");
+  const base = path.basename(resolved).toLowerCase();
+  if (base === HQ_NONPROFIT_DB_FILENAME || base.startsWith(`${HQ_NONPROFIT_DB_FILENAME}-`)) return true;
+  return /at-?30|\/grants\/|nonprofit|hq-db-backup/i.test(resolved);
+}
+
+function assertIsolatedCapitalSqlitePath(target: string, role: "backup" | "restore"): void {
+  const resolved = path.resolve(target);
+  if (isHqNonprofitOrAt30Path(resolved)) {
+    throw new Error(`capital_${role}_refused_hq_nonprofit_or_at30_path`);
+  }
+  const base = path.basename(resolved);
+  if (role === "restore" && base !== CAPITAL_DB_FILENAME) {
+    throw new Error("capital_restore_requires_aura_capital_paper_sqlite");
+  }
+  if (role === "backup" && base !== CAPITAL_DB_FILENAME && !base.startsWith("aura_capital_paper.")) {
+    throw new Error("capital_backup_requires_aura_capital_paper_sqlite");
+  }
 }
 
 function isUniqueConstraint(err: unknown): boolean {
@@ -331,14 +427,17 @@ export function getIngressContract(): IngressContract {
     passphraseEquivalentToHmac: false,
     nativeTradingViewSetsHmacHeaders: false,
     hmacHeader: HMAC_HEADER_NAME,
+    ingressProofHeader: INGRESS_PROOF_HEADER_NAME,
     hmacScheme: HMAC_SCHEME,
     recommendedPath: "trusted_ingress_mtls_then_hmac",
     steps: [
       "Native TradingView alerts cannot set HMAC headers.",
       "Terminate TradingView (or a compatible forwarder) at a trusted ingress using certificate-based auth or mTLS (Cloudflare mTLS, reverse proxy client certs, or a custom signer).",
       "After the certificate check succeeds, the ingress HMAC-signs the unmodified raw body with AURA_CAPITAL_WEBHOOK_SECRET.",
-      `Forward header ${HMAC_HEADER_NAME}: ${HMAC_SCHEME}=<hex>.`,
+      `Forward header ${HMAC_HEADER_NAME}: ${HMAC_SCHEME}=<hex(HMAC_SHA256(secret, raw_body))>.`,
+      `Optionally forward ${INGRESS_PROOF_HEADER_NAME}: ${HMAC_SCHEME}=<hex(HMAC_SHA256(secret, "ingress|" + raw_body))>.`,
       "JSON passphrase is not HMAC and is insufficient by itself.",
+      "Do not paste this URL into production TradingView. Do not enable AURA_CAPITAL_ENABLED or paper ingest flags for this contract.",
     ],
   };
 }
@@ -824,6 +923,7 @@ export async function recoverCapitalEngineOnBoot(): Promise<{
       "SELECT emergency_shutdown, shutdown_reason FROM aura_capital_control WHERE id = 'default'",
     );
     const shutdown = Boolean(row?.emergency_shutdown);
+    capitalEmergencyShutdownLatch = shutdown;
     await db.run(`UPDATE aura_capital_control SET recovered_at = ?, updated_at = ? WHERE id = 'default'`, now, now);
 
     let queuedReplayed = 0;
@@ -902,6 +1002,7 @@ export async function setEmergencyShutdown(opts: {
   reason: string;
   actorEmail?: string | null;
 }): Promise<{ emergencyShutdown: boolean }> {
+  capitalEmergencyShutdownLatch = Boolean(opts.shutdown);
   if (!isCapitalModuleEnabled()) {
     return { emergencyShutdown: false };
   }
@@ -1025,7 +1126,7 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
   if (!isPaperTradingEnabled()) {
     return { filled: false, reason: "paper_disabled" };
   }
-  if (await isEmergencyShutdown()) {
+  if (capitalEmergencyShutdownLatch || (await isEmergencyShutdown())) {
     return { filled: false, reason: "emergency_shutdown" };
   }
 
@@ -1048,6 +1149,9 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
   try {
     const result = await withCapitalTransaction(async (db) => {
       maybeCrash("after_begin");
+      if (capitalEmergencyShutdownLatch) {
+        throw Object.assign(new Error("emergency_shutdown"), { capitalAbort: "emergency_shutdown" as const });
+      }
       const pos = await db.get<{ qty: number; avg_price: number; realized_pnl: number; entry_costs: number }>(
         "SELECT qty, avg_price, realized_pnl, entry_costs FROM aura_capital_paper_positions WHERE ticker = ? AND ledger_namespace = ?",
         CAPITAL_SYMBOL,
@@ -1214,6 +1318,14 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
     }
     return result;
   } catch (err) {
+    if ((err as { capitalAbort?: string }).capitalAbort === "emergency_shutdown") {
+      const db = await getCapitalDb();
+      await db.run(
+        `UPDATE aura_capital_signals SET status = 'blocked_shutdown', error = 'emergency_shutdown' WHERE id = ?`,
+        signalId,
+      );
+      return { filled: false, reason: "emergency_shutdown" };
+    }
     if (isUniqueConstraint(err)) {
       const db = await getCapitalDb();
       await db.run(`UPDATE aura_capital_signals SET status = 'paper_filled', error = NULL WHERE id = ?`, signalId);
@@ -1595,7 +1707,7 @@ export async function getCapitalAnalytics(): Promise<CapitalAnalytics> {
     valuationBasis: "last_accepted_signal_price" as const,
     valuationIsLiveMarket: false as const,
     valuationLabel:
-      "Signal-based paper valuation using the last accepted webhook order/close price. Not a live market quote.",
+      "Signal-based paper valuation using the last accepted (non-rejected) webhook order/close price. Not a live market quote.",
     riskMetricBasis: "fill_based_paper_equity_marks" as const,
     riskMetricsAreLiveMarkToMarket: false as const,
     sharpeLabel:
@@ -1625,7 +1737,13 @@ export async function getCapitalAnalytics(): Promise<CapitalAnalytics> {
     CAPITAL_LEDGER_NAMESPACE,
   );
   const last = await db.get<{ price: number }>(
-    "SELECT price FROM aura_capital_signals ORDER BY received_at DESC LIMIT 1",
+    `SELECT price FROM aura_capital_signals
+     WHERE ledger_namespace = ?
+       AND status NOT LIKE ?
+       AND status != 'blocked_shutdown'
+     ORDER BY received_at DESC LIMIT 1`,
+    CAPITAL_LEDGER_NAMESPACE,
+    `${CAPITAL_TERMINAL_REJECT_PREFIX}%`,
   );
   const qty = Number(pos?.qty ?? 0);
   const avg = Number(pos?.avg_price ?? 0);
@@ -1663,7 +1781,7 @@ export async function getCapitalAnalytics(): Promise<CapitalAnalytics> {
     valuationBasis: "last_accepted_signal_price",
     valuationIsLiveMarket: false,
     valuationLabel:
-      "Signal-based paper valuation using the last accepted webhook order/close price. Not a live market quote.",
+      "Signal-based paper valuation using the last accepted (non-rejected) webhook order/close price. Not a live market quote.",
     riskMetricBasis: "fill_based_paper_equity_marks",
     riskMetricsAreLiveMarkToMarket: false,
     sharpeLabel:
@@ -1948,8 +2066,10 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
       lastSignalAgeMs: lastAgeMs,
       lastSignalStatus: last?.status || null,
       stale: lastAgeMs != null && lastAgeMs > 2 * 60 * 60 * 1000,
-      architecture: "in-process HQ monitor (not a microservice)",
+      architecture: "in-process HQ Express process / in-process monitor (not client-only; not a microservice)",
+      independentOfFounderDevice: true,
     },
+    backup: getCapitalBackupContract(),
     analytics,
     deployment: {
       readyForProduction: false,
