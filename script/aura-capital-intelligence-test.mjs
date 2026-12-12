@@ -56,8 +56,11 @@ const {
   getCapitalDbPath,
   backupCapitalPaperSqlite,
   restoreCapitalPaperSqlite,
+  backupCapitalRecoverySet,
+  restoreCapitalRecoverySet,
   getCapitalBackupContract,
   inspectCapitalPaperSqlite,
+  inspectCapitalShutdownSqlite,
   reconcileInspectedCapitalPaper,
   isEmergencyShutdown,
   CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED,
@@ -473,6 +476,9 @@ assert(simRecon.ok && simRecon.positionQty === 0, `simulated buy-sell accounting
 const bakContract = getCapitalBackupContract();
 assert(bakContract.renderUploadEnabled === false && CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED === false, "capital backup render upload frozen false");
 assert(bakContract.neverMixAt30V2HqBackups === true, "capital backup never mixes AT-30 v2 HQ backups");
+assert(bakContract.preservesShutdownLatchInRecovery === true && bakContract.atomicNoOverwrite === true, "recovery set preserves both sqlite files atomically");
+assert(bakContract.ifcdcDataDirCompatible === true, "recovery destinations are IFCDC_DATA_DIR compatible");
+assert(Array.isArray(bakContract.sourceFilenames) && bakContract.sourceFilenames.includes(CAPITAL_SHUTDOWN_FILENAME), "backup contract lists shutdown sqlite");
 const bak = await backupCapitalPaperSqlite({ destDir: path.join(tmp, "aura_capital_backups") });
 assert(bak.ok && bak.file && bak.file.includes("aura_capital_paper"), `isolated capital backup (${bak.reason || bak.file})`);
 assert(!String(bak.file).includes("ifcdc.db"), "capital backup is not HQ nonprofit ifcdc.db");
@@ -537,6 +543,54 @@ const refusedAliasBackup = await backupCapitalPaperSqlite({ destDir: at30Alias }
 assert(refusedAliasBackup.ok === false, "backup protects destDir symlink into AT-30 path");
 const refusedHqDir = await backupCapitalPaperSqlite({ destDir: at30Dir });
 assert(refusedHqDir.ok === false, "backup refuses AT-30 / HQ backup destination");
+
+const shutdownBeforeSet = await setEmergencyShutdown({ shutdown: true, reason: "isolated recovery-set test", actorEmail: "founder@ifcdc.org" });
+assert(shutdownBeforeSet.emergencyShutdown === true, "emergency shutdown latch set before recovery backup");
+assert(fs.existsSync(path.join(process.env.IFCDC_DATA_DIR, CAPITAL_SHUTDOWN_FILENAME)), "shutdown sqlite exists under IFCDC_DATA_DIR");
+const recoveryBak = await backupCapitalRecoverySet({ destDir: path.join(tmp, "aura_capital_recovery") });
+assert(recoveryBak.ok && recoveryBak.paper.ok && recoveryBak.shutdown.ok, `recovery set backs up paper+shutdown (${recoveryBak.reason})`);
+assert(recoveryBak.renderUploadEnabled === false, "recovery set upload frozen false");
+assert(String(recoveryBak.shutdown.file).includes("aura_capital_shutdown"), "shutdown backup filename identity");
+const recoveryDest = path.join(tmp, "capital-recovery-dest");
+const recoveryRestored = await restoreCapitalRecoverySet({
+  paperBackupFile: recoveryBak.paper.file,
+  shutdownBackupFile: recoveryBak.shutdown.file,
+  destDir: recoveryDest,
+});
+assert(recoveryRestored.ok && recoveryRestored.paper.ok && recoveryRestored.shutdown?.ok, "recovery restore writes both capital sqlite files");
+assert(recoveryRestored.paper.integrity === "ok" && recoveryRestored.paper.reconciliationOk === true, "restored paper integrity + accounting");
+assert(recoveryRestored.shutdown.integrity === "ok" && recoveryRestored.shutdown.emergencyShutdown === true, "restored shutdown latch identity and flag");
+assert(fs.existsSync(path.join(recoveryDest, CAPITAL_DB_FILENAME)), "restored paper lives at IFCDC_DATA_DIR basename");
+assert(fs.existsSync(path.join(recoveryDest, CAPITAL_SHUTDOWN_FILENAME)), "restored shutdown lives at IFCDC_DATA_DIR basename");
+const restoredShutdownInspect = await inspectCapitalShutdownSqlite(path.join(recoveryDest, CAPITAL_SHUTDOWN_FILENAME));
+assert(restoredShutdownInspect.ok && restoredShutdownInspect.emergencyShutdown === true, "opened restored shutdown DB");
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = recoveryDest;
+assert(await isEmergencyShutdown(), "restored IFCDC_DATA_DIR shutdown latch is active");
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+let recoveryExistingThrew = false;
+try {
+  await restoreCapitalRecoverySet({
+    paperBackupFile: recoveryBak.paper.file,
+    shutdownBackupFile: recoveryBak.shutdown.file,
+    destDir: recoveryDest,
+  });
+} catch (error) {
+  recoveryExistingThrew = String(error?.message || error).includes("capital_restore_refuses_existing_destination");
+}
+assert(recoveryExistingThrew, "recovery restore refuses existing dest files");
+let recoveryMixThrew = false;
+try {
+  await restoreCapitalRecoverySet({
+    paperBackupFile: recoveryBak.paper.file,
+    shutdownBackupFile: recoveryBak.shutdown.file,
+    destDir: path.join(tmp, "ifcdc.db-parent", "ifcdc.db"),
+  });
+} catch {
+  recoveryMixThrew = true;
+}
+assert(recoveryMixThrew, "recovery restore refuses HQ nonprofit dest dir");
 
 await closeTestDbs();
 process.env.IFCDC_DATA_DIR = path.join(tmp, "data");

@@ -39,7 +39,7 @@
 | Architecture freeze | PASS — HQ-only files |
 | Merge / deploy / autoDeploy / live flags | **NOT authorized** |
 | Rejected signals excluded from valuation | PASS — lastPrice ignores `rejected_*` / `blocked_shutdown` |
-| Isolated capital sqlite backup/restore | PASS — paper identity (`aura_capital_paper.sqlite` / `AURA_CAPITAL_PAPER`); refuses `ifcdc.db`, production dests, existing dest files, symlink aliases, AT-30 v2 HQ paths; restored file opened for integrity_check + P&amp;L reconciliation |
+| Isolated capital sqlite backup/restore | PASS — paper + shutdown recovery set (`aura_capital_paper.sqlite` / `aura_capital_shutdown.sqlite`); atomic no-overwrite; refuses `ifcdc.db`, production dests, existing dest files, symlink aliases, AT-30 v2 HQ paths; restored paper opened for integrity_check + P&amp;L; restored latch identity + flag; `IFCDC_DATA_DIR` layout |
 | Emergency shutdown during active fill | PASS — independent `aura_capital_shutdown.sqlite` latch; uncommitted fills after order/ledger insert abort and roll back; latch survives rollback and process-kill |
 | Simulated long-only buy then flatten sell | PASS — isolated temp dir; not live TV |
 | Founder HQ API flags-off | PASS — authenticated GET command-center/signals/ledger/audit **200** read-only; unauthenticated **401**; shutdown/webhook **503** `module_disabled` |
