@@ -51,6 +51,11 @@ const {
   normalizeAction,
   closeCapitalDbForTests,
   getCapitalDbPath,
+  backupCapitalPaperSqlite,
+  restoreCapitalPaperSqlite,
+  getCapitalBackupContract,
+  CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED,
+  CAPITAL_DB_FILENAME,
   CAPITAL_TERMINAL_REJECT_PREFIX,
   PASSPHRASE_EQUIVALENT_TO_HMAC,
   TRADINGVIEW_NATIVE_SETS_HMAC_HEADERS,
@@ -254,6 +259,22 @@ const halted = await ingestTradingViewWebhook({ rawBody: sHalt.raw, signatureHea
 assert(halted.blocked === true && halted.accepted === false, "emergency shutdown blocks paper after recovery");
 await setEmergencyShutdown({ shutdown: false, reason: "test resume" });
 
+setCapitalCrashHookForTests("emergency_shutdown");
+const pMid = payload({ order_id: "shutdown-mid-fill", order_price: 420 });
+const sMid = signed(pMid);
+const midHalt = await ingestTradingViewWebhook({ rawBody: sMid.raw, signatureHeader: sMid.sig, processAsync: false });
+assert(
+  midHalt.paper?.filled === false && midHalt.paper?.reason === "emergency_shutdown",
+  `emergency shutdown during active fill aborts (${midHalt.paper?.reason})`,
+);
+const midRows = await listCapitalSignals(30);
+assert(
+  midRows.some((r) => r.id === midHalt.signalId && (r.status === "blocked_shutdown" || String(r.status).includes("emergency"))),
+  "mid-fill shutdown leaves signal blocked, not filled",
+);
+setCapitalCrashHookForTests(null);
+await setEmergencyShutdown({ shutdown: false, reason: "test resume after mid-fill abort" });
+
 const snap = await getCommandCenterSnapshot("https://ifcdc.org");
 assert(snap.webhook.proposedUrl === `https://ifcdc.org${CAPITAL_WEBHOOK_PATH}`, "proposed webhook URL");
 assert(snap.webhook.hmacRequired === true && snap.webhook.passphraseEquivalentToHmac === false, "snapshot HMAC required");
@@ -361,6 +382,76 @@ assert(
   noShortRows.some((r) => r.id === noShort.signalId && r.status === `${CAPITAL_TERMINAL_REJECT_PREFIX}would_open_short`),
   "flat sell reaches terminal rejected_would_open_short",
 );
+
+await closeTestDbs();
+const simDir = path.join(tmp, "sim-buy-sell");
+fs.mkdirSync(simDir, { recursive: true });
+process.env.IFCDC_DATA_DIR = simDir;
+process.env.AURA_CAPITAL_ENABLED = "true";
+process.env.AURA_CAPITAL_PAPER_TRADING_ENABLED = "true";
+const buySimBody = payload({ order_id: "sim-buy-1", contracts: 1, order_price: 400 });
+const buySimSigned = signed(buySimBody);
+const buySim = await ingestTradingViewWebhook({
+  rawBody: buySimSigned.raw,
+  signatureHeader: buySimSigned.sig,
+  processAsync: false,
+});
+assert(buySim.accepted && buySim.paper?.filled, "controlled simulated buy fills");
+const snapBuy = await getCommandCenterSnapshot("https://ifcdc.org");
+assert(snapBuy.analytics.positionQty === 1, "simulated buy opens long qty 1");
+assert(Number(snapBuy.analytics.lastPrice) === 400, "valuation uses accepted buy price");
+const rejectVal = payload({ action: "enter_short", order_id: "reject-val-price", order_price: 999 });
+const rejectValSigned = signed(rejectVal);
+const rejectValIngest = await ingestTradingViewWebhook({
+  rawBody: rejectValSigned.raw,
+  signatureHeader: rejectValSigned.sig,
+  processAsync: false,
+});
+assert(rejectValIngest.accepted === false, "rejected short is not accepted");
+const snapRejectVal = await getCommandCenterSnapshot("https://ifcdc.org");
+assert(Number(snapRejectVal.analytics.lastPrice) === 400, "rejected 999 price is excluded from portfolio valuation");
+assert(Number(snapRejectVal.analytics.lastPrice) !== 999, "valuation lastPrice is not the rejected signal");
+const sellSimBody = payload({
+  action: "sell",
+  contracts: 1,
+  order_id: "sim-sell-flatten",
+  order_price: 410,
+  market_position: "flat",
+  prev_market_position: "long",
+});
+const sellSimSigned = signed(sellSimBody);
+const sellSim = await ingestTradingViewWebhook({
+  rawBody: sellSimSigned.raw,
+  signatureHeader: sellSimSigned.sig,
+  processAsync: false,
+});
+assert(sellSim.accepted && sellSim.paper?.filled, "controlled simulated long-only flatten sell fills");
+const snapFlat = await getCommandCenterSnapshot("https://ifcdc.org");
+assert(snapFlat.analytics.positionQty === 0, "flatten sell closes the long");
+const simRecon = await reconcileCapitalAccounting();
+assert(simRecon.ok && simRecon.positionQty === 0, `simulated buy-sell accounting (${simRecon.issues.join(",")})`);
+
+const bakContract = getCapitalBackupContract();
+assert(bakContract.renderUploadEnabled === false && CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED === false, "capital backup render upload frozen false");
+const bak = await backupCapitalPaperSqlite({ destDir: path.join(tmp, "aura_capital_backups") });
+assert(bak.ok && bak.file && bak.file.includes("aura_capital_paper"), `isolated capital backup (${bak.reason || bak.file})`);
+assert(!String(bak.file).includes("ifcdc.db"), "capital backup is not HQ nonprofit ifcdc.db");
+const restoreDir = path.join(tmp, "capital-restore");
+const restoreDest = path.join(restoreDir, CAPITAL_DB_FILENAME);
+const restored = await restoreCapitalPaperSqlite({ backupFile: bak.file, destFile: restoreDest });
+assert(restored.ok && restored.destFile.endsWith(CAPITAL_DB_FILENAME), "capital restore writes aura_capital_paper.sqlite only");
+let mixThrew = false;
+try {
+  await restoreCapitalPaperSqlite({ backupFile: bak.file, destFile: path.join(tmp, "ifcdc.db") });
+} catch {
+  mixThrew = true;
+}
+assert(mixThrew, "restore refuses HQ nonprofit ifcdc.db destination");
+const refusedHqDir = await backupCapitalPaperSqlite({ destDir: path.join(tmp, "at30-hq-backups") });
+assert(refusedHqDir.ok === false, "backup refuses AT-30 / HQ backup destination");
+
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
 
 const recon = await reconcileCapitalAccounting();
 assert(recon.ok, `accounting reconciliation (${recon.issues.join(",")})`);

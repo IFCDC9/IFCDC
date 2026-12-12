@@ -38,6 +38,11 @@
 | In-process monitor (not a new microservice) | PASS |
 | Architecture freeze | PASS — HQ-only files |
 | Merge / deploy / autoDeploy / live flags | **NOT authorized** |
+| Rejected signals excluded from valuation | PASS — lastPrice ignores `rejected_*` / `blocked_shutdown` |
+| Isolated capital sqlite backup/restore | PASS — `aura_capital_paper.sqlite` only; refuses `ifcdc.db` / AT-30 paths; Render upload frozen false |
+| Emergency shutdown during active fill | PASS — in-memory latch aborts in-transaction fill |
+| Simulated long-only buy then flatten sell | PASS — isolated temp dir; not live TV |
+| Founder HQ API flags-off | PASS — authenticated GET command-center/signals/ledger/audit **200** read-only; unauthenticated **401**; shutdown/webhook **503** `module_disabled` |
 
 ## HMAC vs passphrase decision
 
