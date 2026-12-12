@@ -11,7 +11,10 @@ import os from "node:os";
 import path from "node:path";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aura-capital-"));
-process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+const crashChild = process.argv.includes("--crash-child");
+if (!crashChild) {
+  process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+}
 process.env.AURA_CAPITAL_ENABLED = process.env.AURA_CAPITAL_ENABLED || "true";
 process.env.AURA_CAPITAL_WEBHOOK_SECRET = "ifcdc-capital-dev-secret-do-not-use-live-32";
 process.env.AURA_CAPITAL_LIVE_TRADING_ENABLED = "true";
@@ -54,8 +57,12 @@ const {
   backupCapitalPaperSqlite,
   restoreCapitalPaperSqlite,
   getCapitalBackupContract,
+  inspectCapitalPaperSqlite,
+  reconcileInspectedCapitalPaper,
+  isEmergencyShutdown,
   CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED,
   CAPITAL_DB_FILENAME,
+  CAPITAL_SHUTDOWN_FILENAME,
   CAPITAL_TERMINAL_REJECT_PREFIX,
   PASSPHRASE_EQUIVALENT_TO_HMAC,
   TRADINGVIEW_NATIVE_SETS_HMAC_HEADERS,
@@ -78,22 +85,6 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 setCapitalNotifyForTests(async () => {});
-
-if (process.argv.includes("--crash-child")) {
-  setCapitalCrashHookForTests("after_order_insert");
-  const crashPayload = payload({ order_id: "crash-fill-1" });
-  const crashSigned = signed(crashPayload);
-  try {
-    await ingestTradingViewWebhook({
-      rawBody: crashSigned.raw,
-      signatureHeader: crashSigned.sig,
-      processAsync: false,
-    });
-  } catch (error) {
-    console.error(String(error?.message || error));
-  }
-  process.exit(2);
-}
 
 const SECRET = process.env.AURA_CAPITAL_WEBHOOK_SECRET;
 let fail = 0;
@@ -126,6 +117,22 @@ function signed(bodyObj) {
   const raw = JSON.stringify(bodyObj);
   const sig = `sha256=${createHmac("sha256", SECRET).update(raw, "utf8").digest("hex")}`;
   return { raw, sig };
+}
+
+if (crashChild) {
+  setCapitalCrashHookForTests("after_order_insert");
+  const crashPayload = payload({ order_id: "crash-fill-1" });
+  const crashSigned = signed(crashPayload);
+  try {
+    await ingestTradingViewWebhook({
+      rawBody: crashSigned.raw,
+      signatureHeader: crashSigned.sig,
+      processAsync: false,
+    });
+  } catch (error) {
+    console.error(String(error?.message || error));
+  }
+  process.exit(2);
 }
 
 const live = liveTradingStatus();
@@ -274,6 +281,38 @@ assert(
 );
 setCapitalCrashHookForTests(null);
 await setEmergencyShutdown({ shutdown: false, reason: "test resume after mid-fill abort" });
+
+process.env.AURA_CAPITAL_MAX_POSITION_QTY = "20";
+
+async function assertUncommittedShutdown(hook, orderId) {
+  setCapitalCrashHookForTests(hook);
+  const before = await reconcileCapitalAccounting();
+  const body = payload({ order_id: orderId, order_price: 421 });
+  const signedBody = signed(body);
+  const result = await ingestTradingViewWebhook({
+    rawBody: signedBody.raw,
+    signatureHeader: signedBody.sig,
+    processAsync: false,
+  });
+  assert(
+    result.paper?.filled === false && result.paper?.reason === "emergency_shutdown",
+    `${hook} prevents uncommitted paper fill (${result.paper?.reason})`,
+  );
+  const after = await reconcileCapitalAccounting();
+  assert(after.fillCount === before.fillCount, `${hook} committed no fill`);
+  assert((await isEmergencyShutdown()) === true, `${hook} latch set before close`);
+  await closeTestDbs();
+  process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+  assert((await isEmergencyShutdown()) === true, `${hook} latch still set after fill rollback`);
+  const recoveredLatch = await recoverCapitalEngineOnBoot();
+  assert(recoveredLatch.emergencyShutdown === true, `${hook} recovered latch after rollback`);
+  setCapitalCrashHookForTests(null);
+  await setEmergencyShutdown({ shutdown: false, reason: `test resume after ${hook}` });
+}
+
+await assertUncommittedShutdown("emergency_shutdown:after_order_insert", "shutdown-after-order");
+await assertUncommittedShutdown("emergency_shutdown:after_ledger", "shutdown-after-ledger");
+await assertUncommittedShutdown("emergency_shutdown:before_commit", "shutdown-before-commit");
 
 const snap = await getCommandCenterSnapshot("https://ifcdc.org");
 assert(snap.webhook.proposedUrl === `https://ifcdc.org${CAPITAL_WEBHOOK_PATH}`, "proposed webhook URL");
@@ -433,6 +472,7 @@ assert(simRecon.ok && simRecon.positionQty === 0, `simulated buy-sell accounting
 
 const bakContract = getCapitalBackupContract();
 assert(bakContract.renderUploadEnabled === false && CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED === false, "capital backup render upload frozen false");
+assert(bakContract.neverMixAt30V2HqBackups === true, "capital backup never mixes AT-30 v2 HQ backups");
 const bak = await backupCapitalPaperSqlite({ destDir: path.join(tmp, "aura_capital_backups") });
 assert(bak.ok && bak.file && bak.file.includes("aura_capital_paper"), `isolated capital backup (${bak.reason || bak.file})`);
 assert(!String(bak.file).includes("ifcdc.db"), "capital backup is not HQ nonprofit ifcdc.db");
@@ -440,6 +480,18 @@ const restoreDir = path.join(tmp, "capital-restore");
 const restoreDest = path.join(restoreDir, CAPITAL_DB_FILENAME);
 const restored = await restoreCapitalPaperSqlite({ backupFile: bak.file, destFile: restoreDest });
 assert(restored.ok && restored.destFile.endsWith(CAPITAL_DB_FILENAME), "capital restore writes aura_capital_paper.sqlite only");
+assert(restored.integrity === "ok" && restored.reconciliationOk === true, "restore reports integrity_check and reconciliation");
+assert(restored.ledgerRows > 0, "restore inspected actual ledger rows");
+const restoredInspect = await inspectCapitalPaperSqlite(restored.destFile);
+assert(restoredInspect.ok && restoredInspect.integrity === "ok", "opened restored DB integrity_check ok");
+assert(restoredInspect.tables.includes("aura_capital_paper_ledger"), "restored DB has paper ledger table");
+assert(restoredInspect.tables.includes("aura_capital_paper_orders"), "restored DB has paper orders table");
+assert(restoredInspect.ledgerRows === restored.ledgerRows && restoredInspect.ledgerRows > 0, "restored DB ledger row count");
+assert(restoredInspect.ledgerNamespace === CAPITAL_LEDGER_NAMESPACE, "restored DB paper namespace identity");
+assert(typeof restoredInspect.realizedPnl === "number", "restored DB realized P&L present");
+const restoredRecon = await reconcileInspectedCapitalPaper(restored.destFile);
+assert(restoredRecon.ok, `restored DB accounting reconciliation (${restoredRecon.issues.join(",")})`);
+assert(restoredRecon.fillCount === restored.fillCount, "restored DB fill count matches inspected contents");
 let mixThrew = false;
 try {
   await restoreCapitalPaperSqlite({ backupFile: bak.file, destFile: path.join(tmp, "ifcdc.db") });
@@ -447,7 +499,43 @@ try {
   mixThrew = true;
 }
 assert(mixThrew, "restore refuses HQ nonprofit ifcdc.db destination");
-const refusedHqDir = await backupCapitalPaperSqlite({ destDir: path.join(tmp, "at30-hq-backups") });
+let existingThrew = false;
+try {
+  await restoreCapitalPaperSqlite({ backupFile: bak.file, destFile: restoreDest });
+} catch (error) {
+  existingThrew = String(error?.message || error).includes("capital_restore_refuses_existing_destination");
+}
+assert(existingThrew, "restore refuses existing destination file");
+let prodThrew = false;
+try {
+  await restoreCapitalPaperSqlite({
+    backupFile: bak.file,
+    destFile: path.join("/opt/render/project/src/data", CAPITAL_DB_FILENAME),
+  });
+} catch {
+  prodThrew = true;
+}
+assert(prodThrew, "restore refuses production destination");
+const aliasDir = path.join(tmp, "capital-alias");
+fs.mkdirSync(aliasDir, { recursive: true });
+const hqTrap = path.join(tmp, "ifcdc.db");
+fs.writeFileSync(hqTrap, "not-a-capital-ledger");
+const aliasDest = path.join(aliasDir, CAPITAL_DB_FILENAME);
+fs.symlinkSync(hqTrap, aliasDest);
+let aliasThrew = false;
+try {
+  await restoreCapitalPaperSqlite({ backupFile: bak.file, destFile: aliasDest });
+} catch {
+  aliasThrew = true;
+}
+assert(aliasThrew, "restore protects realpath/symlink aliases away from ifcdc.db");
+const at30Dir = path.join(tmp, "at30-hq-backups");
+fs.mkdirSync(at30Dir, { recursive: true });
+const at30Alias = path.join(tmp, "capital-backups-alias");
+fs.symlinkSync(at30Dir, at30Alias);
+const refusedAliasBackup = await backupCapitalPaperSqlite({ destDir: at30Alias });
+assert(refusedAliasBackup.ok === false, "backup protects destDir symlink into AT-30 path");
+const refusedHqDir = await backupCapitalPaperSqlite({ destDir: at30Dir });
 assert(refusedHqDir.ok === false, "backup refuses AT-30 / HQ backup destination");
 
 await closeTestDbs();
@@ -535,11 +623,15 @@ await closeTestDbs();
 process.env.IFCDC_DATA_DIR = crashDir;
 const recoveredKill = await recoverCapitalEngineOnBoot();
 assert(recoveredKill.recovered === true, "queued-signal recovery after kill");
+assert(recoveredKill.emergencyShutdown === true, "kill after insert persisted independent shutdown latch");
+assert(fs.existsSync(path.join(crashDir, CAPITAL_SHUTDOWN_FILENAME)), "shutdown sqlite survived fill process kill");
 const reconKill = await reconcileCapitalAccounting();
 assert(reconKill.ok, `kill recovery accounting (${reconKill.issues.join(",")})`);
+assert(reconKill.fillCount === 0, "kill after insert before commit left no fill");
 assert(reconKill.fillCount === reconKill.ledgerFillCount, "exactly-once ledger effects after crash recovery");
 const recoveredKill2 = await recoverCapitalEngineOnBoot();
 assert(recoveredKill2.queuedReplayed === 0, "second recovery does not double-apply ledger");
+assert(recoveredKill2.emergencyShutdown === true, "latch remains after rollback and recovery");
 
 stopCapitalSignalMonitor();
 

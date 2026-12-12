@@ -128,6 +128,8 @@ export interface IngestResult {
 type CapitalNotify = (evt: { kind: string; title: string; message: string; dedupeKey?: string }) => Promise<void>;
 
 export const CAPITAL_DB_FILENAME = "aura_capital_paper.sqlite";
+/** Independent of the paper fill transaction — survives fill ROLLBACK. Not AT-30 / ifcdc.db. */
+export const CAPITAL_SHUTDOWN_FILENAME = "aura_capital_shutdown.sqlite";
 export const CAPITAL_NOTIFY_WINDOW_MS = 15 * 60 * 1000;
 export const CAPITAL_TERMINAL_REJECT_PREFIX = "rejected_";
 /** Frozen false — Capital backups are local-only and never mix with HQ/AT-30/grants uploads. */
@@ -145,10 +147,17 @@ let capitalEmergencyShutdownLatch = false;
 let capitalDb: Database | null = null;
 let capitalOpening: Promise<Database> | null = null;
 let capitalDbPathOpen: string | null = null;
+let shutdownDb: Database | null = null;
+let shutdownDbPathOpen: string | null = null;
 
 export function getCapitalDbPath(): string {
   const dir = (process.env.IFCDC_DATA_DIR || "").trim() || path.join(process.cwd(), "data");
   return path.join(dir, CAPITAL_DB_FILENAME);
+}
+
+export function getCapitalShutdownPath(): string {
+  const dir = (process.env.IFCDC_DATA_DIR || "").trim() || path.join(process.cwd(), "data");
+  return path.join(dir, CAPITAL_SHUTDOWN_FILENAME);
 }
 
 export function getCapitalBackupDir(): string {
@@ -162,12 +171,18 @@ export function getCapitalBackupContract() {
     isolatedFromHqNonprofitDb: true,
     hqNonprofitDbFilename: HQ_NONPROFIT_DB_FILENAME,
     neverMixGrantsAt30ProductionBackup: true,
+    neverMixAt30V2HqBackups: true,
+    shutdownLatchFilename: CAPITAL_SHUTDOWN_FILENAME,
+    shutdownLatchIndependentOfFillTxn: true,
     renderUploadEnabled: CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED,
     subdir: CAPITAL_BACKUP_SUBDIR,
     procedure: [
+      "Verify source identity: canonical basename aura_capital_paper.sqlite / paper ledger tables (not ifcdc.db).",
       "Checkpoint WAL on aura_capital_paper.sqlite only.",
-      "VACUUM INTO an isolated aura_capital_backups destination (never ifcdc.db, grants, or AT-30 v2 production backup paths).",
-      "Restore only onto a file named aura_capital_paper.sqlite in an isolated directory.",
+      "VACUUM INTO an isolated aura_capital_backups destination (never ifcdc.db, grants, production, or AT-30 v2 HQ backup paths).",
+      "Protect path aliases via realpath/symlink resolution before copy.",
+      "Restore only onto a non-existing file named aura_capital_paper.sqlite in an isolated directory.",
+      "Open the restored file: PRAGMA integrity_check plus accounting reconciliation on actual rows/P&L.",
       "Render/object-store upload remains frozen false — no production upload flag.",
     ],
   };
@@ -177,41 +192,280 @@ function sqlLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
+function resolveCanonicalPath(target: string): string {
+  const abs = path.resolve(target);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    const parent = path.dirname(abs);
+    try {
+      return path.join(fs.realpathSync(parent), path.basename(abs));
+    } catch {
+      return abs;
+    }
+  }
+}
+
+function isProductionDestination(target: string): boolean {
+  const resolved = resolveCanonicalPath(target).replace(/\\/g, "/").toLowerCase();
+  if (resolved.includes("/opt/render")) return true;
+  if (resolved.includes("ifcdc.db.prod")) return true;
+  if (/(^|\/)prod(uction)?\//.test(resolved) && resolved.includes(HQ_NONPROFIT_DB_FILENAME)) return true;
+  return false;
+}
+
+async function openIsolatedSqlite(filename: string): Promise<Database> {
+  return open({ filename, driver: sqlite3.Database });
+}
+
+export async function inspectCapitalPaperSqlite(sqliteFile: string): Promise<{
+  ok: boolean;
+  reason?: string;
+  file: string;
+  integrity: string;
+  tables: string[];
+  ledgerRows: number;
+  fillCount: number;
+  realizedPnl: number;
+  cash: number;
+  positionQty: number;
+  ledgerNamespace: string | null;
+}> {
+  const file = resolveCanonicalPath(sqliteFile);
+  const empty = {
+    ok: false,
+    file,
+    integrity: "missing",
+    tables: [] as string[],
+    ledgerRows: 0,
+    fillCount: 0,
+    realizedPnl: 0,
+    cash: 0,
+    positionQty: 0,
+    ledgerNamespace: null as string | null,
+  };
+  if (!fs.existsSync(file)) return { ...empty, reason: "sqlite_missing" };
+  const identity = await assertCapitalPaperDbIdentity(file, "inspect");
+  if (!identity.ok) return { ...empty, reason: identity.reason, integrity: identity.integrity || "identity_failed" };
+  const db = await openIsolatedSqlite(file);
+  try {
+    const ic = await db.get<{ integrity_check: string }>("PRAGMA integrity_check");
+    const integrity = String(ic?.integrity_check || "");
+    const tableRows = await db.all<{ name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`,
+    );
+    const tables = (Array.isArray(tableRows) ? tableRows : []).map((row) => row.name);
+    const ledgerRows = Number(
+      (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM aura_capital_paper_ledger`))?.c ?? 0,
+    );
+    const fillCount = Number(
+      (
+        await db.get<{ c: number }>(
+          `SELECT COUNT(*) as c FROM aura_capital_paper_ledger WHERE entry_type = 'paper_fill'`,
+        )
+      )?.c ?? 0,
+    );
+    const pos = await db.get<{ qty: number; realized_pnl: number }>(
+      `SELECT qty, realized_pnl FROM aura_capital_paper_positions WHERE ticker = ? LIMIT 1`,
+      CAPITAL_SYMBOL,
+    );
+    const cashRow = await db.get<{ cash_after: number }>(
+      `SELECT cash_after FROM aura_capital_paper_ledger ORDER BY created_at DESC LIMIT 1`,
+    );
+    const nsRow = await db.get<{ ledger_namespace: string }>(
+      `SELECT ledger_namespace FROM aura_capital_paper_ledger LIMIT 1`,
+    );
+    return {
+      ok: integrity === "ok",
+      reason: integrity === "ok" ? undefined : "integrity_check_failed",
+      file,
+      integrity,
+      tables,
+      ledgerRows,
+      fillCount,
+      realizedPnl: Number(pos?.realized_pnl ?? 0),
+      cash: Number(cashRow?.cash_after ?? 0),
+      positionQty: Number(pos?.qty ?? 0),
+      ledgerNamespace: nsRow?.ledger_namespace || null,
+    };
+  } finally {
+    await db.close();
+  }
+}
+
+export async function reconcileInspectedCapitalPaper(sqliteFile: string): Promise<{
+  ok: boolean;
+  issues: string[];
+  cash: number;
+  positionQty: number;
+  fillCount: number;
+  ledgerFillCount: number;
+  realizedPnl: number;
+}> {
+  const file = resolveCanonicalPath(sqliteFile);
+  const db = await openIsolatedSqlite(file);
+  try {
+    const issues: string[] = [];
+    const ic = await db.get<{ integrity_check: string }>("PRAGMA integrity_check");
+    if (String(ic?.integrity_check) !== "ok") issues.push("integrity_check_failed");
+    const rows = await db.all<{ amount: number; cash_after: number }>(
+      `SELECT amount, cash_after FROM aura_capital_paper_ledger
+       WHERE ledger_namespace = ? AND fund_class = ? ORDER BY created_at ASC`,
+      CAPITAL_LEDGER_NAMESPACE,
+      CAPITAL_FUND_CLASS,
+    );
+    const ledger = Array.isArray(rows) ? rows : [];
+    let running = 0;
+    for (const row of ledger) {
+      running += Number(row.amount);
+      if (Math.abs(running - Number(row.cash_after)) > 0.0001) {
+        issues.push("ledger_cash_after_mismatch");
+        break;
+      }
+    }
+    const pos = await db.get<{ qty: number; realized_pnl: number }>(
+      "SELECT qty, realized_pnl FROM aura_capital_paper_positions WHERE ticker = ? AND ledger_namespace = ?",
+      CAPITAL_SYMBOL,
+      CAPITAL_LEDGER_NAMESPACE,
+    );
+    const qty = Number(pos?.qty ?? 0);
+    if (qty < 0) issues.push("negative_position_not_allowed_long_only");
+    const fillCount = Number(
+      (
+        await db.get<{ c: number }>(
+          "SELECT COUNT(*) as c FROM aura_capital_paper_orders WHERE status = 'filled' AND ledger_namespace = ?",
+          CAPITAL_LEDGER_NAMESPACE,
+        )
+      )?.c ?? 0,
+    );
+    const ledgerFillCount = Number(
+      (
+        await db.get<{ c: number }>(
+          "SELECT COUNT(*) as c FROM aura_capital_paper_ledger WHERE entry_type = 'paper_fill' AND ledger_namespace = ?",
+          CAPITAL_LEDGER_NAMESPACE,
+        )
+      )?.c ?? 0,
+    );
+    if (fillCount !== ledgerFillCount) issues.push("order_ledger_fill_count_mismatch");
+    const cash = Number(
+      (
+        await db.get<{ cash_after: number }>(
+          `SELECT cash_after FROM aura_capital_paper_ledger
+           WHERE ledger_namespace = ? AND fund_class = ?
+           ORDER BY created_at DESC LIMIT 1`,
+          CAPITAL_LEDGER_NAMESPACE,
+          CAPITAL_FUND_CLASS,
+        )
+      )?.cash_after ?? 0,
+    );
+    return {
+      ok: issues.length === 0,
+      issues,
+      cash,
+      positionQty: qty,
+      fillCount,
+      ledgerFillCount,
+      realizedPnl: Number(pos?.realized_pnl ?? 0),
+    };
+  } finally {
+    await db.close();
+  }
+}
+
 export async function backupCapitalPaperSqlite(opts?: {
   destDir?: string;
 }): Promise<{ ok: boolean; reason?: string; file?: string; source?: string; renderUploadEnabled: false }> {
-  const source = getCapitalDbPath();
+  const source = resolveCanonicalPath(getCapitalDbPath());
   if (!fs.existsSync(source)) {
     return { ok: false, reason: "no_source_sqlite", renderUploadEnabled: false };
   }
-  const destDir = path.resolve(opts?.destDir || getCapitalBackupDir());
-  if (isHqNonprofitOrAt30Path(destDir)) {
+  const destDir = resolveCanonicalPath(opts?.destDir || getCapitalBackupDir());
+  if (isHqNonprofitOrAt30Path(destDir) || isProductionDestination(destDir)) {
     return { ok: false, reason: "capital_backup_refused_hq_nonprofit_or_at30_path", renderUploadEnabled: false };
+  }
+  const sourceIdentity = await assertCapitalPaperDbIdentity(source, "backup");
+  if (!sourceIdentity.ok) {
+    return { ok: false, reason: sourceIdentity.reason, renderUploadEnabled: false };
   }
   if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const dest = path.join(destDir, `aura_capital_paper.${stamp}.sqlite`);
+  if (fs.existsSync(dest)) {
+    return { ok: false, reason: "capital_backup_refuses_existing_destination", renderUploadEnabled: false };
+  }
   assertIsolatedCapitalSqlitePath(dest, "backup");
   const db = await getCapitalDb();
   await db.exec("PRAGMA wal_checkpoint(FULL)");
   await db.exec(`VACUUM INTO ${sqlLiteral(dest)}`);
+  const destIdentity = await assertCapitalPaperDbIdentity(dest, "backup");
+  if (!destIdentity.ok) {
+    try {
+      fs.unlinkSync(dest);
+    } catch {
+      /* ignore */
+    }
+    return { ok: false, reason: destIdentity.reason, renderUploadEnabled: false };
+  }
   return { ok: true, file: dest, source, renderUploadEnabled: false };
 }
 
 export async function restoreCapitalPaperSqlite(opts: {
   backupFile: string;
   destFile: string;
-}): Promise<{ ok: boolean; destFile: string; renderUploadEnabled: false }> {
-  const backupFile = path.resolve(opts.backupFile);
-  const destFile = path.resolve(opts.destFile);
+}): Promise<{
+  ok: boolean;
+  destFile: string;
+  renderUploadEnabled: false;
+  integrity: string;
+  ledgerRows: number;
+  fillCount: number;
+  realizedPnl: number;
+  reconciliationOk: boolean;
+}> {
+  const backupFile = resolveCanonicalPath(opts.backupFile);
+  const destFile = resolveCanonicalPath(opts.destFile);
   if (!fs.existsSync(backupFile)) throw new Error("capital_restore_backup_missing");
   assertIsolatedCapitalSqlitePath(destFile, "restore");
-  if (isHqNonprofitOrAt30Path(backupFile)) throw new Error("capital_restore_refused_hq_nonprofit_or_at30_path");
+  assertIsolatedCapitalSqlitePath(backupFile, "backup");
+  if (isHqNonprofitOrAt30Path(backupFile) || isProductionDestination(backupFile)) {
+    throw new Error("capital_restore_refused_hq_nonprofit_or_at30_path");
+  }
+  if (isProductionDestination(destFile)) throw new Error("capital_restore_refused_production_destination");
+  const backupIdentity = await assertCapitalPaperDbIdentity(backupFile, "restore");
+  if (!backupIdentity.ok) throw new Error(backupIdentity.reason || "capital_restore_identity_failed");
+  if (fs.existsSync(destFile)) throw new Error("capital_restore_refuses_existing_destination");
   const destDir = path.dirname(destFile);
   if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
   await closeCapitalDbForTests();
   fs.copyFileSync(backupFile, destFile);
-  return { ok: true, destFile, renderUploadEnabled: false };
+  const inspected = await inspectCapitalPaperSqlite(destFile);
+  if (!inspected.ok) {
+    try {
+      fs.unlinkSync(destFile);
+    } catch {
+      /* ignore */
+    }
+    throw new Error(inspected.reason || "capital_restore_integrity_failed");
+  }
+  const recon = await reconcileInspectedCapitalPaper(destFile);
+  if (!recon.ok) {
+    try {
+      fs.unlinkSync(destFile);
+    } catch {
+      /* ignore */
+    }
+    throw new Error(`capital_restore_reconciliation_failed:${recon.issues.join(",")}`);
+  }
+  return {
+    ok: true,
+    destFile,
+    renderUploadEnabled: false,
+    integrity: inspected.integrity,
+    ledgerRows: inspected.ledgerRows,
+    fillCount: inspected.fillCount,
+    realizedPnl: inspected.realizedPnl,
+    reconciliationOk: true,
+  };
 }
 
 function enqueueCapitalWork<T>(fn: () => Promise<T>): Promise<T> {
@@ -225,13 +479,17 @@ function enqueueCapitalWork<T>(fn: () => Promise<T>): Promise<T> {
 
 export async function closeCapitalDbForTests(): Promise<void> {
   const connection = capitalDb;
+  const latchConnection = shutdownDb;
   capitalDb = null;
   capitalOpening = null;
   capitalDbPathOpen = null;
+  shutdownDb = null;
+  shutdownDbPathOpen = null;
   capitalWorker = Promise.resolve();
   paperBySignal.clear();
   capitalEmergencyShutdownLatch = false;
   if (connection) await connection.close();
+  if (latchConnection) await latchConnection.close();
 }
 
 async function openCapitalDb(create: boolean): Promise<Database | null> {
@@ -277,29 +535,42 @@ export function setCapitalCrashHookForTests(hook: string | null): void {
   crashHookForTests = hook;
 }
 
-function maybeCrash(point: string): void {
+async function maybeCrash(point: string): Promise<void> {
   const hook = crashHookForTests || process.env.AURA_CAPITAL_CRASH_HOOK || "";
   if (hook === "emergency_shutdown" && point === "after_begin") {
-    capitalEmergencyShutdownLatch = true;
+    await persistIndependentShutdown(true, `crash-hook:${point}`);
     return;
+  }
+  if (hook === `emergency_shutdown:${point}`) {
+    await persistIndependentShutdown(true, `crash-hook:${point}`);
+    throw Object.assign(new Error("emergency_shutdown"), { capitalAbort: "emergency_shutdown" as const });
   }
   if (hook !== point) return;
   if (process.env.AURA_CAPITAL_CRASH_KILL === "1") {
+    await persistIndependentShutdown(true, `crash-kill:${point}`);
     process.kill(process.pid, "SIGKILL");
   }
   throw new Error(`capital_crash_hook:${point}`);
 }
 
+async function abortIfShutdown(): Promise<void> {
+  if (capitalEmergencyShutdownLatch || (await readIndependentShutdown())) {
+    capitalEmergencyShutdownLatch = true;
+    throw Object.assign(new Error("emergency_shutdown"), { capitalAbort: "emergency_shutdown" as const });
+  }
+}
+
 function isHqNonprofitOrAt30Path(target: string): boolean {
-  const resolved = path.resolve(target).replace(/\\/g, "/");
+  const resolved = resolveCanonicalPath(target).replace(/\\/g, "/");
   const base = path.basename(resolved).toLowerCase();
   if (base === HQ_NONPROFIT_DB_FILENAME || base.startsWith(`${HQ_NONPROFIT_DB_FILENAME}-`)) return true;
+  if (base === CAPITAL_SHUTDOWN_FILENAME) return false;
   return /at-?30|\/grants\/|nonprofit|hq-db-backup/i.test(resolved);
 }
 
 function assertIsolatedCapitalSqlitePath(target: string, role: "backup" | "restore"): void {
-  const resolved = path.resolve(target);
-  if (isHqNonprofitOrAt30Path(resolved)) {
+  const resolved = resolveCanonicalPath(target);
+  if (isHqNonprofitOrAt30Path(resolved) || isProductionDestination(resolved)) {
     throw new Error(`capital_${role}_refused_hq_nonprofit_or_at30_path`);
   }
   const base = path.basename(resolved);
@@ -309,6 +580,127 @@ function assertIsolatedCapitalSqlitePath(target: string, role: "backup" | "resto
   if (role === "backup" && base !== CAPITAL_DB_FILENAME && !base.startsWith("aura_capital_paper.")) {
     throw new Error("capital_backup_requires_aura_capital_paper_sqlite");
   }
+}
+
+async function assertCapitalPaperDbIdentity(
+  sqliteFile: string,
+  role: "backup" | "restore" | "inspect",
+): Promise<{ ok: boolean; reason?: string; integrity?: string }> {
+  const resolved = resolveCanonicalPath(sqliteFile);
+  const base = path.basename(resolved);
+  if (base === HQ_NONPROFIT_DB_FILENAME || base.startsWith(`${HQ_NONPROFIT_DB_FILENAME}-`)) {
+    return { ok: false, reason: `capital_${role}_refused_hq_nonprofit_db_identity` };
+  }
+  if (base !== CAPITAL_DB_FILENAME && !base.startsWith("aura_capital_paper.")) {
+    return { ok: false, reason: `capital_${role}_requires_aura_capital_paper_sqlite` };
+  }
+  if (isHqNonprofitOrAt30Path(resolved) || isProductionDestination(resolved)) {
+    return { ok: false, reason: `capital_${role}_refused_hq_nonprofit_or_at30_path` };
+  }
+  const db = await openIsolatedSqlite(resolved);
+  try {
+    const ic = await db.get<{ integrity_check: string }>("PRAGMA integrity_check");
+    const integrity = String(ic?.integrity_check || "");
+    if (integrity !== "ok") return { ok: false, reason: `capital_${role}_integrity_check_failed`, integrity };
+    const tableRows = await db.all<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table'`);
+    const tables = new Set((Array.isArray(tableRows) ? tableRows : []).map((row) => row.name));
+    for (const forbidden of NONPROFIT_TABLES) {
+      if (tables.has(forbidden)) {
+        return { ok: false, reason: `capital_${role}_refused_nonprofit_db_identity`, integrity };
+      }
+    }
+    if (!tables.has("aura_capital_paper_ledger") || !tables.has("aura_capital_control")) {
+      return { ok: false, reason: `capital_${role}_requires_paper_ledger_identity`, integrity };
+    }
+    const mixed = await db.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM aura_capital_paper_ledger
+       WHERE ledger_namespace != ? OR fund_class != ?`,
+      CAPITAL_LEDGER_NAMESPACE,
+      CAPITAL_FUND_CLASS,
+    );
+    if (Number(mixed?.c ?? 0) > 0) {
+      return { ok: false, reason: `capital_${role}_refused_mixed_ledger_namespace`, integrity };
+    }
+    return { ok: true, integrity };
+  } finally {
+    await db.close();
+  }
+}
+
+async function getShutdownDb(): Promise<Database> {
+  const filename = getCapitalShutdownPath();
+  if (shutdownDb && shutdownDbPathOpen === filename) return shutdownDb;
+  if (shutdownDb && shutdownDbPathOpen !== filename) {
+    await shutdownDb.close();
+    shutdownDb = null;
+    shutdownDbPathOpen = null;
+  }
+  const dir = path.dirname(filename);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const connection = await open({ filename, driver: sqlite3.Database });
+  await connection.exec("PRAGMA busy_timeout = 5000");
+  await connection.exec("PRAGMA journal_mode = DELETE");
+  await connection.exec(`
+    CREATE TABLE IF NOT EXISTS aura_capital_shutdown_latch (
+      id TEXT PRIMARY KEY,
+      emergency_shutdown INTEGER NOT NULL DEFAULT 0,
+      shutdown_reason TEXT,
+      shutdown_at TEXT,
+      updated_at TEXT NOT NULL
+    )
+  `);
+  await connection.run(
+    `INSERT OR IGNORE INTO aura_capital_shutdown_latch (id, emergency_shutdown, updated_at) VALUES ('default', 0, ?)`,
+    new Date().toISOString(),
+  );
+  shutdownDb = connection;
+  shutdownDbPathOpen = filename;
+  return connection;
+}
+
+function fsyncFile(target: string): void {
+  try {
+    const fd = fs.openSync(target, "r+");
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    /* latch file may not exist yet */
+  }
+}
+
+async function persistIndependentShutdown(shutdown: boolean, reason: string): Promise<void> {
+  capitalEmergencyShutdownLatch = Boolean(shutdown);
+  const db = await getShutdownDb();
+  const now = new Date().toISOString();
+  await db.exec("PRAGMA synchronous = FULL");
+  await db.run(
+    `UPDATE aura_capital_shutdown_latch
+     SET emergency_shutdown = ?, shutdown_reason = ?, shutdown_at = ?, updated_at = ?
+     WHERE id = 'default'`,
+    shutdown ? 1 : 0,
+    reason.slice(0, 500),
+    shutdown ? now : null,
+    now,
+  );
+  const filename = getCapitalShutdownPath();
+  await db.close();
+  shutdownDb = null;
+  shutdownDbPathOpen = null;
+  fsyncFile(filename);
+}
+
+async function readIndependentShutdown(): Promise<boolean> {
+  if (capitalEmergencyShutdownLatch) return true;
+  const filename = getCapitalShutdownPath();
+  if (!shutdownDb && !fs.existsSync(filename)) return false;
+  const db = await getShutdownDb();
+  const row = await db.get<{ emergency_shutdown: number }>(
+    "SELECT emergency_shutdown FROM aura_capital_shutdown_latch WHERE id = 'default'",
+  );
+  return Boolean(row?.emergency_shutdown);
 }
 
 function isUniqueConstraint(err: unknown): boolean {
@@ -890,6 +1282,7 @@ async function capitalAudit(action: string, detail: string, ok: boolean, metadat
 }
 
 export async function isEmergencyShutdown(): Promise<boolean> {
+  if (await readIndependentShutdown()) return true;
   const db = isCapitalModuleEnabled() ? await getCapitalDb() : await getCapitalDbReadOnly();
   if (!db) return false;
   if (isCapitalModuleEnabled()) await ensureAuraCapitalTables();
@@ -919,11 +1312,22 @@ export async function recoverCapitalEngineOnBoot(): Promise<{
     await ensureAuraCapitalTables();
     const db = await getCapitalDb();
     const now = new Date().toISOString();
+    const independent = await readIndependentShutdown();
     const row = await db.get<{ emergency_shutdown: number; shutdown_reason: string | null }>(
       "SELECT emergency_shutdown, shutdown_reason FROM aura_capital_control WHERE id = 'default'",
     );
-    const shutdown = Boolean(row?.emergency_shutdown);
+    const shutdown = independent || Boolean(row?.emergency_shutdown);
     capitalEmergencyShutdownLatch = shutdown;
+    if (shutdown && !row?.emergency_shutdown) {
+      await db.run(
+        `UPDATE aura_capital_control
+         SET emergency_shutdown = 1, shutdown_reason = COALESCE(shutdown_reason, ?), shutdown_at = COALESCE(shutdown_at, ?), updated_at = ?
+         WHERE id = 'default'`,
+        "recovered from independent shutdown latch",
+        now,
+        now,
+      );
+    }
     await db.run(`UPDATE aura_capital_control SET recovered_at = ?, updated_at = ? WHERE id = 'default'`, now, now);
 
     let queuedReplayed = 0;
@@ -1002,9 +1406,9 @@ export async function setEmergencyShutdown(opts: {
   reason: string;
   actorEmail?: string | null;
 }): Promise<{ emergencyShutdown: boolean }> {
-  capitalEmergencyShutdownLatch = Boolean(opts.shutdown);
+  await persistIndependentShutdown(Boolean(opts.shutdown), opts.reason);
   if (!isCapitalModuleEnabled()) {
-    return { emergencyShutdown: false };
+    return { emergencyShutdown: Boolean(opts.shutdown) };
   }
   await ensureAuraCapitalTables();
   const db = await getCapitalDb();
@@ -1096,7 +1500,8 @@ async function withCapitalTransaction<T>(fn: (db: Database) => Promise<T>): Prom
   await db.exec("BEGIN IMMEDIATE");
   try {
     const result = await fn(db);
-    maybeCrash("before_commit");
+    await maybeCrash("before_commit");
+    await abortIfShutdown();
     await db.exec("COMMIT");
     return result;
   } catch (err) {
@@ -1148,10 +1553,8 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
 
   try {
     const result = await withCapitalTransaction(async (db) => {
-      maybeCrash("after_begin");
-      if (capitalEmergencyShutdownLatch) {
-        throw Object.assign(new Error("emergency_shutdown"), { capitalAbort: "emergency_shutdown" as const });
-      }
+      await maybeCrash("after_begin");
+      await abortIfShutdown();
       const pos = await db.get<{ qty: number; avg_price: number; realized_pnl: number; entry_costs: number }>(
         "SELECT qty, avg_price, realized_pnl, entry_costs FROM aura_capital_paper_positions WHERE ticker = ? AND ledger_namespace = ?",
         CAPITAL_SYMBOL,
@@ -1240,7 +1643,8 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
         CAPITAL_LEDGER_NAMESPACE,
         CAPITAL_FUND_CLASS,
       );
-      maybeCrash("after_order_insert");
+      await maybeCrash("after_order_insert");
+      await abortIfShutdown();
       await db.run(
         `INSERT INTO aura_capital_paper_positions (ticker, qty, avg_price, realized_pnl, entry_costs, updated_at, ledger_namespace, fund_class)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1293,7 +1697,8 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
         "paper_filled",
         signalId,
       );
-      maybeCrash("after_ledger");
+      await maybeCrash("after_ledger");
+      await abortIfShutdown();
       return {
         filled: true as const,
         reason: "paper_fill",
@@ -1997,6 +2402,8 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
   const monitor = getCapitalMonitorSnapshot();
   const ingress = getIngressContract();
   const tvIngress = evaluateTradingViewCertificateIngress();
+  const independentShutdown = await readIndependentShutdown();
+  const emergencyShutdown = independentShutdown || Boolean(control?.emergency_shutdown) || capitalEmergencyShutdownLatch;
   return {
     module: CAPITAL_MODULE,
     product: "AURA Capital Intelligence — Trading Command Center",
@@ -2024,10 +2431,10 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     },
     liveTrading: live,
     paperTrading: {
-      enabled: isCapitalModuleEnabled() && isPaperTradingEnabled() && !Boolean(control?.emergency_shutdown),
+      enabled: isCapitalModuleEnabled() && isPaperTradingEnabled() && !emergencyShutdown,
       pilot: CAPITAL_PAPER_PILOT,
       longOnly: true,
-      emergencyShutdown: Boolean(control?.emergency_shutdown),
+      emergencyShutdown,
       shutdownReason: control?.shutdown_reason || null,
       shutdownAt: control?.shutdown_at || null,
       recoveredAt: control?.recovered_at || null,
