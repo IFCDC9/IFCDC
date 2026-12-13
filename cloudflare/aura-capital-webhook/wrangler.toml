@@ -1,0 +1,19 @@
+# aura-capital-webhook — TradingView HMAC ingress
+# Isolated implementation only. Do NOT wrangler deploy without Founder approval.
+# Do NOT attach an ifcdc.org custom domain / route in this file.
+
+name = "aura-capital-webhook"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+workers_dev = true
+
+# Founder-prepared workers.dev host (path POST /):
+#   https://aura-capital-webhook.813786b.workers.dev
+# That hostname is the TradingView webhook URL until Founder later attaches
+# a custom route. This file must stay routes-empty.
+
+[vars]
+PUBLIC_BASE_URL = "https://ifcdc.org"
+
+# Secrets (dashboard / wrangler secret — never git):
+#   AURA_CAPITAL_WEBHOOK_SECRET

@@ -1,0 +1,4 @@
+# Copy to .dev.vars locally. Never commit .dev.vars.
+# Use a mock ≥32-char value for isolated tests — not the production secret.
+AURA_CAPITAL_WEBHOOK_SECRET=ifcdc-capital-dev-secret-do-not-use-live-32
+PUBLIC_BASE_URL=https://ifcdc.org

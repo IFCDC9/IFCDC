@@ -1,0 +1,15 @@
+{
+  "name": "aura-capital-webhook",
+  "private": true,
+  "version": "0.0.0",
+  "description": "TradingView → HQ HMAC ingress Worker (isolated; not deployed without Founder approval)",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "5.6.3",
+    "vitest": "^2.1.8"
+  }
+}
