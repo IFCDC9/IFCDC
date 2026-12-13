@@ -130,15 +130,36 @@ export function parseAndValidateSignal(
   if (!action) {
     return { ok: false, error: "action_invalid" };
   }
-  const qty = Number(
-    pickTvField(payload, "contracts", "qty", "quantity", "strategy.order.contracts", "strategy_order_contracts") ?? 1,
+  const qtyRaw = pickTvField(
+    payload,
+    "contracts",
+    "qty",
+    "quantity",
+    "strategy.order.contracts",
+    "strategy_order_contracts",
   );
+  if (qtyRaw == null) {
+    return { ok: false, error: "contracts_required" };
+  }
+  const qty = Number(qtyRaw);
   if (!Number.isFinite(qty) || qty <= 0 || qty > 10_000) {
     return { ok: false, error: "qty_invalid" };
   }
   const priced = pickOrderPrice(payload);
   if ("error" in priced) {
     return { ok: false, error: priced.error };
+  }
+  const marketPosition = String(
+    payload.market_position || payload.strategy_market_position || payload["strategy.market_position"] || "",
+  ).trim();
+  if (!marketPosition) {
+    return { ok: false, error: "market_position_required" };
+  }
+  const orderId = String(
+    pickTvField(payload, "order_id", "alert_id", "id", "strategy.order.id", "strategy_order_id") || "",
+  ).trim();
+  if (!orderId) {
+    return { ok: false, error: "order_id_required" };
   }
   const timeRaw = String(payload.time || payload.timenow || payload.timestamp || "").trim();
   if (!timeRaw) {

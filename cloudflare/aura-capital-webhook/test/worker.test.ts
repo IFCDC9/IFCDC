@@ -3,9 +3,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import { formatHmacSignatureHeader, formatIngressProofHeader, hmacSha256Hex } from "../src/hmac";
 import { handleRequest, HMAC_HEADER_NAME, HQ_WEBHOOK_PATH, INGRESS_PROOF_HEADER_NAME, type Env } from "../src/index";
 import { resetLimitStateForTests } from "../src/limits";
+import {
+  TRADINGVIEW_OFFICIAL_ALERT_HMAC,
+  TRADINGVIEW_PUBLISHED_WEBHOOK_IPS,
+  assertTradingViewOrigin,
+} from "../src/tvOrigin";
 import { CAPITAL_STRATEGY, CAPITAL_WEBHOOK_MAX_BYTES } from "../src/validate";
 
 const MOCK_SECRET = "ifcdc-capital-dev-secret-do-not-use-live-32";
+const TV_IP = TRADINGVIEW_PUBLISHED_WEBHOOK_IPS[0];
 
 const env: Env = {
   AURA_CAPITAL_WEBHOOK_SECRET: MOCK_SECRET,
@@ -23,12 +29,14 @@ function validPayload(extra: Record<string, unknown> = {}): Record<string, unkno
     exchange: "NYSE",
     interval: "60",
     action: "buy",
+    market_position: "long",
     contracts: 1,
     order_price: 500,
     "strategy.order.price": 500,
     close: 499,
     time: new Date().toISOString(),
     order_id: "tv-order-1",
+    "strategy.order.id": "tv-order-1",
     idempotency_key: `d-${Date.now()}-${Math.random().toString(16).slice(2)}`,
     ...extra,
   };
@@ -37,13 +45,33 @@ function validPayload(extra: Record<string, unknown> = {}): Record<string, unkno
 function post(raw: string, headers?: HeadersInit): Request {
   return new Request("https://aura-capital-webhook.813786b.workers.dev/", {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
+    headers: { "content-type": "application/json", "CF-Connecting-IP": TV_IP, ...headers },
     body: raw,
   });
 }
 
 afterEach(() => {
   resetLimitStateForTests();
+});
+
+describe("TradingView official origin controls", () => {
+  it("records no official alert HMAC and fail-closes empty or missing IP lists", () => {
+    expect(TRADINGVIEW_OFFICIAL_ALERT_HMAC).toBe("none");
+    expect(TRADINGVIEW_PUBLISHED_WEBHOOK_IPS).toEqual([
+      "52.89.214.238",
+      "34.212.75.30",
+      "54.218.53.128",
+      "52.32.178.7",
+    ]);
+    const missing = assertTradingViewOrigin(post("{}"));
+    expect(missing.ok).toBe(true);
+    const noHeader = assertTradingViewOrigin(
+      new Request("https://example.test/", { method: "POST", headers: { "x-forwarded-for": TV_IP } }),
+    );
+    expect(noHeader).toEqual({ ok: false, error: "origin_ip_unverified" });
+    const emptyList = assertTradingViewOrigin(post("{}"), []);
+    expect(emptyList).toEqual({ ok: false, error: "origin_ip_unverified" });
+  });
 });
 
 describe("HMAC vs Node crypto (unchanged raw bytes)", () => {
@@ -67,7 +95,7 @@ describe("HMAC vs Node crypto (unchanged raw bytes)", () => {
 });
 
 describe("handleRequest isolated", () => {
-  it("forwards original body bytes unchanged and attaches HQ HMAC headers", async () => {
+  it("positive auth: official TV IP forwards original body and attaches HQ HMAC", async () => {
     const raw = JSON.stringify(validPayload());
     const original = new TextEncoder().encode(raw);
     let hqCalled = 0;
@@ -100,6 +128,45 @@ describe("handleRequest isolated", () => {
     expect(ingress).toBe(`sha256=${nodeHmacHex(MOCK_SECRET, `ingress|${raw}`)}`);
   });
 
+  it("negative auth: non-TV IP and spoofed X-Forwarded-For never HMAC-forward", async () => {
+    let hqCalled = 0;
+    const mockFetch: typeof fetch = async () => {
+      hqCalled += 1;
+      return new Response("signed-junk", { status: 202 });
+    };
+    const raw = JSON.stringify(validPayload());
+    const badIp = await handleRequest(post(raw, { "CF-Connecting-IP": "1.2.3.4" }), env, { fetch: mockFetch });
+    expect(badIp.status).toBe(403);
+    expect((await badIp.json() as { error: string }).error).toBe("origin_not_tradingview");
+
+    const spoof = await handleRequest(
+      new Request("https://aura-capital-webhook.813786b.workers.dev/", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": TV_IP },
+        body: raw,
+      }),
+      env,
+      { fetch: mockFetch },
+    );
+    expect(spoof.status).toBe(403);
+    expect((await spoof.json() as { error: string }).error).toBe("origin_ip_unverified");
+    expect(hqCalled).toBe(0);
+  });
+
+  it("fail-closed recovery: empty published IP list never HMAC-forwards", async () => {
+    let hqCalled = 0;
+    const res = await handleRequest(post(JSON.stringify(validPayload())), env, {
+      tradingViewAllowlist: [],
+      fetch: async () => {
+        hqCalled += 1;
+        return new Response("no", { status: 202 });
+      },
+    });
+    expect(res.status).toBe(403);
+    expect((await res.json() as { error: string }).error).toBe("origin_ip_unverified");
+    expect(hqCalled).toBe(0);
+  });
+
   it("rejects stale time and does not call HQ", async () => {
     const raw = JSON.stringify(
       validPayload({ time: new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString() }),
@@ -116,7 +183,7 @@ describe("handleRequest isolated", () => {
     expect(hqCalled).toBe(0);
   });
 
-  it("does not call HQ on bad JSON, wrong strategy, interval 1, oversize, or replay", async () => {
+  it("malformed / template gaps / long-only never call HQ", async () => {
     let hqCalled = 0;
     const mockFetch: typeof fetch = async () => {
       hqCalled += 1;
@@ -139,11 +206,37 @@ describe("handleRequest isolated", () => {
     expect(oneMin.status).toBe(400);
     expect((await oneMin.json() as { error: string }).error).toBe("interval_1_is_one_minute_not_one_hour");
 
+    const noOrder = await handleRequest(
+      post(JSON.stringify(validPayload({ order_id: "", "strategy.order.id": "" }))),
+      env,
+      { fetch: mockFetch },
+    );
+    expect(noOrder.status).toBe(400);
+    expect((await noOrder.json() as { error: string }).error).toBe("order_id_required");
+
+    const noPos = await handleRequest(post(JSON.stringify(validPayload({ market_position: "" }))), env, {
+      fetch: mockFetch,
+    });
+    expect(noPos.status).toBe(400);
+    expect((await noPos.json() as { error: string }).error).toBe("market_position_required");
+
+    const shortPos = await handleRequest(
+      post(JSON.stringify(validPayload({ market_position: "short", action: "buy" }))),
+      env,
+      { fetch: mockFetch },
+    );
+    expect(shortPos.status).toBe(400);
+    expect((await shortPos.json() as { error: string }).error).toBe("long_only_pilot");
+
     const oversize = "x".repeat(CAPITAL_WEBHOOK_MAX_BYTES + 1);
     const big = await handleRequest(
       new Request("https://aura-capital-webhook.813786b.workers.dev/", {
         method: "POST",
-        headers: { "content-type": "application/json", "content-length": String(oversize.length) },
+        headers: {
+          "content-type": "application/json",
+          "CF-Connecting-IP": TV_IP,
+          "content-length": String(oversize.length),
+        },
         body: oversize,
       }),
       env,
@@ -151,20 +244,51 @@ describe("handleRequest isolated", () => {
     );
     expect(big.status).toBe(413);
     expect((await big.json() as { error: string }).error).toBe("payload_too_large");
+    expect(hqCalled).toBe(0);
+  });
 
+  it("does not consume Worker replay until HQ 2xx; HQ 5xx/timeout remain retryable", async () => {
     const dupKey = "delivery-once";
-    const firstRaw = JSON.stringify(validPayload({ idempotency_key: dupKey }));
-    const first = await handleRequest(post(firstRaw), env, {
-      fetch: async () => new Response("{}", { status: 202 }),
+    const raw = JSON.stringify(validPayload({ idempotency_key: dupKey }));
+    let hqCalled = 0;
+
+    const fiveXx = await handleRequest(post(raw), env, {
+      fetch: async () => {
+        hqCalled += 1;
+        return new Response("upstream", { status: 503 });
+      },
     });
-    expect(first.status).toBe(202);
+    expect(fiveXx.status).toBe(503);
+
+    const timeout = await handleRequest(post(raw), env, {
+      fetch: async (_input, init) => {
+        hqCalled += 1;
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        if (init?.signal?.aborted) throw err;
+        throw err;
+      },
+    });
+    expect(timeout.status).toBe(504);
+    expect((await timeout.json() as { error: string }).error).toBe("hq_timeout");
+
+    const ok = await handleRequest(post(raw), env, {
+      fetch: async () => {
+        hqCalled += 1;
+        return new Response("{}", { status: 202 });
+      },
+    });
+    expect(ok.status).toBe(202);
+
     const replay = await handleRequest(post(JSON.stringify(validPayload({ idempotency_key: dupKey }))), env, {
-      fetch: mockFetch,
+      fetch: async () => {
+        hqCalled += 1;
+        return new Response("no", { status: 202 });
+      },
     });
     expect(replay.status).toBe(409);
     expect((await replay.json() as { error: string }).error).toBe("replay_duplicate");
-
-    expect(hqCalled).toBe(0);
+    expect(hqCalled).toBe(3);
   });
 
   it("fail-closes without a ≥32-char secret and does not call HQ", async () => {

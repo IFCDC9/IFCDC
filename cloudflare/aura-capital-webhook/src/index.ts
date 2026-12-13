@@ -1,19 +1,22 @@
 /**
  * TradingView ingress Worker for AURA Capital Engine (HQ commit 22ff38d).
  *
- * Native TradingView cannot set HMAC headers. URL secrecy on workers.dev is
- * NOT strong auth. This Worker authenticates as honestly as native TV allows:
- * 32 KiB bound, JSON parse for validation only, strategy/ticker/interval
- * matching HQ, freshness on `time`, rate limit, in-isolate replay of delivery_id.
+ * Official TV origin controls (2026-12-13 Help Center):
+ * - No HMAC/signature header for alert webhooks.
+ * - Published IPv4 source allowlist (fail-closed).
+ * - Client cert CN=webhook-server@tradingview.com is Unavailable here:
+ *   Cloudflare Workers terminate TLS and do not expose the TV client cert.
  *
- * HMAC is generated on UNCHANGED original raw body, then forwarded to HQ.
- * Do not put a passphrase in the JSON (HQ 401s passphrase-only). Do not
- * weaken HQ HMAC verification. Do not wrangler deploy without Founder approval.
- * Capital flags stay FALSE. Live trading stays disabled.
+ * URL secrecy is NOT authentication. Unauthorized requests are rejected
+ * before HMAC. Isolate memory is extra replay cache AFTER HQ 2xx only.
+ * Durable exactly-once is HQ sqlite unique order_identity_key.
+ *
+ * Do not wrangler deploy without Founder approval. Capital flags stay FALSE.
  */
 
 import { formatHmacSignatureHeader, formatIngressProofHeader } from "./hmac";
 import { allowRateLimit, isReplayDelivery, rememberDelivery } from "./limits";
+import { assertTradingViewOrigin } from "./tvOrigin";
 import { CAPITAL_WEBHOOK_MAX_BYTES, DEFAULT_MAX_SIGNAL_AGE_MS, parseAndValidateSignal } from "./validate";
 
 export const HMAC_HEADER_NAME = "X-IFCDC-Capital-Signature";
@@ -31,6 +34,7 @@ export interface Env {
 export interface WorkerDeps {
   fetch?: typeof fetch;
   now?: () => number;
+  tradingViewAllowlist?: readonly string[];
 }
 
 function jsonResponse(status: number, body: Record<string, unknown>): Response {
@@ -49,10 +53,6 @@ function getSecret(env: Env): string | null {
 function hqUrl(env: Env): string {
   const base = String(env.PUBLIC_BASE_URL || "https://ifcdc.org").replace(/\/+$/, "");
   return `${base}${HQ_WEBHOOK_PATH}`;
-}
-
-function clientIp(request: Request): string {
-  return request.headers.get("CF-Connecting-IP") || request.headers.get("x-forwarded-for") || "unknown";
 }
 
 export async function handleRequest(request: Request, env: Env, deps: WorkerDeps = {}): Promise<Response> {
@@ -78,19 +78,27 @@ export async function handleRequest(request: Request, env: Env, deps: WorkerDeps
     return jsonResponse(503, { ok: false, error: "webhook_secret_not_configured" });
   }
 
+  const origin = assertTradingViewOrigin(request, deps.tradingViewAllowlist);
+  if (!origin.ok) {
+    return jsonResponse(403, {
+      ok: false,
+      error: origin.error,
+      note: "Rejected before HMAC. Official TradingView webhook IPs only; URL secrecy is not auth.",
+    });
+  }
+
   const contentLength = Number(request.headers.get("content-length") || "0");
   if (Number.isFinite(contentLength) && contentLength > CAPITAL_WEBHOOK_MAX_BYTES) {
     return jsonResponse(413, { ok: false, error: "payload_too_large" });
   }
 
+  if (!allowRateLimit(origin.ip, now)) {
+    return jsonResponse(429, { ok: false, error: "rate_limited" });
+  }
+
   const bodyBuf = await request.arrayBuffer();
   if (bodyBuf.byteLength > CAPITAL_WEBHOOK_MAX_BYTES) {
     return jsonResponse(413, { ok: false, error: "payload_too_large" });
-  }
-
-  const ip = clientIp(request);
-  if (!allowRateLimit(ip, now)) {
-    return jsonResponse(429, { ok: false, error: "rate_limited" });
   }
 
   const bodyBytes = new Uint8Array(bodyBuf);
@@ -118,13 +126,12 @@ export async function handleRequest(request: Request, env: Env, deps: WorkerDeps
   const signatureHeader = await formatHmacSignatureHeader(secret, bodyBytes);
   const ingressProofHeader = await formatIngressProofHeader(secret, bodyBytes);
 
-  if (validated.deliveryKey) {
-    rememberDelivery(validated.deliveryKey, now);
-  }
-
   const timeoutMs = Number(env.HQ_FORWARD_TIMEOUT_MS || HQ_FORWARD_TIMEOUT_MS);
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : HQ_FORWARD_TIMEOUT_MS);
+  const timer = setTimeout(
+    () => ac.abort(),
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : HQ_FORWARD_TIMEOUT_MS,
+  );
 
   try {
     const hqRes = await doFetch(hqUrl(env), {
@@ -137,6 +144,9 @@ export async function handleRequest(request: Request, env: Env, deps: WorkerDeps
       body: bodyBuf,
       signal: ac.signal,
     });
+    if (hqRes.status >= 200 && hqRes.status < 300 && validated.deliveryKey) {
+      rememberDelivery(validated.deliveryKey, now);
+    }
     const hqText = await hqRes.text();
     const headers = new Headers();
     const ct = hqRes.headers.get("content-type");
@@ -147,7 +157,7 @@ export async function handleRequest(request: Request, env: Env, deps: WorkerDeps
     return jsonResponse(aborted ? 504 : 502, {
       ok: false,
       error: aborted ? "hq_timeout" : "hq_unreachable",
-      note: "Worker did not hang past TradingView ~3s. HQ flags remain Founder-controlled.",
+      note: "HQ did not 2xx; Worker did not consume replay. TradingView may retry. HQ unique order identity remains source of truth.",
     });
   } finally {
     clearTimeout(timer);
