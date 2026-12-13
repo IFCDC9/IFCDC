@@ -264,7 +264,7 @@ async function backupSnapshotForScheduledRow(
 }
 
 export type ScheduledJobOutcome = {
-  status: "ok" | "uploaded_unverified";
+  status: "ok" | "uploaded_unverified" | "skipped_unauthorized";
   /** Set only after createDatabaseBackup returns, which is after the off-server upload. */
   uploaded?: boolean;
   objectKey?: string | null;
@@ -274,7 +274,7 @@ export type ScheduledJobOutcome = {
 export type DbBackupRunRecord = {
   lastRunAt: string;
   nextRunAt: string;
-  lastRunStatus: "success" | "uploaded_unverified" | "failed";
+  lastRunStatus: "success" | "uploaded_unverified" | "failed" | "skipped_unauthorized";
   lastError: string | null;
   objectKey: string | null;
   auditId: string | null;
@@ -302,6 +302,16 @@ export function dbBackupRunRecord(input: {
 }): DbBackupRunRecord {
   const nextRunAt = new Date(new Date(input.ranAt).getTime() + scheduleIntervalMs("daily")).toISOString();
   const identity = backupIdentityFromOutcome(input);
+  if (input.outcome?.status === "skipped_unauthorized" || (input.error != null && /IFCDC_DB_BACKUP_UPLOAD_ENABLED/.test(input.error) && /not authorized/.test(input.error))) {
+    return {
+      lastRunAt: input.ranAt,
+      nextRunAt,
+      lastRunStatus: "skipped_unauthorized",
+      lastError: "Off-server upload is not authorized (IFCDC_DB_BACKUP_UPLOAD_ENABLED is not true). This is not an infrastructure outage.",
+      objectKey: null,
+      auditId: null,
+    };
+  }
   if (input.error != null) {
     return {
       lastRunAt: input.ranAt,
@@ -346,6 +356,18 @@ type ScheduledJobWriter = {
   run(sql: string, ...params: unknown[]): Promise<unknown>;
 };
 
+async function invokeBackupReliabilityAssessment(record: Pick<DbBackupRunRecord, "lastRunStatus" | "lastError">): Promise<void> {
+  try {
+    const { evaluateBackupReliabilityAlerts } = await import("./hqBackupReliability");
+    await evaluateBackupReliabilityAlerts({
+      lastRunStatus: record.lastRunStatus,
+      lastError: record.lastError,
+    });
+  } catch {
+    // Assessment must not fail the scheduled job persistence path.
+  }
+}
+
 async function persistDbBackupRun(db: ScheduledJobWriter, jobKey: string, record: DbBackupRunRecord): Promise<void> {
   if (record.lastRunStatus === "uploaded_unverified") {
     await db.run(
@@ -359,11 +381,12 @@ async function persistDbBackupRun(db: ScheduledJobWriter, jobKey: string, record
     );
     return;
   }
-  if (record.lastRunStatus === "failed") {
+  if (record.lastRunStatus === "failed" || record.lastRunStatus === "skipped_unauthorized") {
     await db.run(
-      "UPDATE hq_scheduled_jobs SET last_run_at = ?, next_run_at = ?, last_run_status = 'failed', last_error = ?, backup_object_key = NULL, backup_audit_id = NULL WHERE job_key = ?",
+      "UPDATE hq_scheduled_jobs SET last_run_at = ?, next_run_at = ?, last_run_status = ?, last_error = ?, backup_object_key = NULL, backup_audit_id = NULL WHERE job_key = ?",
       record.lastRunAt,
       record.nextRunAt,
+      record.lastRunStatus,
       record.lastError,
       jobKey,
     );
@@ -394,6 +417,10 @@ export async function runSingleScheduledJob(jobKey: string, actorEmail?: string)
     if (job.job_key === "db_backup") {
       const record = dbBackupRunRecord({ ranAt: now, outcome });
       await persistDbBackupRun(db, jobKey, record);
+      await invokeBackupReliabilityAssessment(record);
+      if (record.lastRunStatus === "skipped_unauthorized") {
+        return { ok: true, jobKey, ranAt: now, status: "skipped_unauthorized" as const, outage: false as const };
+      }
       if (record.lastRunStatus === "failed") {
         await logHqAudit({
           action: "scheduled_job_failed",
@@ -435,6 +462,7 @@ export async function runSingleScheduledJob(jobKey: string, actorEmail?: string)
     if (job.job_key === "db_backup") {
       const record = dbBackupRunRecord({ ranAt: now, error: message });
       await persistDbBackupRun(db, jobKey, record);
+      await invokeBackupReliabilityAssessment(record);
     } else {
       await db.run(
         "UPDATE hq_scheduled_jobs SET last_run_at = ?, next_run_at = ?, last_run_status = 'failed', last_error = ? WHERE job_key = ?",
@@ -704,6 +732,8 @@ export async function runScheduledJobs(actorEmail?: string): Promise<{ ran: stri
         await persistDbBackupRun(db, job.job_key, record);
         if (record.lastRunStatus === "failed") {
           errors.push(`${job.job_key}: ${record.lastError}`);
+        } else if (record.lastRunStatus === "skipped_unauthorized") {
+          // Authorized-off is not an outage.
         } else if (record.lastRunStatus === "success") {
           ran.push(job.job_key);
           await logHqAudit({
@@ -730,11 +760,14 @@ export async function runScheduledJobs(actorEmail?: string): Promise<{ ran: stri
       });
     } catch (err) {
       const message = (err as Error).message;
-      errors.push(`${job.job_key}: ${message}`);
       if (job.job_key === "db_backup") {
         const record = dbBackupRunRecord({ ranAt: now, error: message });
         await persistDbBackupRun(db, job.job_key, record);
+        if (record.lastRunStatus !== "skipped_unauthorized") {
+          errors.push(`${job.job_key}: ${message}`);
+        }
       } else {
+        errors.push(`${job.job_key}: ${message}`);
         await db.run(
           "UPDATE hq_scheduled_jobs SET last_run_at = ?, next_run_at = ?, last_run_status = 'failed', last_error = ? WHERE job_key = ?",
           now,
@@ -910,8 +943,11 @@ async function runDueScheduledJobsOnce(
       if (job.job_key === "db_backup") {
         const record = dbBackupRunRecord({ ranAt: ts, outcome });
         await persistDbBackupRun(db, job.job_key, record);
+        await invokeBackupReliabilityAssessment(record);
         if (record.lastRunStatus === "failed") {
           errors.push(`${job.job_key}: ${record.lastError ?? "Database backup stopped"}`);
+        } else if (record.lastRunStatus === "skipped_unauthorized") {
+          skipped.push(job.job_key);
         } else if (record.lastRunStatus === "success") {
           ran.push(job.job_key);
           await logHqAudit({
@@ -942,7 +978,6 @@ async function runDueScheduledJobsOnce(
         skipped.push(job.job_key);
         continue;
       }
-      errors.push(`${job.job_key}: ${message}`);
       if (job.job_key === "db_backup") {
         const record = dbBackupRunRecord({ ranAt: ts, error: message });
         try {
@@ -950,7 +985,14 @@ async function runDueScheduledJobsOnce(
         } catch {
           errors.push(`${job.job_key}: result was not stored`);
         }
-      } else {
+        await invokeBackupReliabilityAssessment(record);
+        if (record.lastRunStatus === "skipped_unauthorized") {
+          skipped.push(job.job_key);
+          continue;
+        }
+      }
+      errors.push(`${job.job_key}: ${message}`);
+      if (job.job_key !== "db_backup") {
         await db.run(
           "UPDATE hq_scheduled_jobs SET last_run_at = ?, next_run_at = ?, last_run_status = 'failed', last_error = ? WHERE job_key = ?",
           ts,
@@ -983,8 +1025,10 @@ async function executeScheduledJob(
       await captureFullWarehouseSnapshot();
       break;
     case "db_backup": {
-      const { assertOffServerUploadAuthorized, createDatabaseBackup } = await import("./hqBackupService");
-      assertOffServerUploadAuthorized();
+      const { offServerUploadEnabled, createDatabaseBackup } = await import("./hqBackupService");
+      if (!offServerUploadEnabled()) {
+        return { status: "skipped_unauthorized" };
+      }
       const snapshot = await createDatabaseBackup(actorEmail ?? "scheduled");
       const recorded = {
         uploaded: true as const,

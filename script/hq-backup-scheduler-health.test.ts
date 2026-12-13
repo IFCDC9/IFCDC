@@ -160,16 +160,20 @@ test("a due db_backup tick corrects a stale screen time and persists an honest r
   const failed = await runDueScheduledJobs("system-scheduler", {
     now: DUE,
     executeJob: async () => {
-      throw new Error("Database backup stopped: off-server upload is not authorized (IFCDC_DB_BACKUP_UPLOAD_ENABLED)");
+      throw new Error("Off-server upload is not authorized (IFCDC_DB_BACKUP_UPLOAD_ENABLED is not true). This is not an infrastructure outage.");
     },
   });
   assert.equal(failed.ran.includes("db_backup"), false);
+  assert.equal(failed.skipped.includes("db_backup"), true);
+  assert.equal(failed.errors.some((row) => row.startsWith("db_backup:")), false);
   const failedRow = await readBackup();
   assert.equal(failedRow?.last_run_at, "2026-10-19T23:23:00.000Z");
   assert.equal(failedRow?.next_run_at, "2026-10-20T23:23:00.000Z");
-  assert.equal(failedRow?.last_run_status, "failed");
+  assert.equal(failedRow?.last_run_status, "skipped_unauthorized");
   assert.match(failedRow?.last_error ?? "", /IFCDC_DB_BACKUP_UPLOAD_ENABLED/);
+  assert.match(failedRow?.last_error ?? "", /not an infrastructure outage/);
   assert.equal(failedRow?.last_error?.includes("success"), false);
+  assert.notEqual(failedRow?.last_run_status, "failed");
   assert.notEqual(failedRow?.last_run_status, "success");
 
   await resetPreFixRow();
@@ -292,20 +296,33 @@ test("a due db_backup tick corrects a stale screen time and persists an honest r
   assert.equal(stillThere?.id, OCTOBER_13_ID);
   assert.equal(health.offServerRestoreVerified, false);
   assert.equal(health.offServerBackup.databaseIntegrity, "passed");
-  assert.equal(health.offServerBackup.applicationRecovery, "readable_scheduled_jobs_and_snapshots");
+  assert.equal(health.offServerBackup.applicationRecovery, "not_confirmed");
   assert.notEqual(health.offServerBackup.applicationRecovery, "passed");
   assert.equal(health.offServerBackup.externalCopy, "not_verified");
   assert.equal(health.offServerBackup.fullRecoveryVerified, false);
-  assert.equal(health.offServerBackup.objectKey, "daily/2026-10-19/ifcdc-2026-10-19T11-58-23-661Z.db.enc");
-  assert.equal(health.offServerBackup.sourceBytes, 794116132);
-  assert.equal(health.offServerBackup.ciphertextBytes, 794116132);
-  assert.equal(health.offServerBackup.plaintextBytes, 794116096);
-  assert.equal(health.offServerBackup.ciphertextSha256, "82a36aa544d787592e92f29c32241809ac3e35f60c3c6d8b4c7a85eb23b76dd8");
+  assert.equal(
+    health.offServerBackup.objectKey,
+    "v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/2026-12-09/ifcdc-2026-12-09T12-04-32-603Z.db.enc",
+  );
+  assert.equal(health.historicalOffServerBackup.objectKey, "daily/2026-10-19/ifcdc-2026-10-19T11-58-23-661Z.db.enc");
+  assert.equal(health.historicalOffServerBackup.sourceBytes, 794116132);
+  assert.equal(health.historicalOffServerBackup.ciphertextBytes, 794116132);
+  assert.equal(health.historicalOffServerBackup.plaintextBytes, 794116096);
+  assert.equal(health.historicalOffServerBackup.ciphertextSha256, "82a36aa544d787592e92f29c32241809ac3e35f60c3c6d8b4c7a85eb23b76dd8");
+  assert.equal(health.historicalOffServerBackup.integrityCheck, "ok");
+  assert.equal(health.historicalOffServerBackup.applicationRecovery, "readable_scheduled_jobs_and_snapshots");
+  assert.equal(health.offServerBackup.ciphertextSha256, "936cfee530184672a606b843c032764d7de8bacf95be45fe07698c1b0d620a42");
   assert.equal(health.offServerBackup.integrityCheck, "ok");
   assert.equal(health.offServerBackup.plaintextDeleted, true);
   assert.equal(health.offServerBackup.productionOverwritten, false);
   assert.equal(health.lastBackup?.filename, health.offServerBackup.objectKey);
+  assert.notEqual(health.lastBackup?.filename, health.historicalOffServerBackup.objectKey);
+  assert.equal(health.v2ObjectPrefix, "v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/");
+  assert.equal(health.uploadAuthorization.enabled, false);
+  assert.equal(health.uploadAuthorization.outage, false);
   assert.equal(health.onDiskSnapshot?.filename, "ifcdc-2026-10-13T04-43-20-976Z.db");
+  assert.match(health.message, /independently verified/);
+  assert.match(health.message, /Historical October 19/);
   assert.match(health.message, /External copy is not verified/);
   assert.equal(health.message.includes("external copy verified"), false);
 
@@ -327,4 +344,68 @@ test("a due db_backup tick corrects a stale screen time and persists an honest r
   assert.match(page, /External copy:/);
   assert.match(page, /Full recovery:/);
   assert.match(page, /not verified/);
+  assert.match(page, /independently verified/);
+  assert.match(page, /Historical October 19/);
+  assert.match(page, /List\/audit\/v2 prefix/);
+  assert.match(page, /Successful upload age/);
+  assert.match(page, /Verified recovery age/);
+  assert.match(page, /Live R2 inventory/);
+});
+
+test("thrown R2, network, and encryption failures still invoke reliability assessment", async () => {
+  const { getDb } = await import("../server/db.ts");
+  const { ensureWorkflowTables } = await import("../server/hq/workflowEngineSchema.ts");
+  const { runDueScheduledJobs } = await import("../server/hq/workflowEngine.ts");
+  const { ensureBackupReliabilityTables } = await import("../server/hq/hqBackupReliability.ts");
+
+  await ensureWorkflowTables();
+  await ensureBackupReliabilityTables();
+  const db = await getDb();
+  await db.run("UPDATE hq_scheduled_jobs SET enabled = 0");
+  await db.run(
+    "UPDATE hq_scheduled_jobs SET enabled = 1, last_run_at = ?, next_run_at = ?, last_run_status = 'failed', last_error = ? WHERE job_key = 'db_backup'",
+    LAST_RUN,
+    STALE_NEXT,
+    OLD_ERROR,
+  );
+
+  const previousUpload = process.env.IFCDC_DB_BACKUP_UPLOAD_ENABLED;
+  const previousNotify = process.env.IFCDC_BACKUP_RELIABILITY_NOTIFY;
+  process.env.IFCDC_DB_BACKUP_UPLOAD_ENABLED = "true";
+  delete process.env.IFCDC_BACKUP_RELIABILITY_NOTIFY;
+  try {
+    const failures = [
+      "R2 PUT failed: 503 SlowDown",
+      "network timeout connecting to R2",
+      "encryption envelope could not be written",
+    ];
+    for (const message of failures) {
+      await db.run("DELETE FROM hq_backup_reliability_dispatch");
+      const result = await runDueScheduledJobs("system-scheduler", {
+        now: DUE,
+        executeJob: async () => {
+          throw new Error(message);
+        },
+      });
+      assert.equal(result.errors.some((row) => row.includes(message)), true);
+      const row = await db.get<{ last_run_status: string; last_error: string }>(
+        "SELECT last_run_status, last_error FROM hq_scheduled_jobs WHERE job_key = 'db_backup'",
+      );
+      assert.equal(row?.last_run_status, "failed");
+      assert.equal(row?.last_error, message);
+      const dispatch = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM hq_backup_reliability_dispatch");
+      assert.equal(dispatch?.c, 1);
+      await db.run(
+        "UPDATE hq_scheduled_jobs SET last_run_at = ?, next_run_at = ?, last_run_status = 'failed', last_error = ? WHERE job_key = 'db_backup'",
+        LAST_RUN,
+        STALE_NEXT,
+        OLD_ERROR,
+      );
+    }
+  } finally {
+    if (previousUpload === undefined) delete process.env.IFCDC_DB_BACKUP_UPLOAD_ENABLED;
+    else process.env.IFCDC_DB_BACKUP_UPLOAD_ENABLED = previousUpload;
+    if (previousNotify === undefined) delete process.env.IFCDC_BACKUP_RELIABILITY_NOTIFY;
+    else process.env.IFCDC_BACKUP_RELIABILITY_NOTIFY = previousNotify;
+  }
 });
