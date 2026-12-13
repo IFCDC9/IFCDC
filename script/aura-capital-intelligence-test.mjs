@@ -42,6 +42,7 @@ const {
   getIngressContract,
   evaluateTradingViewCertificateIngress,
   recoverCapitalEngineOnBoot,
+  executePaperOrder,
   waitForCapitalPaper,
   applyPaperFillAdjustments,
   setCapitalNotifyForTests,
@@ -78,6 +79,8 @@ const {
   PASSPHRASE_EQUIVALENT_TO_HMAC,
   TRADINGVIEW_NATIVE_SETS_HMAC_HEADERS,
   CAPITAL_STRATEGY,
+  CAPITAL_SYMBOL,
+  CAPITAL_TIMEFRAME,
   CAPITAL_LEDGER_NAMESPACE,
   CAPITAL_FUND_CLASS,
   CAPITAL_WEBHOOK_PATH,
@@ -128,6 +131,13 @@ function signed(bodyObj) {
   const raw = JSON.stringify(bodyObj);
   const sig = `sha256=${createHmac("sha256", SECRET).update(raw, "utf8").digest("hex")}`;
   return { raw, sig };
+}
+
+function copySqliteWithSidecars(src, dest) {
+  fs.copyFileSync(src, dest);
+  for (const extra of ["-wal", "-shm"]) {
+    if (fs.existsSync(src + extra)) fs.copyFileSync(src + extra, dest + extra);
+  }
 }
 
 if (crashChild) {
@@ -229,6 +239,8 @@ const ingest1 = await ingestTradingViewWebhook({ rawBody: s1.raw, signatureHeade
 assert(ingest1.status === 202 && ingest1.accepted && ingest1.queued, `fast ACK 202 (${ingest1.status})`);
 await waitForCapitalPaper(ingest1.signalId);
 assert(ingest1.liveTrading.enabled === false, "ingest never enables live");
+assert(fs.existsSync(getCapitalDbPath()), "first-run ingest persisted paper sqlite before accepting");
+assert(fs.existsSync(path.join(path.dirname(getCapitalDbPath()), CAPITAL_SHUTDOWN_FILENAME)), "first-run ingest persisted shutdown sqlite before accepting");
 
 const { listCapitalSignals } = await import("../server/hq/auraCapitalIntelligence.ts");
 const afterAck = await listCapitalSignals(5);
@@ -813,6 +825,109 @@ assert(snapDisabled.moduleEnabled === false && snapDisabled.dashboardReadOnly ==
 assert(!fs.existsSync(capitalPathBefore), "disabled dashboard did not initialize paper ledger sqlite");
 assert(ledgerDisabled.length === 0, "disabled dashboard did not seed ledger rows");
 process.env.AURA_CAPITAL_ENABLED = "true";
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+
+const completePaper = path.join(tmp, "data", CAPITAL_DB_FILENAME);
+const completeShutdown = path.join(tmp, "data", CAPITAL_SHUTDOWN_FILENAME);
+assert(fs.existsSync(completePaper) && fs.existsSync(completeShutdown), "established installation has both Capital sqlite files");
+
+await closeTestDbs();
+const paperOnlyDir = path.join(tmp, "paper-only-no-marker");
+fs.mkdirSync(paperOnlyDir, { recursive: true });
+copySqliteWithSidecars(completePaper, path.join(paperOnlyDir, CAPITAL_DB_FILENAME));
+process.env.IFCDC_DATA_DIR = paperOnlyDir;
+const paperOnlyAssess = await assessCapitalRecoverySet();
+assert(paperOnlyAssess.firstRun === false, "paper-only without marker is not first-run");
+assert(paperOnlyAssess.partial === true && paperOnlyAssess.complete === false && paperOnlyAssess.operational === false, "paper-only without marker is incomplete");
+assert(paperOnlyAssess.reason === CAPITAL_INCOMPLETE_RECOVERY_ERROR, "paper-only without marker uses incomplete_recovery_set");
+assert(paperOnlyAssess.incompleteMarker === false, "paper-only fixture has no recovery marker");
+const paperOnlyIngest = await ingestTradingViewWebhook({
+  rawBody: signed(payload({ order_id: "blocked-paper-only" })).raw,
+  signatureHeader: signed(payload({ order_id: "blocked-paper-only" })).sig,
+  processAsync: false,
+});
+assert(paperOnlyIngest.status === 503 && paperOnlyIngest.error === CAPITAL_INCOMPLETE_RECOVERY_ERROR, "ingest 503 incomplete_recovery_set on paper-only without marker");
+const paperOnlyExec = await executePaperOrder(
+  {
+    strategy: CAPITAL_STRATEGY,
+    ticker: CAPITAL_SYMBOL,
+    exchange: "NYSE",
+    interval: CAPITAL_TIMEFRAME,
+    action: "buy",
+    qty: 1,
+    price: 500,
+    priceSource: "order_price",
+    timeIso: new Date().toISOString(),
+    orderId: "queued-exec-paper-only",
+    deliveryKey: "queued-exec-paper-only",
+    orderIdentityKey: "queued-exec-paper-only",
+    dedupeKey: "queued-exec-paper-only",
+  },
+  "queued-exec-paper-only",
+);
+assert(paperOnlyExec.filled === false && paperOnlyExec.reason === CAPITAL_INCOMPLETE_RECOVERY_ERROR, "queued execution blocked on paper-only without marker");
+const paperOnlyBoot = await recoverCapitalEngineOnBoot();
+assert(paperOnlyBoot.incompleteRecovery === true && paperOnlyBoot.queuedReplayed === 0 && paperOnlyBoot.operational === false, "boot recovery does not init/trade on paper-only without marker");
+await tickCapitalMonitor();
+assert(!fs.existsSync(path.join(paperOnlyDir, CAPITAL_SHUTDOWN_FILENAME)), "monitor must not silently recreate missing shutdown sqlite");
+await setEmergencyShutdown({ shutdown: true, reason: "must not recreate shutdown sqlite", actorEmail: "founder@ifcdc.org" });
+assert(!fs.existsSync(path.join(paperOnlyDir, CAPITAL_SHUTDOWN_FILENAME)), "established install must not silently recreate missing shutdown sqlite");
+assert(await isEmergencyShutdown(), "in-memory emergency latch preserved when shutdown sqlite is missing");
+
+await closeTestDbs();
+const shutdownOnlyDir = path.join(tmp, "shutdown-only-no-marker");
+fs.mkdirSync(shutdownOnlyDir, { recursive: true });
+copySqliteWithSidecars(completeShutdown, path.join(shutdownOnlyDir, CAPITAL_SHUTDOWN_FILENAME));
+process.env.IFCDC_DATA_DIR = shutdownOnlyDir;
+const shutdownOnlyAssess = await assessCapitalRecoverySet();
+assert(shutdownOnlyAssess.firstRun === false, "shutdown-only without marker is not first-run");
+assert(shutdownOnlyAssess.partial === true && shutdownOnlyAssess.complete === false, "shutdown-only without marker is incomplete");
+assert(shutdownOnlyAssess.reason === CAPITAL_INCOMPLETE_RECOVERY_ERROR, "shutdown-only without marker uses incomplete_recovery_set");
+assert(shutdownOnlyAssess.incompleteMarker === false, "shutdown-only fixture has no recovery marker");
+const shutdownOnlyIngest = await ingestTradingViewWebhook({
+  rawBody: signed(payload({ order_id: "blocked-shutdown-only" })).raw,
+  signatureHeader: signed(payload({ order_id: "blocked-shutdown-only" })).sig,
+  processAsync: false,
+});
+assert(shutdownOnlyIngest.status === 503 && shutdownOnlyIngest.error === CAPITAL_INCOMPLETE_RECOVERY_ERROR, "ingest 503 incomplete_recovery_set on shutdown-only without marker");
+const shutdownOnlyBoot = await recoverCapitalEngineOnBoot();
+assert(shutdownOnlyBoot.incompleteRecovery === true && shutdownOnlyBoot.queuedReplayed === 0, "boot does not create paper on shutdown-only without marker");
+await tickCapitalMonitor();
+assert(!fs.existsSync(path.join(shutdownOnlyDir, CAPITAL_DB_FILENAME)), "monitor must not silently create missing paper sqlite on shutdown-only");
+
+await closeTestDbs();
+const interruptFirstRunDir = path.join(tmp, "interrupt-first-run");
+fs.mkdirSync(interruptFirstRunDir, { recursive: true });
+process.env.IFCDC_DATA_DIR = interruptFirstRunDir;
+setCapitalCrashHookForTests("after_first_run_paper_init");
+let firstRunInterrupted = false;
+try {
+  await ingestTradingViewWebhook({
+    rawBody: signed(payload({ order_id: "interrupt-first-run" })).raw,
+    signatureHeader: signed(payload({ order_id: "interrupt-first-run" })).sig,
+    processAsync: false,
+  });
+} catch (error) {
+  firstRunInterrupted = String(error?.message || error).includes("capital_crash_hook:after_first_run_paper_init");
+}
+setCapitalCrashHookForTests(null);
+assert(firstRunInterrupted, "first-run initialization interrupts after paper and before shutdown");
+assert(fs.existsSync(path.join(interruptFirstRunDir, CAPITAL_DB_FILENAME)), "interrupted first-run left paper sqlite");
+assert(!fs.existsSync(path.join(interruptFirstRunDir, CAPITAL_SHUTDOWN_FILENAME)), "interrupted first-run did not persist shutdown sqlite");
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = interruptFirstRunDir;
+const interruptFirstRunAssess = await assessCapitalRecoverySet();
+assert(interruptFirstRunAssess.firstRun === false && interruptFirstRunAssess.partial === true, "interrupted first-run is not classified as first-run");
+assert(interruptFirstRunAssess.reason === CAPITAL_INCOMPLETE_RECOVERY_ERROR, "interrupted first-run uses incomplete_recovery_set");
+const interruptFirstRunIngest = await ingestTradingViewWebhook({
+  rawBody: signed(payload({ order_id: "blocked-interrupt-first-run" })).raw,
+  signatureHeader: signed(payload({ order_id: "blocked-interrupt-first-run" })).sig,
+  processAsync: false,
+});
+assert(interruptFirstRunIngest.status === 503 && interruptFirstRunIngest.error === CAPITAL_INCOMPLETE_RECOVERY_ERROR, "ingest refuses interrupted first-run initialization");
+assert(!fs.existsSync(path.join(interruptFirstRunDir, CAPITAL_SHUTDOWN_FILENAME)), "retry must not silently recreate shutdown after interrupted first-run");
+
 await closeTestDbs();
 process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
 
