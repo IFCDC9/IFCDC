@@ -277,9 +277,10 @@ Trusted ingress: native TradingView **cannot** set HMAC headers. Viable path is 
 - Existing destination files are refused (atomic: `VACUUM INTO` / copy onto a unique temp, fsync, then `link`/`COPYFILE_EXCL` so dest is never overwritten)
 - Procedure: identity check → WAL checkpoint on paper only → vacuum each Capital sqlite independently → restore **requires a complete validated paper AND shutdown backup**. Destinations: non-existing `aura_capital_paper.sqlite` and `aura_capital_shutdown.sqlite` (same directory layout as Render `IFCDC_DATA_DIR`) → open restored paper for `PRAGMA integrity_check` **and** accounting reconciliation of actual rows/P&amp;L; open restored latch for integrity + shutdown-table identity
 - Incomplete restore is **not operational**: dest files are rolled back; a marker prevents init/trade; emergency latch is not cleared
+- Genuine first-run (neither Capital sqlite nor a recovery marker) initializes **and validates both** paper and shutdown databases before ingest, queued execution, boot replay, or monitor processing. Paper-only or shutdown-only without a marker is **not** first-run: HTTP **503** `incomplete_recovery_set`. A missing shutdown sqlite in an established install is never silently recreated.
 - Authorized Capital backups read **from** Render `IFCDC_DATA_DIR` (paper + shutdown). They are **not** HQ `db_backup` / AT-30 R2 objects
 - `CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` is **frozen false** (no Render/R2 PUT of Capital sqlite; do not put Capital files on AT-30 R2)
-- Tests: `npm run aura:capital-test` (complete recovery set; refuse paper-only restore; refuse `ifcdc.db`, existing dest, production dest, AT-30 / symlink aliases)
+- Tests: `npm run aura:capital-test` (complete recovery set; refuse paper-only restore; paper-only and shutdown-only without markers fail closed; interrupted first-run fail closed; refuse `ifcdc.db`, existing dest, production dest, AT-30 / symlink aliases)
 - Full production DR remains **UNCERTIFIED** (HQ AT-30 path is separate; this branch is not a production restore)
 
 ### 4. Emergency shutdown during active processing

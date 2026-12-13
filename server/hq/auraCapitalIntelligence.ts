@@ -768,17 +768,13 @@ export async function assessCapitalRecoverySet(dir?: string): Promise<CapitalRec
 
   const firstRun = !paperPresent && !shutdownPresent && !marker.present;
   const complete = paperOk && shutdownOk && !marker.present;
-  const partial =
-    marker.present ||
-    (shutdownPresent && !paperOk) ||
-    (paperPresent && shutdownPresent && (!paperOk || !shutdownOk));
+  /** Established install with either sqlite missing, invalid, corrupted, or a recovery marker. Not first-run. */
+  const partial = !complete && !firstRun;
   const operational = complete;
   let reason: string | undefined;
   if (marker.present) reason = marker.reason || CAPITAL_INCOMPLETE_RECOVERY_ERROR;
   else if (complete) reason = undefined;
   else if (firstRun) reason = "first_run_no_capital_sqlite";
-  else if (partial) reason = CAPITAL_INCOMPLETE_RECOVERY_ERROR;
-  else if (!shutdownPresent) reason = "shutdown_sqlite_not_yet_persisted";
   else reason = CAPITAL_INCOMPLETE_RECOVERY_ERROR;
 
   if (emergencyShutdown) capitalEmergencyShutdownLatch = true;
@@ -842,7 +838,10 @@ export async function backupCapitalShutdownSqlite(opts?: {
     return { ok: false, reason: "capital_shutdown_backup_refuses_existing_destination", renderUploadEnabled: false };
   }
   assertIsolatedCapitalSqlitePath(dest, "shutdown_backup");
-  const db = await getShutdownDb();
+  const db = await getShutdownDb(false);
+  if (!db) {
+    return { ok: false, reason: "no_source_sqlite", renderUploadEnabled: false };
+  }
   try {
     await vacuumSqliteAtomicNoOverwrite(db, dest, "shutdown_backup");
   } catch (error) {
@@ -1063,10 +1062,8 @@ async function openCapitalDb(create: boolean): Promise<Database | null> {
   if (!create && !fs.existsSync(filename)) return null;
   if (create && !fs.existsSync(filename)) {
     const recovery = await assessCapitalRecoverySet();
-    if (recovery.partial) {
-      if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
-      return null;
-    }
+    if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+    if (!recovery.firstRun) return null;
     if (!isCapitalModuleEnabled()) return null;
   }
   if (!capitalOpening) {
@@ -1216,7 +1213,7 @@ async function assertCapitalPaperDbIdentity(
   }
 }
 
-async function getShutdownDb(): Promise<Database> {
+async function getShutdownDb(create: boolean): Promise<Database | null> {
   const filename = getCapitalShutdownPath();
   if (shutdownDb && shutdownDbPathOpen === filename) return shutdownDb;
   if (shutdownDb && shutdownDbPathOpen !== filename) {
@@ -1224,8 +1221,9 @@ async function getShutdownDb(): Promise<Database> {
     shutdownDb = null;
     shutdownDbPathOpen = null;
   }
+  if (!fs.existsSync(filename) && !create) return null;
   const dir = path.dirname(filename);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  if (create && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   const connection = await open({ filename, driver: sqlite3.Database });
   await connection.exec("PRAGMA busy_timeout = 5000");
   await connection.exec("PRAGMA journal_mode = DELETE");
@@ -1247,6 +1245,59 @@ async function getShutdownDb(): Promise<Database> {
   return connection;
 }
 
+function mayCreateFirstRunShutdownLatch(): boolean {
+  const dir = capitalDataDir();
+  const paperExists = fs.existsSync(path.join(dir, CAPITAL_DB_FILENAME));
+  const shutdownExists = fs.existsSync(path.join(dir, CAPITAL_SHUTDOWN_FILENAME));
+  const marker = readIncompleteRecoveryMarker(dir);
+  return !paperExists && !shutdownExists && !marker.present;
+}
+
+async function initializeFirstRunShutdownLatch(): Promise<void> {
+  const filename = getCapitalShutdownPath();
+  if (fs.existsSync(filename)) return;
+  await maybeCrash("after_first_run_paper_init");
+  const db = await getShutdownDb(true);
+  if (!db) return;
+  await db.close();
+  shutdownDb = null;
+  shutdownDbPathOpen = null;
+  fsyncFile(filename);
+  const inspected = await inspectCapitalShutdownSqlite(filename);
+  if (!inspected.ok || inspected.integrity !== "ok") {
+    writeIncompleteRecoveryMarker(path.dirname(filename), CAPITAL_INCOMPLETE_RECOVERY_ERROR, Boolean(inspected.emergencyShutdown));
+  }
+}
+
+function preserveEmergencyFromRecovery(recovery: CapitalRecoverySetAssessment): void {
+  if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+}
+
+async function requireCompleteCapitalRecoverySet(): Promise<{
+  ok: boolean;
+  assessment: CapitalRecoverySetAssessment;
+}> {
+  if (!isCapitalModuleEnabled()) {
+    return { ok: false, assessment: await assessCapitalRecoverySet() };
+  }
+  let assessment = await assessCapitalRecoverySet();
+  preserveEmergencyFromRecovery(assessment);
+  if (assessment.complete) return { ok: true, assessment };
+  if (assessment.firstRun) {
+    await ensureAuraCapitalTables();
+    assessment = await assessCapitalRecoverySet();
+    preserveEmergencyFromRecovery(assessment);
+    if (assessment.complete) return { ok: true, assessment };
+    writeIncompleteRecoveryMarker(
+      assessment.dir,
+      "interrupted_first_run_initialization",
+      assessment.emergencyShutdown,
+    );
+  }
+  preserveEmergencyFromRecovery(assessment);
+  return { ok: false, assessment };
+}
+
 function fsyncFile(target: string): void {
   try {
     const fd = fs.openSync(target, "r+");
@@ -1262,7 +1313,13 @@ function fsyncFile(target: string): void {
 
 async function persistIndependentShutdown(shutdown: boolean, reason: string): Promise<void> {
   capitalEmergencyShutdownLatch = Boolean(shutdown);
-  const db = await getShutdownDb();
+  const filename = getCapitalShutdownPath();
+  const exists = fs.existsSync(filename);
+  if (!exists && !mayCreateFirstRunShutdownLatch()) {
+    return;
+  }
+  const db = await getShutdownDb(!exists);
+  if (!db) return;
   const now = new Date().toISOString();
   await db.exec("PRAGMA synchronous = FULL");
   await db.run(
@@ -1274,7 +1331,6 @@ async function persistIndependentShutdown(shutdown: boolean, reason: string): Pr
     shutdown ? now : null,
     now,
   );
-  const filename = getCapitalShutdownPath();
   await db.close();
   shutdownDb = null;
   shutdownDbPathOpen = null;
@@ -1714,6 +1770,7 @@ export function applyPaperFillAdjustments(action: CapitalAction, orderPrice: num
 
 export async function ensureAuraCapitalTables(): Promise<void> {
   if (!(await capitalMutableInitAllowed())) return;
+  const firstRunInit = (await assessCapitalRecoverySet()).firstRun;
   const db = await getCapitalDb();
   await db.exec(`
     CREATE TABLE IF NOT EXISTS aura_capital_control (
@@ -1853,6 +1910,21 @@ export async function ensureAuraCapitalTables(): Promise<void> {
       CAPITAL_FUND_CLASS,
     );
   }
+  if (firstRunInit) {
+    await initializeFirstRunShutdownLatch();
+    const paperFile = getCapitalDbPath();
+    const shutdownFile = getCapitalShutdownPath();
+    const paperInspect = await inspectCapitalPaperSqlite(paperFile);
+    const paperRecon = paperInspect.ok && paperInspect.integrity === "ok" ? await reconcileInspectedCapitalPaper(paperFile) : { ok: false };
+    const shutdownInspect = await inspectCapitalShutdownSqlite(shutdownFile);
+    if (!paperRecon.ok || !shutdownInspect.ok || shutdownInspect.integrity !== "ok") {
+      writeIncompleteRecoveryMarker(
+        capitalDataDir(),
+        "interrupted_first_run_initialization",
+        Boolean(shutdownInspect.emergencyShutdown || capitalEmergencyShutdownLatch),
+      );
+    }
+  }
 }
 
 async function capitalAudit(action: string, detail: string, ok: boolean, metadata?: Record<string, unknown>): Promise<void> {
@@ -1913,9 +1985,9 @@ export async function recoverCapitalEngineOnBoot(): Promise<{
         incompleteRecovery: false,
       };
     }
-    const assessment = await assessCapitalRecoverySet();
-    if (assessment.partial) {
-      if (assessment.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+    const gated = await requireCompleteCapitalRecoverySet();
+    const assessment = gated.assessment;
+    if (!gated.ok) {
       await capitalAudit(
         "boot_recovery_incomplete",
         "Incomplete Capital recovery set is not operational; paper init and queued replay skipped; emergency latch preserved",
@@ -1979,6 +2051,8 @@ export async function recoverCapitalEngineOnBoot(): Promise<{
 }
 
 async function replayQueuedSignals(): Promise<number> {
+  const gated = await requireCompleteCapitalRecoverySet();
+  if (!gated.ok) return 0;
   const db = await getCapitalDb();
   const queued = await db.all<{
     id: string;
@@ -2032,7 +2106,7 @@ export async function setEmergencyShutdown(opts: {
   actorEmail?: string | null;
 }): Promise<{ emergencyShutdown: boolean }> {
   await persistIndependentShutdown(Boolean(opts.shutdown), opts.reason);
-  if (!isCapitalModuleEnabled()) {
+  if (!isCapitalModuleEnabled() || !(await capitalMutableInitAllowed())) {
     return { emergencyShutdown: Boolean(opts.shutdown) };
   }
   await ensureAuraCapitalTables();
@@ -2156,9 +2230,8 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
   if (!isPaperTradingEnabled()) {
     return { filled: false, reason: "paper_disabled" };
   }
-  const recovery = await assessCapitalRecoverySet();
-  if (recovery.partial) {
-    if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+  const gated = await requireCompleteCapitalRecoverySet();
+  if (!gated.ok) {
     return { filled: false, reason: CAPITAL_INCOMPLETE_RECOVERY_ERROR };
   }
   if (capitalEmergencyShutdownLatch || (await isEmergencyShutdown())) {
@@ -2388,6 +2461,9 @@ async function processQueuedPaper(signal: CapitalSignal, signalId: string): Prom
   fillPrice?: number;
 }> {
   const paper = await executePaperOrder(signal, signalId);
+  if (paper.reason === CAPITAL_INCOMPLETE_RECOVERY_ERROR) {
+    return paper;
+  }
   await capitalAudit("signal_ingest", `${signal.action} ${signal.ticker} paper=${paper.reason}`, paper.filled, {
     signalId,
   });
@@ -2467,9 +2543,8 @@ export async function ingestTradingViewWebhook(opts: {
   if (!isCapitalModuleEnabled()) {
     return { status: 503, accepted: false, error: "module_disabled", liveTrading: liveBlock };
   }
-  const recovery = await assessCapitalRecoverySet();
-  if (recovery.partial) {
-    if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+  const gated = await requireCompleteCapitalRecoverySet();
+  if (!gated.ok) {
     return { status: 503, accepted: false, error: CAPITAL_INCOMPLETE_RECOVERY_ERROR, liveTrading: liveBlock };
   }
 
@@ -3144,9 +3219,8 @@ export async function tickCapitalMonitor(): Promise<void> {
   monitorTicks += 1;
   try {
     await enqueueCapitalWork(async () => {
-      const recovery = await assessCapitalRecoverySet();
-      if (recovery.partial) {
-        if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+      const gated = await requireCompleteCapitalRecoverySet();
+      if (!gated.ok) {
         return;
       }
       await ensureAuraCapitalTables();
