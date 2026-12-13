@@ -135,6 +135,8 @@ export const CAPITAL_TERMINAL_REJECT_PREFIX = "rejected_";
 /** Frozen false — Capital backups are local-only and never mix with HQ/AT-30/grants uploads. */
 export const CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED = false;
 export const CAPITAL_BACKUP_SUBDIR = "aura_capital_backups";
+export const CAPITAL_RECOVERY_INCOMPLETE_MARKER = "aura_capital_recovery_incomplete";
+export const CAPITAL_INCOMPLETE_RECOVERY_ERROR = "incomplete_recovery_set";
 export const INGRESS_PROOF_HEADER_NAME = "X-IFCDC-Capital-Ingress";
 export const HQ_NONPROFIT_DB_FILENAME = "ifcdc.db";
 
@@ -165,14 +167,71 @@ export function getCapitalBackupDir(): string {
   return path.join(dir, CAPITAL_BACKUP_SUBDIR);
 }
 
+function capitalDataDir(dir?: string): string {
+  return resolveCanonicalPath(dir || (process.env.IFCDC_DATA_DIR || "").trim() || path.join(process.cwd(), "data"));
+}
+
+function recoveryIncompleteMarkerPath(dir: string): string {
+  return path.join(dir, CAPITAL_RECOVERY_INCOMPLETE_MARKER);
+}
+
+function writeIncompleteRecoveryMarker(dir: string, reason: string, emergencyShutdown: boolean): void {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const payload = {
+    incomplete: true,
+    operational: false,
+    reason: String(reason || CAPITAL_INCOMPLETE_RECOVERY_ERROR).slice(0, 500),
+    emergencyShutdown: Boolean(emergencyShutdown),
+    at: new Date().toISOString(),
+  };
+  fs.writeFileSync(recoveryIncompleteMarkerPath(dir), `${JSON.stringify(payload)}\n`);
+}
+
+function clearIncompleteRecoveryMarker(dir: string): void {
+  const marker = recoveryIncompleteMarkerPath(dir);
+  if (fs.existsSync(marker)) fs.unlinkSync(marker);
+}
+
+function readIncompleteRecoveryMarker(dir: string): { present: boolean; emergencyShutdown: boolean; reason?: string } {
+  const marker = recoveryIncompleteMarkerPath(dir);
+  if (!fs.existsSync(marker)) return { present: false, emergencyShutdown: false };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(marker, "utf8")) as {
+      emergencyShutdown?: boolean;
+      reason?: string;
+    };
+    return {
+      present: true,
+      emergencyShutdown: Boolean(parsed.emergencyShutdown),
+      reason: String(parsed.reason || CAPITAL_INCOMPLETE_RECOVERY_ERROR),
+    };
+  } catch {
+    return { present: true, emergencyShutdown: false, reason: "incomplete_recovery_marker_unreadable" };
+  }
+}
+
+function unlinkIfExists(target: string): void {
+  try {
+    if (fs.existsSync(target)) fs.unlinkSync(target);
+  } catch {
+    /* dest rollback best-effort */
+  }
+}
+
 export function getCapitalBackupContract() {
   return {
     sourceFilename: CAPITAL_DB_FILENAME,
     sourceFilenames: [CAPITAL_DB_FILENAME, CAPITAL_SHUTDOWN_FILENAME],
+    sourceIfcdcDataDir: true,
+    authorizedFromRenderPersistentStorage: true,
     isolatedFromHqNonprofitDb: true,
     hqNonprofitDbFilename: HQ_NONPROFIT_DB_FILENAME,
     neverMixGrantsAt30ProductionBackup: true,
     neverMixAt30V2HqBackups: true,
+    neverUploadAt30R2: true,
+    completeValidatedPaperAndShutdownRequired: true,
+    partialRestoreNotOperational: true,
+    incompleteRestoreCannotClearShutdown: true,
     shutdownLatchFilename: CAPITAL_SHUTDOWN_FILENAME,
     shutdownLatchIndependentOfFillTxn: true,
     preservesShutdownLatchInRecovery: true,
@@ -181,14 +240,17 @@ export function getCapitalBackupContract() {
     renderUploadEnabled: CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED,
     subdir: CAPITAL_BACKUP_SUBDIR,
     procedure: [
-      "Verify source identity separately for aura_capital_paper.sqlite (paper ledger) and aura_capital_shutdown.sqlite (latch table). Never ifcdc.db.",
+      "Authorized Capital backups read paper + shutdown sqlite from IFCDC_DATA_DIR (Render persistent disk). Never ifcdc.db.",
+      "Verify source identity separately for aura_capital_paper.sqlite (paper ledger) and aura_capital_shutdown.sqlite (latch table).",
+      "A recovery set is complete only when both files exist and pass identity, integrity_check, and paper accounting validation.",
       "Checkpoint WAL on aura_capital_paper.sqlite only. Shutdown latch uses DELETE journal and is vacuumed independently.",
       "VACUUM INTO a unique temp file, fsync, then link/rename onto a non-existing destination (atomic no-overwrite).",
       "Preserve both Capital SQLite files in one recovery set under aura_capital_backups (never ifcdc.db, grants, production, or AT-30 v2 HQ backup paths).",
       "Protect path aliases via realpath/symlink resolution before copy.",
-      "Restore paper only onto a non-existing file named aura_capital_paper.sqlite; restore latch only onto a non-existing aura_capital_shutdown.sqlite. Destinations live under IFCDC_DATA_DIR (Render disk compatible).",
+      "Restore requires both validated backups. Destinations live under IFCDC_DATA_DIR (Render disk compatible) as aura_capital_paper.sqlite and aura_capital_shutdown.sqlite.",
+      "Partial restore is not operational: do not init or trade on an incomplete set; roll back dest files and keep the emergency latch.",
       "Open the restored paper file: PRAGMA integrity_check plus accounting reconciliation on actual rows/P&L. Open restored latch: integrity_check plus shutdown-table identity.",
-      "Render/object-store upload remains frozen false — no production upload flag. Do not mix Capital files into HQ/AT-30 R2 uploads.",
+      "CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED stays frozen false. Do not PUT Capital files to AT-30 R2.",
     ],
   };
 }
@@ -621,6 +683,78 @@ async function assertCapitalShutdownDbIdentity(
   }
 }
 
+export type CapitalRecoverySetAssessment = {
+  complete: boolean;
+  operational: boolean;
+  partial: boolean;
+  firstRun: boolean;
+  paperPresent: boolean;
+  shutdownPresent: boolean;
+  paperOk: boolean;
+  shutdownOk: boolean;
+  emergencyShutdown: boolean;
+  incompleteMarker: boolean;
+  reason?: string;
+  dir: string;
+};
+
+export async function assessCapitalRecoverySet(dir?: string): Promise<CapitalRecoverySetAssessment> {
+  const root = capitalDataDir(dir);
+  const paperFile = path.join(root, CAPITAL_DB_FILENAME);
+  const shutdownFile = path.join(root, CAPITAL_SHUTDOWN_FILENAME);
+  const paperPresent = fs.existsSync(paperFile);
+  const shutdownPresent = fs.existsSync(shutdownFile);
+  const marker = readIncompleteRecoveryMarker(root);
+  let paperOk = false;
+  let shutdownOk = false;
+  let emergencyShutdown = Boolean(capitalEmergencyShutdownLatch || marker.emergencyShutdown);
+
+  if (paperPresent) {
+    const inspected = await inspectCapitalPaperSqlite(paperFile);
+    if (inspected.ok && inspected.integrity === "ok") {
+      const recon = await reconcileInspectedCapitalPaper(paperFile);
+      paperOk = recon.ok;
+    }
+  }
+  if (shutdownPresent) {
+    const inspected = await inspectCapitalShutdownSqlite(shutdownFile);
+    shutdownOk = Boolean(inspected.ok && inspected.integrity === "ok");
+    if (inspected.emergencyShutdown) emergencyShutdown = true;
+  }
+
+  const firstRun = !paperPresent && !shutdownPresent && !marker.present;
+  const complete = paperOk && shutdownOk && !marker.present;
+  const partial =
+    marker.present ||
+    (shutdownPresent && !paperOk) ||
+    (paperPresent && shutdownPresent && (!paperOk || !shutdownOk));
+  const operational = complete;
+  let reason: string | undefined;
+  if (marker.present) reason = marker.reason || CAPITAL_INCOMPLETE_RECOVERY_ERROR;
+  else if (complete) reason = undefined;
+  else if (firstRun) reason = "first_run_no_capital_sqlite";
+  else if (partial) reason = CAPITAL_INCOMPLETE_RECOVERY_ERROR;
+  else if (!shutdownPresent) reason = "shutdown_sqlite_not_yet_persisted";
+  else reason = CAPITAL_INCOMPLETE_RECOVERY_ERROR;
+
+  if (emergencyShutdown) capitalEmergencyShutdownLatch = true;
+
+  return {
+    complete,
+    operational,
+    partial,
+    firstRun,
+    paperPresent,
+    shutdownPresent,
+    paperOk,
+    shutdownOk,
+    emergencyShutdown,
+    incompleteMarker: marker.present,
+    reason,
+    dir: root,
+  };
+}
+
 export async function inspectCapitalShutdownSqlite(sqliteFile: string): Promise<{
   ok: boolean;
   reason?: string;
@@ -736,18 +870,37 @@ export async function backupCapitalRecoverySet(opts?: { destDir?: string }): Pro
   paper: Awaited<ReturnType<typeof backupCapitalPaperSqlite>>;
   shutdown: Awaited<ReturnType<typeof backupCapitalShutdownSqlite>>;
   renderUploadEnabled: false;
+  neverUploadAt30R2: true;
+  source: "ifcdc_data_dir_render_persistent_storage";
 }> {
+  if (CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED) {
+    return {
+      ok: false,
+      reason: "capital_backup_render_upload_must_stay_false",
+      paper: { ok: false, reason: "capital_backup_render_upload_must_stay_false", renderUploadEnabled: false },
+      shutdown: { ok: false, reason: "capital_backup_render_upload_must_stay_false", renderUploadEnabled: false },
+      renderUploadEnabled: false,
+      neverUploadAt30R2: true,
+      source: "ifcdc_data_dir_render_persistent_storage",
+    };
+  }
   const paper = await backupCapitalPaperSqlite(opts);
   const shutdown = await backupCapitalShutdownSqlite(opts);
-  const shutdownOptionalMissing = !shutdown.ok && shutdown.reason === "no_source_sqlite";
-  const ok = paper.ok && (shutdown.ok || shutdownOptionalMissing);
+  const ok = Boolean(paper.ok && shutdown.ok);
   return {
     ok,
-    reason: ok ? undefined : paper.reason || shutdown.reason,
+    reason: ok ? undefined : paper.reason || shutdown.reason || "capital_backup_incomplete_recovery_set",
     paper,
     shutdown,
     renderUploadEnabled: false,
+    neverUploadAt30R2: true,
+    source: "ifcdc_data_dir_render_persistent_storage",
   };
+}
+
+/** Authorized Capital backup from Render IFCDC_DATA_DIR. Never uploads to AT-30 R2. */
+export async function backupCapitalRecoverySetFromRenderPersistentStorage(opts?: { destDir?: string }) {
+  return backupCapitalRecoverySet(opts);
 }
 
 export async function restoreCapitalRecoverySet(opts: {
@@ -757,28 +910,68 @@ export async function restoreCapitalRecoverySet(opts: {
 }): Promise<{
   ok: boolean;
   destDir: string;
-  paper: Awaited<ReturnType<typeof restoreCapitalPaperSqlite>>;
+  paper: Awaited<ReturnType<typeof restoreCapitalPaperSqlite>> | null;
   shutdown: Awaited<ReturnType<typeof restoreCapitalShutdownSqlite>> | null;
   renderUploadEnabled: false;
+  operational: boolean;
+  complete: boolean;
+  emergencyShutdown: boolean;
 }> {
   const destDir = resolveCanonicalPath(opts.destDir);
+  const sourceShutdown = getCapitalShutdownPath();
+  let priorLatch = capitalEmergencyShutdownLatch || (await readIndependentShutdown());
+  if (!priorLatch && fs.existsSync(sourceShutdown)) {
+    const sourceInspect = await inspectCapitalShutdownSqlite(sourceShutdown);
+    if (sourceInspect.emergencyShutdown) priorLatch = true;
+  }
   if (isHqNonprofitOrAt30Path(destDir) || isProductionDestination(destDir)) {
     throw new Error("capital_restore_refused_hq_nonprofit_or_at30_path");
   }
   const paperDest = path.join(destDir, CAPITAL_DB_FILENAME);
   const shutdownDest = path.join(destDir, CAPITAL_SHUTDOWN_FILENAME);
-  if (fs.existsSync(paperDest) || (opts.shutdownBackupFile && fs.existsSync(shutdownDest))) {
+  if (!opts.shutdownBackupFile || !String(opts.shutdownBackupFile).trim()) {
+    writeIncompleteRecoveryMarker(destDir, "capital_restore_requires_complete_paper_and_shutdown_set", priorLatch);
+    if (priorLatch) capitalEmergencyShutdownLatch = true;
+    throw new Error("capital_restore_requires_complete_paper_and_shutdown_set");
+  }
+  if (fs.existsSync(paperDest) || fs.existsSync(shutdownDest)) {
     throw new Error("capital_restore_refuses_existing_destination");
   }
-  const paper = await restoreCapitalPaperSqlite({ backupFile: opts.paperBackupFile, destFile: paperDest });
+  let paper: Awaited<ReturnType<typeof restoreCapitalPaperSqlite>> | null = null;
   let shutdown: Awaited<ReturnType<typeof restoreCapitalShutdownSqlite>> | null = null;
-  if (opts.shutdownBackupFile) {
+  try {
+    paper = await restoreCapitalPaperSqlite({ backupFile: opts.paperBackupFile, destFile: paperDest });
     shutdown = await restoreCapitalShutdownSqlite({
       backupFile: opts.shutdownBackupFile,
       destFile: shutdownDest,
     });
+    if (!paper.ok || !paper.reconciliationOk || !shutdown.ok) {
+      throw new Error("capital_restore_incomplete_recovery_set");
+    }
+  } catch (error) {
+    unlinkIfExists(paperDest);
+    unlinkIfExists(shutdownDest);
+    const leftover = fs.existsSync(paperDest) || fs.existsSync(shutdownDest);
+    capitalEmergencyShutdownLatch = priorLatch || leftover;
+    writeIncompleteRecoveryMarker(
+      destDir,
+      error instanceof Error ? error.message : CAPITAL_INCOMPLETE_RECOVERY_ERROR,
+      capitalEmergencyShutdownLatch,
+    );
+    throw error;
   }
-  return { ok: true, destDir, paper, shutdown, renderUploadEnabled: false };
+    clearIncompleteRecoveryMarker(destDir);
+  capitalEmergencyShutdownLatch = Boolean(shutdown.emergencyShutdown);
+  return {
+    ok: true,
+    destDir,
+    paper,
+    shutdown,
+    renderUploadEnabled: false,
+    operational: true,
+    complete: true,
+    emergencyShutdown: capitalEmergencyShutdownLatch,
+  };
 }
 
 function enqueueCapitalWork<T>(fn: () => Promise<T>): Promise<T> {
@@ -812,6 +1005,14 @@ async function openCapitalDb(create: boolean): Promise<Database | null> {
     await closeCapitalDbForTests();
   }
   if (!create && !fs.existsSync(filename)) return null;
+  if (create && !fs.existsSync(filename)) {
+    const recovery = await assessCapitalRecoverySet();
+    if (recovery.partial) {
+      if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+      return null;
+    }
+    if (!isCapitalModuleEnabled()) return null;
+  }
   if (!capitalOpening) {
     capitalOpening = (async () => {
       const dir = path.dirname(filename);
@@ -1020,12 +1221,13 @@ async function persistIndependentShutdown(shutdown: boolean, reason: string): Pr
 async function readIndependentShutdown(): Promise<boolean> {
   if (capitalEmergencyShutdownLatch) return true;
   const filename = getCapitalShutdownPath();
-  if (!shutdownDb && !fs.existsSync(filename)) return false;
-  const db = await getShutdownDb();
-  const row = await db.get<{ emergency_shutdown: number }>(
-    "SELECT emergency_shutdown FROM aura_capital_shutdown_latch WHERE id = 'default'",
-  );
-  return Boolean(row?.emergency_shutdown);
+  if (!fs.existsSync(filename)) return false;
+  const inspected = await inspectCapitalShutdownSqlite(filename);
+  if (inspected.emergencyShutdown) {
+    capitalEmergencyShutdownLatch = true;
+    return true;
+  }
+  return false;
 }
 
 function isUniqueConstraint(err: unknown): boolean {
@@ -1041,6 +1243,16 @@ function isUniqueConstraint(err: unknown): boolean {
 export function isCapitalModuleEnabled(): boolean {
   const v = (process.env.AURA_CAPITAL_ENABLED || "false").trim().toLowerCase();
   return v === "true" || v === "1" || v === "yes";
+}
+
+async function capitalMutableInitAllowed(): Promise<boolean> {
+  if (!isCapitalModuleEnabled()) return false;
+  const recovery = await assessCapitalRecoverySet();
+  if (recovery.partial) {
+    if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+    return false;
+  }
+  return true;
 }
 
 async function emitCapitalNotify(evt: {
@@ -1438,7 +1650,7 @@ export function applyPaperFillAdjustments(action: CapitalAction, orderPrice: num
 }
 
 export async function ensureAuraCapitalTables(): Promise<void> {
-  if (!isCapitalModuleEnabled()) return;
+  if (!(await capitalMutableInitAllowed())) return;
   const db = await getCapitalDb();
   await db.exec(`
     CREATE TABLE IF NOT EXISTS aura_capital_control (
@@ -1608,9 +1820,9 @@ async function capitalAudit(action: string, detail: string, ok: boolean, metadat
 
 export async function isEmergencyShutdown(): Promise<boolean> {
   if (await readIndependentShutdown()) return true;
-  const db = isCapitalModuleEnabled() ? await getCapitalDb() : await getCapitalDbReadOnly();
-  if (!db) return false;
-  if (isCapitalModuleEnabled()) await ensureAuraCapitalTables();
+  if (!(await capitalMutableInitAllowed())) return capitalEmergencyShutdownLatch;
+  const db = await getCapitalDb();
+  await ensureAuraCapitalTables();
   const row = await db.get<{ emergency_shutdown: number }>(
     "SELECT emergency_shutdown FROM aura_capital_control WHERE id = 'default'",
   );
@@ -1623,6 +1835,8 @@ export async function recoverCapitalEngineOnBoot(): Promise<{
   liveTradingEnabled: false;
   moduleEnabled: boolean;
   queuedReplayed: number;
+  operational: boolean;
+  incompleteRecovery: boolean;
 }> {
   return enqueueCapitalWork(async () => {
     if (!isCapitalModuleEnabled()) {
@@ -1632,6 +1846,27 @@ export async function recoverCapitalEngineOnBoot(): Promise<{
         liveTradingEnabled: false as const,
         moduleEnabled: false,
         queuedReplayed: 0,
+        operational: false,
+        incompleteRecovery: false,
+      };
+    }
+    const assessment = await assessCapitalRecoverySet();
+    if (assessment.partial) {
+      if (assessment.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+      await capitalAudit(
+        "boot_recovery_incomplete",
+        "Incomplete Capital recovery set is not operational; paper init and queued replay skipped; emergency latch preserved",
+        false,
+        { emergencyShutdown: assessment.emergencyShutdown, reason: assessment.reason || CAPITAL_INCOMPLETE_RECOVERY_ERROR },
+      );
+      return {
+        emergencyShutdown: assessment.emergencyShutdown,
+        recovered: true as const,
+        liveTradingEnabled: false as const,
+        moduleEnabled: true,
+        queuedReplayed: 0,
+        operational: false,
+        incompleteRecovery: true,
       };
     }
     await ensureAuraCapitalTables();
@@ -1674,6 +1909,8 @@ export async function recoverCapitalEngineOnBoot(): Promise<{
       liveTradingEnabled: false as const,
       moduleEnabled: true,
       queuedReplayed,
+      operational: !shutdown,
+      incompleteRecovery: false,
     };
   });
 }
@@ -1855,6 +2092,11 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
   }
   if (!isPaperTradingEnabled()) {
     return { filled: false, reason: "paper_disabled" };
+  }
+  const recovery = await assessCapitalRecoverySet();
+  if (recovery.partial) {
+    if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+    return { filled: false, reason: CAPITAL_INCOMPLETE_RECOVERY_ERROR };
   }
   if (capitalEmergencyShutdownLatch || (await isEmergencyShutdown())) {
     return { filled: false, reason: "emergency_shutdown" };
@@ -2162,6 +2404,11 @@ export async function ingestTradingViewWebhook(opts: {
   if (!isCapitalModuleEnabled()) {
     return { status: 503, accepted: false, error: "module_disabled", liveTrading: liveBlock };
   }
+  const recovery = await assessCapitalRecoverySet();
+  if (recovery.partial) {
+    if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+    return { status: 503, accepted: false, error: CAPITAL_INCOMPLETE_RECOVERY_ERROR, liveTrading: liveBlock };
+  }
 
   const raw = typeof opts.rawBody === "string" ? opts.rawBody : "";
   if (!raw) {
@@ -2446,7 +2693,7 @@ export async function getCapitalAnalytics(): Promise<CapitalAnalytics> {
     ledgerNamespace: CAPITAL_LEDGER_NAMESPACE,
     fundClass: CAPITAL_FUND_CLASS,
   };
-  const db = isCapitalModuleEnabled()
+  const db = (await capitalMutableInitAllowed())
     ? await (async () => {
         await ensureAuraCapitalTables();
         return getCapitalDb();
@@ -2621,7 +2868,7 @@ export async function reconcileCapitalAccounting(): Promise<{
 }
 
 async function listFromCapital<T>(query: (db: Database) => Promise<T[] | undefined>, empty: T[] = []): Promise<T[]> {
-  const db = isCapitalModuleEnabled()
+  const db = (await capitalMutableInitAllowed())
     ? await (async () => {
         await ensureAuraCapitalTables();
         return getCapitalDb();
@@ -2673,7 +2920,7 @@ export async function assertNonprofitSegregation(): Promise<{ ok: boolean; mixed
       /* table may not exist in unit tmp db */
     }
   }
-  const db = isCapitalModuleEnabled()
+  const db = (await capitalMutableInitAllowed())
     ? await (async () => {
         await ensureAuraCapitalTables();
         return getCapitalDb();
@@ -2699,7 +2946,8 @@ export async function assertNonprofitSegregation(): Promise<{ ok: boolean; mixed
 }
 
 export async function getCommandCenterSnapshot(publicBase?: string | null) {
-  const db = isCapitalModuleEnabled()
+  const recovery = await assessCapitalRecoverySet();
+  const db = isCapitalModuleEnabled() && !recovery.partial
     ? await (async () => {
         await ensureAuraCapitalTables();
         return getCapitalDb();
@@ -2755,8 +3003,9 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
       tradingViewCertificateIngress: tvIngress,
     },
     liveTrading: live,
+    recovery,
     paperTrading: {
-      enabled: isCapitalModuleEnabled() && isPaperTradingEnabled() && !emergencyShutdown,
+      enabled: isCapitalModuleEnabled() && isPaperTradingEnabled() && !emergencyShutdown && !recovery.partial,
       pilot: CAPITAL_PAPER_PILOT,
       longOnly: true,
       emergencyShutdown,
@@ -2832,6 +3081,11 @@ export async function tickCapitalMonitor(): Promise<void> {
   monitorTicks += 1;
   try {
     await enqueueCapitalWork(async () => {
+      const recovery = await assessCapitalRecoverySet();
+      if (recovery.partial) {
+        if (recovery.emergencyShutdown) capitalEmergencyShutdownLatch = true;
+        return;
+      }
       await ensureAuraCapitalTables();
       await replayQueuedSignals();
       const db = await getCapitalDb();

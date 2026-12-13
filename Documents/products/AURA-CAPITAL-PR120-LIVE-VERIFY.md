@@ -31,7 +31,7 @@ All three Capital flags remain **false** in live Command Center and must stay fa
 
 **Missing on `a072087`:** recovery set did **not** back up/restore the shutdown sqlite alongside paper.
 
-Follow-up (this branch, **do not merge/deploy**): `backupCapitalRecoverySet` / `restoreCapitalRecoverySet` preserve **both** Capital SQLite files, vacuum/copy via temp + no-overwrite commit, identity checks for each file, `IFCDC_DATA_DIR` dest names. Tests: `npm run aura:capital-test` PASS locally.
+Follow-up (this branch, **do not merge/deploy**): `backupCapitalRecoverySet` / `restoreCapitalRecoverySet` preserve **both** Capital SQLite files from Render `IFCDC_DATA_DIR`, require a complete validated paper **and** shutdown set, refuse partial restore from becoming operational, and keep the emergency latch if restore is incomplete. `CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` frozen false — no AT-30 R2 PUT. Reconciled onto `origin/main` after PR **#122** backup reliability (`c2ea223` / live `5e82b09` identical trees). Full production DR remains **UNCERTIFIED**. Tests: `npm run aura:capital-test` plus HQ backup / executive / Grant Center regressions.
 
 ## Founder configuration steps (flags stay false)
 

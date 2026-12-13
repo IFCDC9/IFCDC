@@ -57,8 +57,12 @@ const {
   backupCapitalPaperSqlite,
   restoreCapitalPaperSqlite,
   backupCapitalRecoverySet,
+  backupCapitalRecoverySetFromRenderPersistentStorage,
   restoreCapitalRecoverySet,
+  assessCapitalRecoverySet,
   getCapitalBackupContract,
+  CAPITAL_INCOMPLETE_RECOVERY_ERROR,
+  CAPITAL_RECOVERY_INCOMPLETE_MARKER,
   inspectCapitalPaperSqlite,
   inspectCapitalShutdownSqlite,
   reconcileInspectedCapitalPaper,
@@ -478,6 +482,11 @@ assert(bakContract.renderUploadEnabled === false && CAPITAL_BACKUP_RENDER_UPLOAD
 assert(bakContract.neverMixAt30V2HqBackups === true, "capital backup never mixes AT-30 v2 HQ backups");
 assert(bakContract.preservesShutdownLatchInRecovery === true && bakContract.atomicNoOverwrite === true, "recovery set preserves both sqlite files atomically");
 assert(bakContract.ifcdcDataDirCompatible === true, "recovery destinations are IFCDC_DATA_DIR compatible");
+assert(bakContract.completeValidatedPaperAndShutdownRequired === true, "complete validated paper+shutdown set required");
+assert(bakContract.partialRestoreNotOperational === true, "partial restore is not operational");
+assert(bakContract.neverUploadAt30R2 === true && bakContract.renderUploadEnabled === false, "Capital never uploads to AT-30 R2");
+assert(bakContract.authorizedFromRenderPersistentStorage === true, "authorized Capital backups come from IFCDC_DATA_DIR");
+assert(bakContract.incompleteRestoreCannotClearShutdown === true, "incomplete restore cannot clear shutdown latch");
 assert(Array.isArray(bakContract.sourceFilenames) && bakContract.sourceFilenames.includes(CAPITAL_SHUTDOWN_FILENAME), "backup contract lists shutdown sqlite");
 const bak = await backupCapitalPaperSqlite({ destDir: path.join(tmp, "aura_capital_backups") });
 assert(bak.ok && bak.file && bak.file.includes("aura_capital_paper"), `isolated capital backup (${bak.reason || bak.file})`);
@@ -549,6 +558,8 @@ assert(shutdownBeforeSet.emergencyShutdown === true, "emergency shutdown latch s
 assert(fs.existsSync(path.join(process.env.IFCDC_DATA_DIR, CAPITAL_SHUTDOWN_FILENAME)), "shutdown sqlite exists under IFCDC_DATA_DIR");
 const recoveryBak = await backupCapitalRecoverySet({ destDir: path.join(tmp, "aura_capital_recovery") });
 assert(recoveryBak.ok && recoveryBak.paper.ok && recoveryBak.shutdown.ok, `recovery set backs up paper+shutdown (${recoveryBak.reason})`);
+const sourceLatchAfterBackup = await inspectCapitalShutdownSqlite(path.join(process.env.IFCDC_DATA_DIR, CAPITAL_SHUTDOWN_FILENAME));
+assert(sourceLatchAfterBackup.emergencyShutdown === true, "source shutdown still latched after recovery backup");
 assert(recoveryBak.renderUploadEnabled === false, "recovery set upload frozen false");
 assert(String(recoveryBak.shutdown.file).includes("aura_capital_shutdown"), "shutdown backup filename identity");
 const recoveryDest = path.join(tmp, "capital-recovery-dest");
@@ -560,6 +571,8 @@ const recoveryRestored = await restoreCapitalRecoverySet({
 assert(recoveryRestored.ok && recoveryRestored.paper.ok && recoveryRestored.shutdown?.ok, "recovery restore writes both capital sqlite files");
 assert(recoveryRestored.paper.integrity === "ok" && recoveryRestored.paper.reconciliationOk === true, "restored paper integrity + accounting");
 assert(recoveryRestored.shutdown.integrity === "ok" && recoveryRestored.shutdown.emergencyShutdown === true, "restored shutdown latch identity and flag");
+const sourceLatchAfterDestRestore = await inspectCapitalShutdownSqlite(path.join(process.env.IFCDC_DATA_DIR, CAPITAL_SHUTDOWN_FILENAME));
+assert(sourceLatchAfterDestRestore.emergencyShutdown === true, "source shutdown still latched after dest restore");
 assert(fs.existsSync(path.join(recoveryDest, CAPITAL_DB_FILENAME)), "restored paper lives at IFCDC_DATA_DIR basename");
 assert(fs.existsSync(path.join(recoveryDest, CAPITAL_SHUTDOWN_FILENAME)), "restored shutdown lives at IFCDC_DATA_DIR basename");
 const restoredShutdownInspect = await inspectCapitalShutdownSqlite(path.join(recoveryDest, CAPITAL_SHUTDOWN_FILENAME));
@@ -591,6 +604,51 @@ try {
   recoveryMixThrew = true;
 }
 assert(recoveryMixThrew, "recovery restore refuses HQ nonprofit dest dir");
+
+const renderDiskBak = await backupCapitalRecoverySetFromRenderPersistentStorage({
+  destDir: path.join(tmp, "aura_capital_render_disk"),
+});
+assert(renderDiskBak.ok && renderDiskBak.neverUploadAt30R2 === true, "authorized backup from Render IFCDC_DATA_DIR does not upload");
+assert(renderDiskBak.source === "ifcdc_data_dir_render_persistent_storage", "backup source is persistent IFCDC_DATA_DIR");
+assert(renderDiskBak.renderUploadEnabled === false, "CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED stays false");
+
+const relatch = await setEmergencyShutdown({ shutdown: true, reason: "preserve latch through incomplete restore", actorEmail: "founder@ifcdc.org" });
+assert(relatch.emergencyShutdown === true && (await isEmergencyShutdown()), "emergency latch armed before incomplete restore");
+
+let incompleteRestoreThrew = false;
+const incompleteDest = path.join(tmp, "capital-incomplete-dest");
+try {
+  await restoreCapitalRecoverySet({
+    paperBackupFile: recoveryBak.paper.file,
+    destDir: incompleteDest,
+  });
+} catch (error) {
+  incompleteRestoreThrew = String(error?.message || error).includes("capital_restore_requires_complete_paper_and_shutdown_set");
+}
+assert(incompleteRestoreThrew, "restore refuses paper-only incomplete recovery set");
+assert(!fs.existsSync(path.join(incompleteDest, CAPITAL_DB_FILENAME)), "incomplete restore did not leave paper dest operational");
+assert(!fs.existsSync(path.join(incompleteDest, CAPITAL_SHUTDOWN_FILENAME)), "incomplete restore did not write shutdown dest");
+assert(fs.existsSync(path.join(incompleteDest, CAPITAL_RECOVERY_INCOMPLETE_MARKER)), "incomplete restore writes non-operational marker");
+assert(await isEmergencyShutdown(), "incomplete restore did not clear emergency shutdown latch");
+
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = incompleteDest;
+const incompleteAssess = await assessCapitalRecoverySet();
+assert(incompleteAssess.partial === true && incompleteAssess.operational === false, "incomplete dest is not operational");
+const incompleteIngest = await ingestTradingViewWebhook({
+  rawBody: signed(payload({ order_id: "blocked-incomplete" })).raw,
+  signatureHeader: signed(payload({ order_id: "blocked-incomplete" })).sig,
+  processAsync: false,
+});
+assert(incompleteIngest.status === 503 && incompleteIngest.error === CAPITAL_INCOMPLETE_RECOVERY_ERROR, "ingest refuses incomplete recovery set");
+const incompleteBoot = await recoverCapitalEngineOnBoot();
+assert(incompleteBoot.incompleteRecovery === true && incompleteBoot.queuedReplayed === 0, "boot does not init/trade on incomplete set");
+assert(incompleteBoot.operational === false && incompleteBoot.liveTradingEnabled === false, "incomplete boot is not operational");
+assert(incompleteBoot.emergencyShutdown === true, "boot preserves emergency latch on incomplete recovery");
+assert(!fs.existsSync(path.join(incompleteDest, CAPITAL_DB_FILENAME)), "incomplete dest still has no operational paper sqlite");
+const incompleteSnap = await getCommandCenterSnapshot("https://ifcdc.org");
+assert(incompleteSnap.paperTrading.enabled === false, "command center does not enable paper on incomplete set");
+assert(incompleteSnap.recovery.partial === true, "snapshot reports partial recovery");
 
 await closeTestDbs();
 process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
