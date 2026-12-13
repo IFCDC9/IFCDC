@@ -70,6 +70,13 @@ test("authorized-off is not an outage and does not send failed-upload alerts", a
   assert.equal(health.listedUnverifiedV2ObjectKeys.includes(LISTED_UNVERIFIED), true);
   assert.equal(health.listedUnverifiedV2ObjectKeys.includes(OCT19), false);
   assert.equal(health.v2ObjectPrefix.startsWith("v2/"), true);
+  assert.equal(health.independentlyVerifiedRecovery.objectKey, DEC9);
+  assert.equal(health.lastSuccessfulUpload.objectKey, null);
+  assert.equal(health.r2Inventory.newestListedObjectKey, LISTED_UNVERIFIED);
+  assert.notEqual(health.r2Inventory.newestListedObjectKey, health.independentlyVerifiedRecovery.objectKey);
+  assert.notEqual(health.lastSuccessfulUpload.objectKey, health.independentlyVerifiedRecovery.objectKey);
+  assert.notEqual(health.lastSuccessfulUpload.capturedAt, health.independentlyVerifiedRecovery.capturedAt);
+  assert.notEqual(health.r2Inventory.ageHours, health.independentlyVerifiedRecovery.ageHours);
 });
 
 test("deduped Founder SMS, email, and HQ alerts skip historical uncertain outbox", async () => {

@@ -356,6 +356,18 @@ type ScheduledJobWriter = {
   run(sql: string, ...params: unknown[]): Promise<unknown>;
 };
 
+async function invokeBackupReliabilityAssessment(record: Pick<DbBackupRunRecord, "lastRunStatus" | "lastError">): Promise<void> {
+  try {
+    const { evaluateBackupReliabilityAlerts } = await import("./hqBackupReliability");
+    await evaluateBackupReliabilityAlerts({
+      lastRunStatus: record.lastRunStatus,
+      lastError: record.lastError,
+    });
+  } catch {
+    // Assessment must not fail the scheduled job persistence path.
+  }
+}
+
 async function persistDbBackupRun(db: ScheduledJobWriter, jobKey: string, record: DbBackupRunRecord): Promise<void> {
   if (record.lastRunStatus === "uploaded_unverified") {
     await db.run(
@@ -405,6 +417,7 @@ export async function runSingleScheduledJob(jobKey: string, actorEmail?: string)
     if (job.job_key === "db_backup") {
       const record = dbBackupRunRecord({ ranAt: now, outcome });
       await persistDbBackupRun(db, jobKey, record);
+      await invokeBackupReliabilityAssessment(record);
       if (record.lastRunStatus === "skipped_unauthorized") {
         return { ok: true, jobKey, ranAt: now, status: "skipped_unauthorized" as const, outage: false as const };
       }
@@ -449,6 +462,7 @@ export async function runSingleScheduledJob(jobKey: string, actorEmail?: string)
     if (job.job_key === "db_backup") {
       const record = dbBackupRunRecord({ ranAt: now, error: message });
       await persistDbBackupRun(db, jobKey, record);
+      await invokeBackupReliabilityAssessment(record);
     } else {
       await db.run(
         "UPDATE hq_scheduled_jobs SET last_run_at = ?, next_run_at = ?, last_run_status = 'failed', last_error = ? WHERE job_key = ?",
@@ -929,12 +943,7 @@ async function runDueScheduledJobsOnce(
       if (job.job_key === "db_backup") {
         const record = dbBackupRunRecord({ ranAt: ts, outcome });
         await persistDbBackupRun(db, job.job_key, record);
-        void import("./hqBackupReliability").then((mod) =>
-          mod.evaluateBackupReliabilityAlerts({
-            lastRunStatus: record.lastRunStatus,
-            lastError: record.lastError,
-          }),
-        ).catch(() => undefined);
+        await invokeBackupReliabilityAssessment(record);
         if (record.lastRunStatus === "failed") {
           errors.push(`${job.job_key}: ${record.lastError ?? "Database backup stopped"}`);
         } else if (record.lastRunStatus === "skipped_unauthorized") {
@@ -976,6 +985,7 @@ async function runDueScheduledJobsOnce(
         } catch {
           errors.push(`${job.job_key}: result was not stored`);
         }
+        await invokeBackupReliabilityAssessment(record);
         if (record.lastRunStatus === "skipped_unauthorized") {
           skipped.push(job.job_key);
           continue;

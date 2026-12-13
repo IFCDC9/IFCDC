@@ -20,6 +20,9 @@ import {
   PROPOSED_BACKUP_RPO_HOURS,
   classifyBackupRunFailure,
   offServerUploadEnabled,
+  resolveLatestIndependentlyVerifiedRecoveryPoint,
+  storedEvidenceFromKnownRecord,
+  type StoredOffServerEvidence,
 } from "./hqBackupService";
 
 export const BACKUP_RELIABILITY_EVENT_PREFIX = "backup-reliability:";
@@ -40,6 +43,13 @@ export type BackupReliabilityAssessment = {
   outage: boolean;
   notify: boolean;
   reason: string;
+};
+
+export type BackupReliabilityChannelStatus = {
+  channel: string;
+  success: boolean;
+  messageId?: string;
+  error?: string;
 };
 
 export function backupReliabilityNotifyEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -105,9 +115,27 @@ export async function ensureBackupReliabilityTables(): Promise<void> {
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
       channels TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      delivery_status TEXT NOT NULL DEFAULT 'pending',
+      hq_status TEXT,
+      email_status TEXT,
+      sms_status TEXT,
+      provider_results_json TEXT
     );
   `);
+  for (const column of [
+    "delivery_status TEXT NOT NULL DEFAULT 'pending'",
+    "hq_status TEXT",
+    "email_status TEXT",
+    "sms_status TEXT",
+    "provider_results_json TEXT",
+  ]) {
+    try {
+      await db.exec(`ALTER TABLE hq_backup_reliability_dispatch ADD COLUMN ${column}`);
+    } catch {
+      // Column already exists on upgraded databases.
+    }
+  }
 }
 
 export function backupReliabilityDedupeKey(kind: BackupReliabilityKind, now: Date, fingerprint = ""): string {
@@ -126,7 +154,7 @@ export async function historicalUncertainOutboxIds(): Promise<string[]> {
     .map((row) => row.id);
 }
 
-function alertCopy(kind: BackupReliabilityKind, reason: string): { title: string; body: string } {
+function alertCopy(kind: BackupReliabilityKind, reason: string, objectKey: string): { title: string; body: string } {
   if (kind === "authorized_upload_failed") {
     return {
       title: "IFCDC HQ: authorized backup upload failed",
@@ -141,9 +169,57 @@ function alertCopy(kind: BackupReliabilityKind, reason: string): { title: string
   }
   return {
     title: "IFCDC HQ: stale backup recovery point",
-    body: `Latest independently verified object remains ${INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.objectKey}. ${reason} Flag IFCDC_DB_BACKUP_UPLOAD_ENABLED stays false unless Founder authorizes a window.`,
+    body: `Latest independently verified object remains ${objectKey}. ${reason} Flag IFCDC_DB_BACKUP_UPLOAD_ENABLED stays false unless Founder authorizes a window.`,
   };
 }
+
+function deliveryStatusFromChannels(results: BackupReliabilityChannelStatus[]): "delivered" | "partial" | "failed" {
+  if (!results.length) return "failed";
+  if (results.every((row) => row.success)) return "delivered";
+  if (results.some((row) => row.success)) return "partial";
+  return "failed";
+}
+
+let claimChain: Promise<unknown> = Promise.resolve();
+
+export async function claimBackupReliabilityDispatch(id: string, kind: string, createdAt: string): Promise<boolean> {
+  const run = claimChain.then(async () => {
+    await ensureBackupReliabilityTables();
+    const db = await getDb();
+    const inserted = await db.run(
+      "INSERT OR IGNORE INTO hq_backup_reliability_dispatch (id, kind, channels, created_at, delivery_status) VALUES (?, ?, '', ?, 'pending')",
+      id,
+      kind,
+      createdAt,
+    );
+    return Number(inserted.changes || 0) > 0;
+  });
+  claimChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function persistDispatchDelivery(
+  id: string,
+  channels: string[],
+  results: BackupReliabilityChannelStatus[],
+): Promise<void> {
+  const db = await getDb();
+  const byChannel = Object.fromEntries(results.map((row) => [row.channel, row]));
+  await db.run(
+    `UPDATE hq_backup_reliability_dispatch
+     SET channels = ?, delivery_status = ?, hq_status = ?, email_status = ?, sms_status = ?, provider_results_json = ?
+     WHERE id = ?`,
+    channels.join(","),
+    deliveryStatusFromChannels(results),
+    byChannel.hq ? (byChannel.hq.success ? "delivered" : byChannel.hq.error ?? "failed") : null,
+    byChannel.email ? (byChannel.email.success ? "delivered" : byChannel.email.error ?? "failed") : null,
+    byChannel.sms ? (byChannel.sms.success ? "delivered" : byChannel.sms.error ?? "failed") : null,
+    JSON.stringify(results),
+    id,
+  );
+}
+
+let evaluateChain: Promise<unknown> = Promise.resolve();
 
 export async function evaluateBackupReliabilityAlerts(input?: {
   lastRunStatus?: string | null;
@@ -153,20 +229,50 @@ export async function evaluateBackupReliabilityAlerts(input?: {
   founderEmail?: string;
   founderSms?: string | null;
   env?: NodeJS.ProcessEnv;
+  independentlyVerified?: StoredOffServerEvidence;
 }): Promise<{
   assessment: BackupReliabilityAssessment;
   dispatched: boolean;
   channels: string[];
   skippedHistoricalUncertain: number;
   dedupeKey?: string;
+  deliveryStatus?: string;
+  channelResults?: BackupReliabilityChannelStatus[];
+}> {
+  const run = evaluateChain.then(() => evaluateBackupReliabilityAlertsUnlocked(input));
+  evaluateChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function evaluateBackupReliabilityAlertsUnlocked(input?: {
+  lastRunStatus?: string | null;
+  lastError?: string | null;
+  now?: Date;
+  providers?: BackupReliabilityProviders;
+  founderEmail?: string;
+  founderSms?: string | null;
+  env?: NodeJS.ProcessEnv;
+  independentlyVerified?: StoredOffServerEvidence;
+}): Promise<{
+  assessment: BackupReliabilityAssessment;
+  dispatched: boolean;
+  channels: string[];
+  skippedHistoricalUncertain: number;
+  dedupeKey?: string;
+  deliveryStatus?: string;
+  channelResults?: BackupReliabilityChannelStatus[];
 }> {
   const env = input?.env ?? process.env;
   const now = input?.now ?? new Date();
+  const independentlyVerified = input?.independentlyVerified
+    ?? await resolveLatestIndependentlyVerifiedRecoveryPoint().catch(() =>
+      storedEvidenceFromKnownRecord(INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP),
+    );
   const assessment = assessBackupReliability({
     uploadEnabled: offServerUploadEnabled(env),
     lastRunStatus: input?.lastRunStatus,
     lastError: input?.lastError,
-    lastIndependentlyVerifiedAt: INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.capturedAt,
+    lastIndependentlyVerifiedAt: independentlyVerified.capturedAt,
     now,
   });
   const skippedHistoricalUncertain = (await historicalUncertainOutboxIds()).length;
@@ -175,30 +281,49 @@ export async function evaluateBackupReliabilityAlerts(input?: {
   }
 
   const kind = assessment.kind;
-  const dedupeKey = backupReliabilityDedupeKey(kind, now, INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.objectKey);
-  await ensureBackupReliabilityTables();
-  await ensureNotificationQueueTables();
-  const db = await getDb();
-  const existing = await db.get<{ id: string }>(
-    "SELECT id FROM hq_backup_reliability_dispatch WHERE id = ?",
-    dedupeKey,
-  );
-  if (existing) {
-    return { assessment, dispatched: false, channels: [], skippedHistoricalUncertain, dedupeKey };
+  const dedupeKey = backupReliabilityDedupeKey(kind, now, independentlyVerified.objectKey);
+  const claimed = await claimBackupReliabilityDispatch(dedupeKey, kind, now.toISOString());
+  if (!claimed) {
+    const db = await getDb();
+    const existing = await db.get<{ delivery_status: string | null }>(
+      "SELECT delivery_status FROM hq_backup_reliability_dispatch WHERE id = ?",
+      dedupeKey,
+    );
+    return {
+      assessment,
+      dispatched: false,
+      channels: [],
+      skippedHistoricalUncertain,
+      dedupeKey,
+      deliveryStatus: existing?.delivery_status ?? "pending",
+    };
   }
 
-  const copy = alertCopy(kind, assessment.reason);
-  const channels: string[] = ["hq"];
-  await enqueueNotification({
-    type: "backup_reliability",
-    title: copy.title,
-    message: copy.body,
-    priority: assessment.outage ? "high" : "normal",
-    channel: "in_app",
-    targetEmail: input?.founderEmail ?? getFounderEmail(),
-    path: "/hq/security",
-    payload: { eventId: dedupeKey, kind, outage: assessment.outage },
-  });
+  const copy = alertCopy(kind, assessment.reason, independentlyVerified.objectKey);
+  const channelResults: BackupReliabilityChannelStatus[] = [];
+  const channels: string[] = [];
+
+  try {
+    await ensureNotificationQueueTables();
+    await enqueueNotification({
+      type: "backup_reliability",
+      title: copy.title,
+      message: copy.body,
+      priority: assessment.outage ? "high" : "normal",
+      channel: "in_app",
+      targetEmail: input?.founderEmail ?? getFounderEmail(),
+      path: "/hq/security",
+      payload: { eventId: dedupeKey, kind, outage: assessment.outage },
+    });
+    channels.push("hq");
+    channelResults.push({ channel: "hq", success: true });
+  } catch (error) {
+    channelResults.push({
+      channel: "hq",
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 
   const paidChannels = backupReliabilityNotifyEnabled(env);
   const providers = input?.providers;
@@ -215,33 +340,62 @@ export async function evaluateBackupReliabilityAlerts(input?: {
       }).send(payload);
     };
     if (emailTo) {
-      await send({
-        channel: "email",
-        to: emailTo,
-        subject: copy.title,
-        body: copy.body,
-        metadata: { emailCategory: "system_alert", eventId: dedupeKey },
-      });
-      channels.push("email");
+      try {
+        const result = await send({
+          channel: "email",
+          to: emailTo,
+          subject: copy.title,
+          body: copy.body,
+          metadata: { emailCategory: "system_alert", eventId: dedupeKey },
+        });
+        channelResults.push({
+          channel: "email",
+          success: result.success === true,
+          messageId: result.messageId,
+          error: result.error,
+        });
+        if (result.success === true) channels.push("email");
+      } catch (error) {
+        channelResults.push({
+          channel: "email",
+          success: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
     if (smsTo) {
-      await send({
-        channel: "sms",
-        to: smsTo,
-        body: copy.body.slice(0, 280),
-        metadata: { eventId: dedupeKey },
-      });
-      channels.push("sms");
+      try {
+        const result = await send({
+          channel: "sms",
+          to: smsTo,
+          body: copy.body.slice(0, 280),
+          metadata: { eventId: dedupeKey },
+        });
+        channelResults.push({
+          channel: "sms",
+          success: result.success === true,
+          messageId: result.messageId,
+          error: result.error,
+        });
+        if (result.success === true) channels.push("sms");
+      } catch (error) {
+        channelResults.push({
+          channel: "sms",
+          success: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
   }
 
-  await db.run(
-    "INSERT INTO hq_backup_reliability_dispatch (id, kind, channels, created_at) VALUES (?, ?, ?, ?)",
+  await persistDispatchDelivery(dedupeKey, channels, channelResults);
+  return {
+    assessment,
+    dispatched: true,
+    channels,
+    skippedHistoricalUncertain,
     dedupeKey,
-    kind,
-    channels.join(","),
-    now.toISOString(),
-  );
-
-  return { assessment, dispatched: true, channels, skippedHistoricalUncertain, dedupeKey };
+    deliveryStatus: deliveryStatusFromChannels(channelResults),
+    channelResults,
+  };
 }

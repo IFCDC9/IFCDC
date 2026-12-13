@@ -63,6 +63,14 @@ const SecurityCenterPage: React.FC = () => {
     status?: string;
     message?: string;
     lastBackup?: { createdAt?: string; filename?: string; independentlyVerified?: boolean; namespace?: string };
+    lastSuccessfulUpload?: { objectKey?: string | null; capturedAt?: string | null; ageHours?: number | null };
+    independentlyVerifiedRecovery?: { objectKey?: string; capturedAt?: string; ageHours?: number; independentlyVerified?: boolean };
+    r2Inventory?: {
+      newestListedObjectKey?: string | null;
+      newestListedCapturedAt?: string | null;
+      ageHours?: number | null;
+      listedUnverifiedV2ObjectKeys?: string[];
+    };
     onDiskSnapshot?: { createdAt?: string; filename?: string } | null;
     offServerBackup?: {
       objectKey?: string;
@@ -184,6 +192,23 @@ const SecurityCenterPage: React.FC = () => {
                   <li>Full recovery: {backup.offServerBackup.fullRecoveryVerified ? "verified" : "not verified"}</li>
                 </ul>
               )}
+              <ul className="hq-muted-text" style={{ fontSize: "0.8rem", margin: "0.5rem 0", paddingLeft: "1.1rem" }}>
+                <li>
+                  Successful upload age: {backup?.lastSuccessfulUpload?.objectKey
+                    ? `${backup.lastSuccessfulUpload.objectKey} · ${backup.lastSuccessfulUpload.capturedAt ?? "unknown"}`
+                    : "no successful off-server upload recorded"}
+                </li>
+                <li>
+                  Verified recovery age: {backup?.independentlyVerifiedRecovery?.objectKey
+                    ? `${backup.independentlyVerifiedRecovery.objectKey} · ${backup.independentlyVerifiedRecovery.capturedAt}`
+                    : (backup?.offServerBackup?.objectKey ?? "none")}
+                </li>
+                <li>
+                  Live R2 inventory: {backup?.r2Inventory?.newestListedObjectKey
+                    ? `${backup.r2Inventory.newestListedObjectKey} · ${backup.r2Inventory.newestListedCapturedAt ?? "listed without timestamp"}`
+                    : "no live R2 list this request"}
+                </li>
+              </ul>
               {backup?.historicalOffServerBackup?.objectKey && (
                 <div>
                   <p style={{ fontSize: "0.75rem", color: "var(--hq-text-dim)" }}>

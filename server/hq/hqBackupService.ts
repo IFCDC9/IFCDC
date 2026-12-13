@@ -1055,18 +1055,32 @@ export function parseStoredOffServerEvidence(
     offServerRestoreVerified: false,
     productionOverwritten: false,
     productionDatabaseOpened: false,
-    evidenceRole: parsed.objectKey === ACCEPTED_OFFSERVER_BACKUP.objectKey
-      ? "historical"
-      : parsed.objectKey === INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.objectKey
-        ? "independently_verified"
-        : undefined,
+    evidenceRole: parsed.evidenceRole === "historical"
+      || parsed.evidenceRole === "independently_verified"
+      || parsed.evidenceRole === "listed_unverified"
+      ? parsed.evidenceRole
+      : parsed.objectKey === ACCEPTED_OFFSERVER_BACKUP.objectKey
+        ? "historical"
+        : parsed.integrityCheck === "ok" && parsed.databaseIntegrity === "passed"
+          ? "independently_verified"
+          : undefined,
   };
+}
+
+export function capturedAtFromOffServerObjectKey(objectKey: string): string | null {
+  const match = objectKey.match(/ifcdc-(\d{4}-\d{2}-\d{2}T)(\d{2})-(\d{2})-(\d{2})-(\d{3}Z)\.db\.enc$/);
+  if (!match) return null;
+  return `${match[1]}${match[2]}:${match[3]}:${match[4]}.${match[5]}`;
 }
 
 export function latestIndependentlyVerifiedEvidence(
   rows: readonly StoredOffServerEvidence[],
 ): StoredOffServerEvidence | null {
-  const verified = rows.filter((row) => row.integrityCheck === "ok" && row.databaseIntegrity === "passed");
+  const verified = rows.filter((row) =>
+    row.integrityCheck === "ok"
+    && row.databaseIntegrity === "passed"
+    && row.evidenceRole === "independently_verified"
+  );
   if (!verified.length) return null;
   return [...verified].sort((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt) || b.objectKey.localeCompare(a.objectKey))[0] ?? null;
 }
@@ -1236,6 +1250,7 @@ export async function persistVerifiedOffServerObjectEvidence(input: {
       offServerRestoreVerified: false,
       productionOverwritten: false,
       productionDatabaseOpened: false,
+      evidenceRole: "independently_verified",
     };
     await db.run(
       `INSERT INTO hq_audit_log (id, action, entity_type, entity_id, detail, actor_id, actor_email, ip_address, metadata_json, created_at)
@@ -1275,6 +1290,7 @@ export async function persistVerifiedOffServerObjectEvidence(input: {
     offServerRestoreVerified: false,
     productionOverwritten: false,
     productionDatabaseOpened: false,
+    evidenceRole: "independently_verified",
   };
   await db.run(
     `INSERT INTO hq_audit_log (id, action, entity_type, entity_id, detail, actor_id, actor_email, ip_address, metadata_json, created_at)
@@ -1420,7 +1436,7 @@ export async function restoreFromBackup(snapshotId: string, actorEmail?: string)
   return { success: true, message: `Restored from ${snap.filename}` };
 }
 
-function storedEvidenceFromKnownRecord(
+export function storedEvidenceFromKnownRecord(
   record: typeof ACCEPTED_OFFSERVER_BACKUP | typeof INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP,
 ): StoredOffServerEvidence {
   return {
@@ -1446,20 +1462,12 @@ function storedEvidenceFromKnownRecord(
   };
 }
 
-export async function getBackupHealth(opts?: {
-  listedObjectKeys?: string[];
-}) {
+async function collectOffServerEvidenceCatalog(): Promise<{
+  historicalOctober: typeof ACCEPTED_OFFSERVER_BACKUP;
+  offServerEvidence: StoredOffServerEvidence[];
+}> {
   await ensureBackupTables();
   const db = await getDb();
-  const latest = await db.get<{ created_at: string; size_bytes: number; filename: string }>(
-    "SELECT created_at, size_bytes, filename FROM hq_backup_snapshots ORDER BY created_at DESC LIMIT 1"
-  );
-  const count = (await db.get<{ c: number }>("SELECT COUNT(*) as c FROM hq_backup_snapshots"))?.c ?? 0;
-  const dbPath = getDbPath();
-  const dbExists = fs.existsSync(dbPath);
-  const dbSize = dbExists ? fs.statSync(dbPath).size : 0;
-  const backupDir = getBackupDir();
-  const dirExists = fs.existsSync(backupDir);
   let stored: { metadata_json: string | null } | undefined;
   try {
     stored = await db.get<{ metadata_json: string | null }>(
@@ -1491,10 +1499,85 @@ export async function getBackupHealth(opts?: {
   const byKey = new Map<string, StoredOffServerEvidence>();
   for (const row of [...seeded, ...parsedEvidence]) byKey.set(row.objectKey, row);
   const offServerEvidence = [...byKey.values()].sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
+  return { historicalOctober, offServerEvidence };
+}
+
+/** Latest independently verified recovery point. Dec 9 stays in the catalog until a newer independently verified object supersedes it. */
+export async function resolveLatestIndependentlyVerifiedRecoveryPoint(): Promise<StoredOffServerEvidence> {
+  const { offServerEvidence } = await collectOffServerEvidenceCatalog();
+  return latestIndependentlyVerifiedEvidence(offServerEvidence)
+    ?? storedEvidenceFromKnownRecord(INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP);
+}
+
+async function lastSuccessfulUploadClock(now: Date): Promise<{
+  objectKey: string | null;
+  capturedAt: string | null;
+  ageHours: number | null;
+  source: "scheduled_job" | "unverified_audit" | "none";
+}> {
+  const db = await getDb();
+  let job: { last_run_at: string | null; last_run_status: string | null; backup_object_key: string | null } | undefined;
+  try {
+    job = await db.get(
+      "SELECT last_run_at, last_run_status, backup_object_key FROM hq_scheduled_jobs WHERE job_key = 'db_backup'",
+    );
+  } catch {
+    job = undefined;
+  }
+  const uploadedStatus = job?.last_run_status === "success" || job?.last_run_status === "uploaded_unverified";
+  if (uploadedStatus && job?.backup_object_key && isRecognizedOffServerObjectKey(job.backup_object_key)) {
+    const capturedAt = capturedAtFromOffServerObjectKey(job.backup_object_key) ?? job.last_run_at;
+    const ageHours = capturedAt ? (now.getTime() - Date.parse(capturedAt)) / 3600000 : null;
+    return {
+      objectKey: job.backup_object_key,
+      capturedAt,
+      ageHours: Number.isFinite(ageHours) ? ageHours : null,
+      source: "scheduled_job",
+    };
+  }
+  try {
+    const audit = await db.get<{ detail: string | null; created_at: string }>(
+      "SELECT detail, created_at FROM hq_audit_log WHERE action = 'database_backup_unverified' ORDER BY created_at DESC LIMIT 1",
+    );
+    const objectKey = String(audit?.detail ?? "").match(/object=(\S+)/)?.[1] ?? null;
+    if (objectKey && isRecognizedOffServerObjectKey(objectKey)) {
+      const capturedAt = capturedAtFromOffServerObjectKey(objectKey) ?? audit?.created_at ?? null;
+      const ageHours = capturedAt ? (now.getTime() - Date.parse(capturedAt)) / 3600000 : null;
+      return {
+        objectKey,
+        capturedAt,
+        ageHours: Number.isFinite(ageHours) ? ageHours : null,
+        source: "unverified_audit",
+      };
+    }
+  } catch {
+    // Inventory clocks stay empty when audit tables are absent.
+  }
+  return { objectKey: null, capturedAt: null, ageHours: null, source: "none" };
+}
+
+export async function getBackupHealth(opts?: {
+  listedObjectKeys?: string[];
+  now?: Date;
+}) {
+  await ensureBackupTables();
+  const db = await getDb();
+  const now = opts?.now ?? new Date();
+  const latest = await db.get<{ created_at: string; size_bytes: number; filename: string }>(
+    "SELECT created_at, size_bytes, filename FROM hq_backup_snapshots ORDER BY created_at DESC LIMIT 1"
+  );
+  const count = (await db.get<{ c: number }>("SELECT COUNT(*) as c FROM hq_backup_snapshots"))?.c ?? 0;
+  const dbPath = getDbPath();
+  const dbExists = fs.existsSync(dbPath);
+  const dbSize = dbExists ? fs.statSync(dbPath).size : 0;
+  const backupDir = getBackupDir();
+  const dirExists = fs.existsSync(backupDir);
+  const { historicalOctober, offServerEvidence } = await collectOffServerEvidenceCatalog();
   const independentlyVerified = latestIndependentlyVerifiedEvidence(offServerEvidence)
     ?? storedEvidenceFromKnownRecord(INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP);
+  const listedKeys = opts?.listedObjectKeys ?? [];
   const listedUnverified = listedUnverifiedV2ObjectKeys(
-    opts?.listedObjectKeys ?? [],
+    listedKeys,
     new Set(offServerEvidence.map((item) => item.objectKey)),
   );
   let unverifiedAuditKeys: string[] = [];
@@ -1525,13 +1608,32 @@ export async function getBackupHealth(opts?: {
       : "Application recovery is not confirmed for that object.";
     return `Separate off-server object ${item.objectKey}.${historical} Database integrity passed for that object only. ${recovery} External copy is not verified. Full recovery is not verified.`;
   };
-  const offServerAgeHours = (Date.now() - new Date(independentlyVerified.capturedAt).getTime()) / 3600000;
+  const verifiedAgeHours = (now.getTime() - new Date(independentlyVerified.capturedAt).getTime()) / 3600000;
   const uploadAuthorized = offServerUploadEnabled();
+  const lastSuccessfulUpload = await lastSuccessfulUploadClock(now);
+  const listedWithTimes = listedKeys.map((objectKey) => ({
+    objectKey,
+    capturedAt: capturedAtFromOffServerObjectKey(objectKey),
+  }));
+  const newestListed = [...listedWithTimes].sort((a, b) =>
+    Date.parse(b.capturedAt ?? "") - Date.parse(a.capturedAt ?? "") || b.objectKey.localeCompare(a.objectKey)
+  )[0] ?? null;
+  const inventoryAgeHours = newestListed?.capturedAt
+    ? (now.getTime() - Date.parse(newestListed.capturedAt)) / 3600000
+    : null;
+  const r2Inventory = {
+    listedObjectKeys: listedKeys,
+    newestListedObjectKey: newestListed?.objectKey ?? null,
+    newestListedCapturedAt: newestListed?.capturedAt ?? null,
+    ageHours: Number.isFinite(inventoryAgeHours) ? inventoryAgeHours : null,
+    listedUnverifiedV2ObjectKeys: listedUnverified,
+    observedAt: listedKeys.length ? now.toISOString() : null,
+  };
 
   let onDiskAgeHours: number | null = null;
   let onDiskStatus: "healthy" | "warning" | "critical" = "critical";
   if (latest?.created_at) {
-    onDiskAgeHours = (Date.now() - new Date(latest.created_at).getTime()) / 3600000;
+    onDiskAgeHours = (now.getTime() - new Date(latest.created_at).getTime()) / 3600000;
     if (onDiskAgeHours <= 24) onDiskStatus = "healthy";
     else if (onDiskAgeHours <= 72) onDiskStatus = "warning";
     else onDiskStatus = "critical";
@@ -1547,12 +1649,23 @@ export async function getBackupHealth(opts?: {
     ? INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP
     : independentlyVerified;
 
+  const supersededDec9 = independentlyVerified.objectKey !== INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.objectKey;
   const latestSentence =
     `Latest independently verified off-server object: ${independentlyVerified.objectKey}. `
     + `List/audit/v2 prefix ${V2_BACKUP_OBJECT_PREFIX}. `
     + `Database integrity passed (integrity_check ok). Application recovery is not confirmed. `
-    + `Founder accepted isolated integrity_check=ok only. Full production DR is not certified. `
+    + (supersededDec9
+      ? `Prior independently verified object ${INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP.objectKey} remains recorded evidence. `
+      : `Founder accepted isolated integrity_check=ok only. `)
+    + `Full production DR is not certified. `
     + `This v2 object is not daily/2026-10-19. External copy is not verified. Full recovery is not verified.`;
+
+  const independentlyVerifiedRecovery = {
+    objectKey: independentlyVerified.objectKey,
+    capturedAt: independentlyVerified.capturedAt,
+    ageHours: verifiedAgeHours,
+    independentlyVerified: true as const,
+  };
 
   return {
     status: "warning" as const,
@@ -1565,10 +1678,13 @@ export async function getBackupHealth(opts?: {
       filename: independentlyVerified.objectKey,
       createdAt: independentlyVerified.capturedAt,
       sizeBytes: independentlyVerified.ciphertextBytes,
-      ageHours: offServerAgeHours,
+      ageHours: verifiedAgeHours,
       namespace: isV2OffServerObjectKey(independentlyVerified.objectKey) ? "v2" : "legacy-daily",
       independentlyVerified: true,
     },
+    lastSuccessfulUpload,
+    independentlyVerifiedRecovery,
+    r2Inventory,
     onDiskSnapshot,
     offServerBackup: latestDisplay,
     historicalOffServerBackup: historicalOctober,
@@ -1591,7 +1707,7 @@ export async function getBackupHealth(opts?: {
     message: separateEvidence.length
       ? `${latestSentence} ${separateEvidence.map(separateSentence).join(" ")}`
       : latestSentence,
-    timestamp: new Date().toISOString(),
+    timestamp: now.toISOString(),
   };
 }
 

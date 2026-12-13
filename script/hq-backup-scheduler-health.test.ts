@@ -347,4 +347,65 @@ test("a due db_backup tick corrects a stale screen time and persists an honest r
   assert.match(page, /independently verified/);
   assert.match(page, /Historical October 19/);
   assert.match(page, /List\/audit\/v2 prefix/);
+  assert.match(page, /Successful upload age/);
+  assert.match(page, /Verified recovery age/);
+  assert.match(page, /Live R2 inventory/);
+});
+
+test("thrown R2, network, and encryption failures still invoke reliability assessment", async () => {
+  const { getDb } = await import("../server/db.ts");
+  const { ensureWorkflowTables } = await import("../server/hq/workflowEngineSchema.ts");
+  const { runDueScheduledJobs } = await import("../server/hq/workflowEngine.ts");
+  const { ensureBackupReliabilityTables } = await import("../server/hq/hqBackupReliability.ts");
+
+  await ensureWorkflowTables();
+  await ensureBackupReliabilityTables();
+  const db = await getDb();
+  await db.run("UPDATE hq_scheduled_jobs SET enabled = 0");
+  await db.run(
+    "UPDATE hq_scheduled_jobs SET enabled = 1, last_run_at = ?, next_run_at = ?, last_run_status = 'failed', last_error = ? WHERE job_key = 'db_backup'",
+    LAST_RUN,
+    STALE_NEXT,
+    OLD_ERROR,
+  );
+
+  const previousUpload = process.env.IFCDC_DB_BACKUP_UPLOAD_ENABLED;
+  const previousNotify = process.env.IFCDC_BACKUP_RELIABILITY_NOTIFY;
+  process.env.IFCDC_DB_BACKUP_UPLOAD_ENABLED = "true";
+  delete process.env.IFCDC_BACKUP_RELIABILITY_NOTIFY;
+  try {
+    const failures = [
+      "R2 PUT failed: 503 SlowDown",
+      "network timeout connecting to R2",
+      "encryption envelope could not be written",
+    ];
+    for (const message of failures) {
+      await db.run("DELETE FROM hq_backup_reliability_dispatch");
+      const result = await runDueScheduledJobs("system-scheduler", {
+        now: DUE,
+        executeJob: async () => {
+          throw new Error(message);
+        },
+      });
+      assert.equal(result.errors.some((row) => row.includes(message)), true);
+      const row = await db.get<{ last_run_status: string; last_error: string }>(
+        "SELECT last_run_status, last_error FROM hq_scheduled_jobs WHERE job_key = 'db_backup'",
+      );
+      assert.equal(row?.last_run_status, "failed");
+      assert.equal(row?.last_error, message);
+      const dispatch = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM hq_backup_reliability_dispatch");
+      assert.equal(dispatch?.c, 1);
+      await db.run(
+        "UPDATE hq_scheduled_jobs SET last_run_at = ?, next_run_at = ?, last_run_status = 'failed', last_error = ? WHERE job_key = 'db_backup'",
+        LAST_RUN,
+        STALE_NEXT,
+        OLD_ERROR,
+      );
+    }
+  } finally {
+    if (previousUpload === undefined) delete process.env.IFCDC_DB_BACKUP_UPLOAD_ENABLED;
+    else process.env.IFCDC_DB_BACKUP_UPLOAD_ENABLED = previousUpload;
+    if (previousNotify === undefined) delete process.env.IFCDC_BACKUP_RELIABILITY_NOTIFY;
+    else process.env.IFCDC_BACKUP_RELIABILITY_NOTIFY = previousNotify;
+  }
 });

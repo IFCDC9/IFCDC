@@ -94,7 +94,7 @@ Founder accepted isolated `integrity_check=ok` **only**. Full production DR cert
 - ciphertext_bytes / R2 Content-Length: 1313116196
 - Application recovery: **not confirmed**
 - Full recovery / off-server restore verified: false
-- This v2 key is **not** the October 19 historical object. Backup Health must show Dec 9 as latest independently verified and keep October 19 labeled historical.
+- This v2 key is **not** the October 19 historical object. Backup Health resolves the latest independently verified object dynamically. Dec 9 remains recorded evidence until a newer independently verified object supersedes it. October 19 stays labeled historical.
 - List/audit/v2 prefix: `v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/`
 - Daily encrypted backup **policy** is proposed in `HQ-BACKUP-DAILY-POLICY.md` and is **not** activated. Flag stays false. No extra spend.
 - Recovery/reconciliation procedures: `HQ-BACKUP-RECOVERY-PROCEDURES.md`. Do not POST restore on production.
