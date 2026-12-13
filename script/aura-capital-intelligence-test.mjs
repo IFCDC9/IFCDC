@@ -68,8 +68,12 @@ const {
   reconcileInspectedCapitalPaper,
   isEmergencyShutdown,
   CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED,
+  CAPITAL_BACKUP_SUBDIR,
   CAPITAL_DB_FILENAME,
   CAPITAL_SHUTDOWN_FILENAME,
+  RENDER_IFCDC_DATA_DIR,
+  isAuthorizedCapitalBackupSource,
+  isProductionDestination,
   CAPITAL_TERMINAL_REJECT_PREFIX,
   PASSPHRASE_EQUIVALENT_TO_HMAC,
   TRADINGVIEW_NATIVE_SETS_HMAC_HEADERS,
@@ -605,6 +609,57 @@ try {
 }
 assert(recoveryMixThrew, "recovery restore refuses HQ nonprofit dest dir");
 
+const renderLivePaper = path.join(RENDER_IFCDC_DATA_DIR, CAPITAL_DB_FILENAME);
+const renderLiveShutdown = path.join(RENDER_IFCDC_DATA_DIR, CAPITAL_SHUTDOWN_FILENAME);
+const renderStampPaper = path.join(RENDER_IFCDC_DATA_DIR, CAPITAL_BACKUP_SUBDIR, "aura_capital_paper.2026-stamp.sqlite");
+const renderStampShutdown = path.join(RENDER_IFCDC_DATA_DIR, CAPITAL_BACKUP_SUBDIR, "aura_capital_shutdown.2026-stamp.sqlite");
+assert(RENDER_IFCDC_DATA_DIR === "/opt/render/project/src/data", "HQ IFCDC_DATA_DIR on ifcdc-hq is /opt/render/project/src/data");
+assert(isProductionDestination(renderLivePaper) === true, "live /opt/render paper path is a prohibited restore destination");
+assert(isProductionDestination(renderLiveShutdown) === true, "live /opt/render shutdown path is a prohibited restore destination");
+assert(isProductionDestination(RENDER_IFCDC_DATA_DIR) === true, "Render IFCDC_DATA_DIR itself is a prohibited restore destination");
+assert(isAuthorizedCapitalBackupSource(renderLivePaper) === true, "read-only paper source under /opt/render/project/src/data is authorized");
+assert(isAuthorizedCapitalBackupSource(renderLiveShutdown) === true, "read-only shutdown source under /opt/render/project/src/data is authorized");
+assert(isAuthorizedCapitalBackupSource(renderStampPaper) === true, "timestamped paper backup under Render IFCDC_DATA_DIR is an authorized source");
+assert(isAuthorizedCapitalBackupSource(renderStampShutdown) === true, "timestamped shutdown backup under Render IFCDC_DATA_DIR is an authorized source");
+assert(isAuthorizedCapitalBackupSource(path.join(process.env.IFCDC_DATA_DIR, CAPITAL_DB_FILENAME)) === true, "IFCDC_DATA_DIR paper sqlite is an authorized read-only source");
+assert(isAuthorizedCapitalBackupSource(path.join(process.env.IFCDC_DATA_DIR, CAPITAL_SHUTDOWN_FILENAME)) === true, "IFCDC_DATA_DIR shutdown sqlite is an authorized read-only source");
+assert(isProductionDestination(path.join(process.env.IFCDC_DATA_DIR, CAPITAL_DB_FILENAME)) === true, "in-place IFCDC_DATA_DIR paper dest is prohibited");
+assert(isProductionDestination(path.join(tmp, "capital-restore", CAPITAL_DB_FILENAME)) === false, "isolated dest is not a production restore destination");
+
+const ifcdcSourcePaper = path.join(process.env.IFCDC_DATA_DIR, CAPITAL_DB_FILENAME);
+const ifcdcSourceShutdown = path.join(process.env.IFCDC_DATA_DIR, CAPITAL_SHUTDOWN_FILENAME);
+const fromIfcdcPaper = await inspectCapitalPaperSqlite(ifcdcSourcePaper);
+const fromIfcdcShutdown = await inspectCapitalShutdownSqlite(ifcdcSourceShutdown);
+assert(fromIfcdcPaper.ok && fromIfcdcPaper.integrity === "ok", "paper identity validator accepts IFCDC_DATA_DIR source");
+assert(fromIfcdcShutdown.ok === true, "shutdown identity validator accepts IFCDC_DATA_DIR source");
+
+const renderLayoutRoot = path.join(tmp, "opt", "render", "project", "src", "data");
+fs.mkdirSync(path.join(renderLayoutRoot, CAPITAL_BACKUP_SUBDIR), { recursive: true });
+const nestedRenderPaper = path.join(renderLayoutRoot, CAPITAL_DB_FILENAME);
+const nestedRenderShutdown = path.join(renderLayoutRoot, CAPITAL_SHUTDOWN_FILENAME);
+fs.copyFileSync(ifcdcSourcePaper, nestedRenderPaper);
+fs.copyFileSync(ifcdcSourceShutdown, nestedRenderShutdown);
+const priorIfcdc = process.env.IFCDC_DATA_DIR;
+process.env.IFCDC_DATA_DIR = renderLayoutRoot;
+const nestedPaperIdentity = await inspectCapitalPaperSqlite(nestedRenderPaper);
+const nestedShutdownIdentity = await inspectCapitalShutdownSqlite(nestedRenderShutdown);
+assert(nestedPaperIdentity.ok === true, "paper identity allows authorized source under IFCDC_DATA_DIR that uses Render path segments");
+assert(nestedShutdownIdentity.ok === true, "shutdown identity allows authorized source under IFCDC_DATA_DIR that uses Render path segments");
+assert(isAuthorizedCapitalBackupSource(nestedRenderPaper) === true, "Render layout under IFCDC_DATA_DIR is an authorized backup source");
+assert(isProductionDestination(renderLivePaper) === true, "absolute /opt/render live dest stays prohibited while nested IFCDC_DATA_DIR source is authorized");
+process.env.IFCDC_DATA_DIR = priorIfcdc;
+
+let restoreFromIfcdcOk = false;
+const restoreFromIfcdcDest = path.join(tmp, "capital-restore-from-ifcdc-source", CAPITAL_DB_FILENAME);
+try {
+  const restoredFromIfcdc = await restoreCapitalPaperSqlite({ backupFile: ifcdcSourcePaper, destFile: restoreFromIfcdcDest });
+  restoreFromIfcdcOk = restoredFromIfcdc.ok === true;
+} catch (error) {
+  restoreFromIfcdcOk = false;
+  console.log(`restore from IFCDC_DATA_DIR source failed: ${error?.message || error}`);
+}
+assert(restoreFromIfcdcOk, "restore may read authorized IFCDC_DATA_DIR source into an isolated dest");
+
 const renderDiskBak = await backupCapitalRecoverySetFromRenderPersistentStorage({
   destDir: path.join(tmp, "aura_capital_render_disk"),
 });
@@ -649,6 +704,81 @@ assert(!fs.existsSync(path.join(incompleteDest, CAPITAL_DB_FILENAME)), "incomple
 const incompleteSnap = await getCommandCenterSnapshot("https://ifcdc.org");
 assert(incompleteSnap.paperTrading.enabled === false, "command center does not enable paper on incomplete set");
 assert(incompleteSnap.recovery.partial === true, "snapshot reports partial recovery");
+
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+const relatchInterrupt = await setEmergencyShutdown({ shutdown: true, reason: "preserve latch through mid-restore interrupt", actorEmail: "founder@ifcdc.org" });
+assert(relatchInterrupt.emergencyShutdown === true && (await isEmergencyShutdown()), "emergency latch armed before mid-restore interrupt");
+
+setCapitalCrashHookForTests("after_recovery_paper_restore");
+const interruptPaperFirstDest = path.join(tmp, "capital-interrupt-paper-then-shutdown");
+let paperFirstInterrupt = false;
+try {
+  await restoreCapitalRecoverySet({
+    paperBackupFile: recoveryBak.paper.file,
+    shutdownBackupFile: recoveryBak.shutdown.file,
+    destDir: interruptPaperFirstDest,
+  });
+} catch (error) {
+  paperFirstInterrupt = String(error?.message || error).includes("capital_crash_hook:after_recovery_paper_restore");
+}
+setCapitalCrashHookForTests(null);
+assert(paperFirstInterrupt, "restore interrupts after paper and before shutdown");
+assert(fs.existsSync(path.join(interruptPaperFirstDest, CAPITAL_RECOVERY_INCOMPLETE_MARKER)), "marker persisted before restore remains after paper-then-shutdown interrupt");
+assert(fs.existsSync(path.join(interruptPaperFirstDest, CAPITAL_DB_FILENAME)), "paper dest exists after interrupt between restores");
+assert(!fs.existsSync(path.join(interruptPaperFirstDest, CAPITAL_SHUTDOWN_FILENAME)), "shutdown dest was not written after paper-then-shutdown interrupt");
+assert(await isEmergencyShutdown(), "latch preserved after paper-then-shutdown interrupt");
+
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = interruptPaperFirstDest;
+const interruptPaperAssess = await assessCapitalRecoverySet();
+assert(interruptPaperAssess.incompleteMarker === true && interruptPaperAssess.operational === false, "module not operational after paper-then-shutdown interrupt");
+assert(interruptPaperAssess.emergencyShutdown === true, "assess preserves latch after paper-then-shutdown interrupt");
+const interruptPaperIngest = await ingestTradingViewWebhook({
+  rawBody: signed(payload({ order_id: "blocked-interrupt-paper" })).raw,
+  signatureHeader: signed(payload({ order_id: "blocked-interrupt-paper" })).sig,
+  processAsync: false,
+});
+assert(interruptPaperIngest.status === 503 && interruptPaperIngest.error === CAPITAL_INCOMPLETE_RECOVERY_ERROR, "ingest refuses mid-restore paper-then-shutdown interrupt");
+const interruptPaperBoot = await recoverCapitalEngineOnBoot();
+assert(interruptPaperBoot.incompleteRecovery === true && interruptPaperBoot.operational === false, "boot does not operate after paper-then-shutdown interrupt");
+assert(interruptPaperBoot.liveTradingEnabled === false && interruptPaperBoot.emergencyShutdown === true, "interrupt boot keeps live off and latch on");
+
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+assert(await isEmergencyShutdown(), "source latch still armed for shutdown-then-paper interrupt");
+
+setCapitalCrashHookForTests("after_recovery_shutdown_restore");
+const interruptShutdownFirstDest = path.join(tmp, "capital-interrupt-shutdown-then-paper");
+let shutdownFirstInterrupt = false;
+try {
+  await restoreCapitalRecoverySet({
+    paperBackupFile: recoveryBak.paper.file,
+    shutdownBackupFile: recoveryBak.shutdown.file,
+    destDir: interruptShutdownFirstDest,
+    restoreShutdownBeforePaper: true,
+  });
+} catch (error) {
+  shutdownFirstInterrupt = String(error?.message || error).includes("capital_crash_hook:after_recovery_shutdown_restore");
+}
+setCapitalCrashHookForTests(null);
+assert(shutdownFirstInterrupt, "restore interrupts after shutdown and before paper");
+assert(fs.existsSync(path.join(interruptShutdownFirstDest, CAPITAL_RECOVERY_INCOMPLETE_MARKER)), "marker remains after shutdown-then-paper interrupt");
+assert(fs.existsSync(path.join(interruptShutdownFirstDest, CAPITAL_SHUTDOWN_FILENAME)), "shutdown dest exists after interrupt between restores");
+assert(!fs.existsSync(path.join(interruptShutdownFirstDest, CAPITAL_DB_FILENAME)), "paper dest was not written after shutdown-then-paper interrupt");
+assert(await isEmergencyShutdown(), "latch preserved after shutdown-then-paper interrupt");
+
+await closeTestDbs();
+process.env.IFCDC_DATA_DIR = interruptShutdownFirstDest;
+const interruptShutdownAssess = await assessCapitalRecoverySet();
+assert(interruptShutdownAssess.incompleteMarker === true && interruptShutdownAssess.operational === false, "module not operational after shutdown-then-paper interrupt");
+assert(interruptShutdownAssess.emergencyShutdown === true, "assess preserves latch after shutdown-then-paper interrupt");
+const interruptShutdownIngest = await ingestTradingViewWebhook({
+  rawBody: signed(payload({ order_id: "blocked-interrupt-shutdown" })).raw,
+  signatureHeader: signed(payload({ order_id: "blocked-interrupt-shutdown" })).sig,
+  processAsync: false,
+});
+assert(interruptShutdownIngest.status === 503 && interruptShutdownIngest.error === CAPITAL_INCOMPLETE_RECOVERY_ERROR, "ingest refuses mid-restore shutdown-then-paper interrupt");
 
 await closeTestDbs();
 process.env.IFCDC_DATA_DIR = path.join(tmp, "data");

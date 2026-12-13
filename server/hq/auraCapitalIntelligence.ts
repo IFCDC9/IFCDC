@@ -135,6 +135,8 @@ export const CAPITAL_TERMINAL_REJECT_PREFIX = "rejected_";
 /** Frozen false — Capital backups are local-only and never mix with HQ/AT-30/grants uploads. */
 export const CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED = false;
 export const CAPITAL_BACKUP_SUBDIR = "aura_capital_backups";
+/** HQ Render persistent disk (render.yaml IFCDC_DATA_DIR on ifcdc-hq). Read-only Capital backup source — never a restore destination. */
+export const RENDER_IFCDC_DATA_DIR = "/opt/render/project/src/data";
 export const CAPITAL_RECOVERY_INCOMPLETE_MARKER = "aura_capital_recovery_incomplete";
 export const CAPITAL_INCOMPLETE_RECOVERY_ERROR = "incomplete_recovery_set";
 export const INGRESS_PROOF_HEADER_NAME = "X-IFCDC-Capital-Ingress";
@@ -210,14 +212,6 @@ function readIncompleteRecoveryMarker(dir: string): { present: boolean; emergenc
   }
 }
 
-function unlinkIfExists(target: string): void {
-  try {
-    if (fs.existsSync(target)) fs.unlinkSync(target);
-  } catch {
-    /* dest rollback best-effort */
-  }
-}
-
 export function getCapitalBackupContract() {
   return {
     sourceFilename: CAPITAL_DB_FILENAME,
@@ -247,8 +241,8 @@ export function getCapitalBackupContract() {
       "VACUUM INTO a unique temp file, fsync, then link/rename onto a non-existing destination (atomic no-overwrite).",
       "Preserve both Capital SQLite files in one recovery set under aura_capital_backups (never ifcdc.db, grants, production, or AT-30 v2 HQ backup paths).",
       "Protect path aliases via realpath/symlink resolution before copy.",
-      "Restore requires both validated backups. Destinations live under IFCDC_DATA_DIR (Render disk compatible) as aura_capital_paper.sqlite and aura_capital_shutdown.sqlite.",
-      "Partial restore is not operational: do not init or trade on an incomplete set; roll back dest files and keep the emergency latch.",
+      "Restore requires both validated backups into an isolated dest (never onto live /opt/render or in-place IFCDC_DATA_DIR paper+shutdown).",
+      "Persist incomplete-recovery marker before restore starts; clear only after both paper and shutdown validate. Partial restore is not operational; keep the emergency latch.",
       "Open the restored paper file: PRAGMA integrity_check plus accounting reconciliation on actual rows/P&L. Open restored latch: integrity_check plus shutdown-table identity.",
       "CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED stays frozen false. Do not PUT Capital files to AT-30 R2.",
     ],
@@ -368,12 +362,62 @@ function resolveCanonicalPath(target: string): string {
   }
 }
 
-function isProductionDestination(target: string): boolean {
-  const resolved = resolveCanonicalPath(target).replace(/\\/g, "/").toLowerCase();
-  if (resolved.includes("/opt/render")) return true;
+function posixNormalized(target: string): string {
+  return resolveCanonicalPath(target).replace(/\\/g, "/").toLowerCase();
+}
+
+function isPathInside(target: string, root: string): boolean {
+  const resolvedTarget = posixNormalized(target);
+  const resolvedRoot = posixNormalized(root).replace(/\/+$/, "");
+  return resolvedTarget === resolvedRoot || resolvedTarget.startsWith(`${resolvedRoot}/`);
+}
+
+function isCapitalSqliteFileName(base: string): boolean {
+  return (
+    base === CAPITAL_DB_FILENAME ||
+    base.startsWith("aura_capital_paper.") ||
+    base === CAPITAL_SHUTDOWN_FILENAME ||
+    base.startsWith("aura_capital_shutdown.")
+  );
+}
+
+function isRenderPersistentPrefix(target: string): boolean {
+  const resolved = posixNormalized(target);
+  return resolved === "/opt/render" || /(^|\/)opt\/render(\/|$)/.test(resolved);
+}
+
+/** Live production paths that must not be restore destinations (in-place overwrite). */
+export function isProductionDestination(target: string): boolean {
+  const resolved = posixNormalized(target);
+  if (isRenderPersistentPrefix(target)) return true;
   if (resolved.includes("ifcdc.db.prod")) return true;
   if (/(^|\/)prod(uction)?\//.test(resolved) && resolved.includes(HQ_NONPROFIT_DB_FILENAME)) return true;
+  const liveDir = capitalDataDir();
+  const liveRoot = posixNormalized(liveDir);
+  const livePaper = posixNormalized(path.join(liveDir, CAPITAL_DB_FILENAME));
+  const liveShutdown = posixNormalized(path.join(liveDir, CAPITAL_SHUTDOWN_FILENAME));
+  if (resolved === liveRoot || resolved === livePaper || resolved === liveShutdown) return true;
   return false;
+}
+
+/**
+ * Read-only Capital backup sources: paper + shutdown sqlite under the process
+ * IFCDC_DATA_DIR or the HQ Render persistent disk (/opt/render/project/src/data).
+ */
+export function isAuthorizedCapitalBackupSource(target: string): boolean {
+  const resolved = resolveCanonicalPath(target);
+  const base = path.basename(resolved);
+  if (!isCapitalSqliteFileName(base)) return false;
+  if (isHqNonprofitOrAt30Path(resolved)) return false;
+  return isPathInside(resolved, capitalDataDir()) || isPathInside(resolved, RENDER_IFCDC_DATA_DIR);
+}
+
+function refusesBackupDestination(target: string): boolean {
+  if (isHqNonprofitOrAt30Path(target)) return true;
+  if (!isProductionDestination(target)) return false;
+  const backupDir = path.join(capitalDataDir(), CAPITAL_BACKUP_SUBDIR);
+  const renderBackupDir = path.join(RENDER_IFCDC_DATA_DIR, CAPITAL_BACKUP_SUBDIR);
+  return !(isPathInside(target, backupDir) || isPathInside(target, renderBackupDir));
 }
 
 async function openIsolatedSqlite(filename: string): Promise<Database> {
@@ -542,7 +586,7 @@ export async function backupCapitalPaperSqlite(opts?: {
     return { ok: false, reason: "no_source_sqlite", renderUploadEnabled: false };
   }
   const destDir = resolveCanonicalPath(opts?.destDir || getCapitalBackupDir());
-  if (isHqNonprofitOrAt30Path(destDir) || isProductionDestination(destDir)) {
+  if (refusesBackupDestination(destDir)) {
     return { ok: false, reason: "capital_backup_refused_hq_nonprofit_or_at30_path", renderUploadEnabled: false };
   }
   const sourceIdentity = await assertCapitalPaperDbIdentity(source, "backup");
@@ -597,7 +641,7 @@ export async function restoreCapitalPaperSqlite(opts: {
   if (!fs.existsSync(backupFile)) throw new Error("capital_restore_backup_missing");
   assertIsolatedCapitalSqlitePath(destFile, "restore");
   assertIsolatedCapitalSqlitePath(backupFile, "backup");
-  if (isHqNonprofitOrAt30Path(backupFile) || isProductionDestination(backupFile)) {
+  if (isHqNonprofitOrAt30Path(backupFile) || (isProductionDestination(backupFile) && !isAuthorizedCapitalBackupSource(backupFile))) {
     throw new Error("capital_restore_refused_hq_nonprofit_or_at30_path");
   }
   if (isProductionDestination(destFile)) throw new Error("capital_restore_refused_production_destination");
@@ -653,7 +697,7 @@ async function assertCapitalShutdownDbIdentity(
   if (base !== CAPITAL_SHUTDOWN_FILENAME && !base.startsWith("aura_capital_shutdown.")) {
     return { ok: false, reason: `capital_${role}_requires_aura_capital_shutdown_sqlite` };
   }
-  if (isHqNonprofitOrAt30Path(resolved) || isProductionDestination(resolved)) {
+  if (isHqNonprofitOrAt30Path(resolved) || (isProductionDestination(resolved) && !isAuthorizedCapitalBackupSource(resolved))) {
     return { ok: false, reason: `capital_${role}_refused_hq_nonprofit_or_at30_path` };
   }
   const db = await openIsolatedSqlite(resolved);
@@ -784,7 +828,7 @@ export async function backupCapitalShutdownSqlite(opts?: {
     return { ok: false, reason: "no_source_sqlite", renderUploadEnabled: false };
   }
   const destDir = resolveCanonicalPath(opts?.destDir || getCapitalBackupDir());
-  if (isHqNonprofitOrAt30Path(destDir) || isProductionDestination(destDir)) {
+  if (refusesBackupDestination(destDir)) {
     return { ok: false, reason: "capital_backup_refused_hq_nonprofit_or_at30_path", renderUploadEnabled: false };
   }
   const sourceIdentity = await assertCapitalShutdownDbIdentity(source, "shutdown_backup");
@@ -835,7 +879,7 @@ export async function restoreCapitalShutdownSqlite(opts: {
   if (!fs.existsSync(backupFile)) throw new Error("capital_restore_backup_missing");
   assertIsolatedCapitalSqlitePath(destFile, "shutdown_restore");
   assertIsolatedCapitalSqlitePath(backupFile, "shutdown_backup");
-  if (isHqNonprofitOrAt30Path(backupFile) || isProductionDestination(backupFile)) {
+  if (isHqNonprofitOrAt30Path(backupFile) || (isProductionDestination(backupFile) && !isAuthorizedCapitalBackupSource(backupFile))) {
     throw new Error("capital_restore_refused_hq_nonprofit_or_at30_path");
   }
   if (isProductionDestination(destFile)) throw new Error("capital_restore_refused_production_destination");
@@ -907,6 +951,7 @@ export async function restoreCapitalRecoverySet(opts: {
   paperBackupFile: string;
   shutdownBackupFile?: string | null;
   destDir: string;
+  restoreShutdownBeforePaper?: boolean;
 }): Promise<{
   ok: boolean;
   destDir: string;
@@ -937,22 +982,32 @@ export async function restoreCapitalRecoverySet(opts: {
   if (fs.existsSync(paperDest) || fs.existsSync(shutdownDest)) {
     throw new Error("capital_restore_refuses_existing_destination");
   }
+  if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+  writeIncompleteRecoveryMarker(destDir, "capital_restore_in_progress", priorLatch);
+  if (priorLatch) capitalEmergencyShutdownLatch = true;
   let paper: Awaited<ReturnType<typeof restoreCapitalPaperSqlite>> | null = null;
   let shutdown: Awaited<ReturnType<typeof restoreCapitalShutdownSqlite>> | null = null;
   try {
-    paper = await restoreCapitalPaperSqlite({ backupFile: opts.paperBackupFile, destFile: paperDest });
-    shutdown = await restoreCapitalShutdownSqlite({
-      backupFile: opts.shutdownBackupFile,
-      destFile: shutdownDest,
-    });
-    if (!paper.ok || !paper.reconciliationOk || !shutdown.ok) {
+    if (opts.restoreShutdownBeforePaper) {
+      shutdown = await restoreCapitalShutdownSqlite({
+        backupFile: String(opts.shutdownBackupFile),
+        destFile: shutdownDest,
+      });
+      await maybeCrash("after_recovery_shutdown_restore");
+      paper = await restoreCapitalPaperSqlite({ backupFile: opts.paperBackupFile, destFile: paperDest });
+    } else {
+      paper = await restoreCapitalPaperSqlite({ backupFile: opts.paperBackupFile, destFile: paperDest });
+      await maybeCrash("after_recovery_paper_restore");
+      shutdown = await restoreCapitalShutdownSqlite({
+        backupFile: String(opts.shutdownBackupFile),
+        destFile: shutdownDest,
+      });
+    }
+    if (!paper || !paper.ok || !paper.reconciliationOk || !shutdown || !shutdown.ok) {
       throw new Error("capital_restore_incomplete_recovery_set");
     }
   } catch (error) {
-    unlinkIfExists(paperDest);
-    unlinkIfExists(shutdownDest);
-    const leftover = fs.existsSync(paperDest) || fs.existsSync(shutdownDest);
-    capitalEmergencyShutdownLatch = priorLatch || leftover;
+    capitalEmergencyShutdownLatch = priorLatch || Boolean(shutdown?.emergencyShutdown);
     writeIncompleteRecoveryMarker(
       destDir,
       error instanceof Error ? error.message : CAPITAL_INCOMPLETE_RECOVERY_ERROR,
@@ -960,7 +1015,8 @@ export async function restoreCapitalRecoverySet(opts: {
     );
     throw error;
   }
-    clearIncompleteRecoveryMarker(destDir);
+  if (!paper || !shutdown) throw new Error("capital_restore_incomplete_recovery_set");
+  clearIncompleteRecoveryMarker(destDir);
   capitalEmergencyShutdownLatch = Boolean(shutdown.emergencyShutdown);
   return {
     ok: true,
@@ -1087,7 +1143,14 @@ function assertIsolatedCapitalSqlitePath(
   role: "backup" | "restore" | "shutdown_backup" | "shutdown_restore",
 ): void {
   const resolved = resolveCanonicalPath(target);
-  if (isHqNonprofitOrAt30Path(resolved) || isProductionDestination(resolved)) {
+  const destRole = role === "restore" || role === "shutdown_restore";
+  if (isHqNonprofitOrAt30Path(resolved)) {
+    throw new Error(`capital_${role}_refused_hq_nonprofit_or_at30_path`);
+  }
+  if (destRole && isProductionDestination(resolved)) {
+    throw new Error(`capital_${role}_refused_hq_nonprofit_or_at30_path`);
+  }
+  if (!destRole && isProductionDestination(resolved) && !isAuthorizedCapitalBackupSource(resolved)) {
     throw new Error(`capital_${role}_refused_hq_nonprofit_or_at30_path`);
   }
   const base = path.basename(resolved);
@@ -1120,7 +1183,7 @@ async function assertCapitalPaperDbIdentity(
   if (base !== CAPITAL_DB_FILENAME && !base.startsWith("aura_capital_paper.")) {
     return { ok: false, reason: `capital_${role}_requires_aura_capital_paper_sqlite` };
   }
-  if (isHqNonprofitOrAt30Path(resolved) || isProductionDestination(resolved)) {
+  if (isHqNonprofitOrAt30Path(resolved) || (isProductionDestination(resolved) && !isAuthorizedCapitalBackupSource(resolved))) {
     return { ok: false, reason: `capital_${role}_refused_hq_nonprofit_or_at30_path` };
   }
   const db = await openIsolatedSqlite(resolved);
