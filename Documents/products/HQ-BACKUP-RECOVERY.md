@@ -98,4 +98,4 @@ Founder accepted isolated `integrity_check=ok` **only**. Full production DR cert
 - List/audit/v2 prefix: `v2/IFCDC-BACKUP-KEY-GEN-20261207-v2/daily/`
 - Daily encrypted backup **policy** is proposed in `HQ-BACKUP-DAILY-POLICY.md` and is **not** activated. Flag stays false. No extra spend.
 - Recovery/reconciliation procedures: `HQ-BACKUP-RECOVERY-PROCEDURES.md`. Do not POST restore on production.
-- Capital recovery stays in PR #121.
+- Capital recovery stays in PR #121 (not merged). Authorized Capital backups are local `IFCDC_DATA_DIR` paper + shutdown sqlite only. `CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` stays frozen false. Capital files are never PUT to AT-30 R2. Full production DR remains UNCERTIFIED.

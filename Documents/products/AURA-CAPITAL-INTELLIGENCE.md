@@ -270,18 +270,21 @@ Trusted ingress: native TradingView **cannot** set HMAC headers. Viable path is 
 
 ### 3. Isolated Capital SQLite backup and recovery
 
-- Source file **only:** `aura_capital_paper.sqlite` (under `IFCDC_DATA_DIR`). Identity is verified (basename + paper ledger tables/namespace). `ifcdc.db` / nonprofit tables are refused.
+- Source files (both, under `IFCDC_DATA_DIR`): `aura_capital_paper.sqlite` (paper ledger) **and** `aura_capital_shutdown.sqlite` (independent shutdown latch). Identities are verified separately. `ifcdc.db` / nonprofit tables are refused.
 - Destination subdir: `aura_capital_backups/`
 - **Never** `ifcdc.db`, grants, nonprofit, production (`/opt/render`, `ifcdc.db.prod`), or AT-30 v2 HQ backup paths (refused in code; not mixed with AT-30 backups)
 - Path aliases: `realpath` / symlink resolution before backup or restore
-- Existing destination files are refused
-- Procedure: identity check → WAL checkpoint → `VACUUM INTO` isolated dest → restore only onto a **non-existing** file named `aura_capital_paper.sqlite` → open restored file for `PRAGMA integrity_check` **and** accounting reconciliation of actual rows/P&amp;L
-- `CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` is **frozen false** (no Render upload)
-- Tests: `npm run aura:capital-test` (open restored DB; assert tables/rows/P&amp;L; refuse `ifcdc.db`, existing dest, production dest, AT-30 / symlink aliases)
+- Existing destination files are refused (atomic: `VACUUM INTO` / copy onto a unique temp, fsync, then `link`/`COPYFILE_EXCL` so dest is never overwritten)
+- Procedure: identity check → WAL checkpoint on paper only → vacuum each Capital sqlite independently → restore **requires a complete validated paper AND shutdown backup**. Destinations: non-existing `aura_capital_paper.sqlite` and `aura_capital_shutdown.sqlite` (same directory layout as Render `IFCDC_DATA_DIR`) → open restored paper for `PRAGMA integrity_check` **and** accounting reconciliation of actual rows/P&amp;L; open restored latch for integrity + shutdown-table identity
+- Incomplete restore is **not operational**: dest files are rolled back; a marker prevents init/trade; emergency latch is not cleared
+- Authorized Capital backups read **from** Render `IFCDC_DATA_DIR` (paper + shutdown). They are **not** HQ `db_backup` / AT-30 R2 objects
+- `CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` is **frozen false** (no Render/R2 PUT of Capital sqlite; do not put Capital files on AT-30 R2)
+- Tests: `npm run aura:capital-test` (complete recovery set; refuse paper-only restore; refuse `ifcdc.db`, existing dest, production dest, AT-30 / symlink aliases)
+- Full production DR remains **UNCERTIFIED** (HQ AT-30 path is separate; this branch is not a production restore)
 
 ### 4. Emergency shutdown during active processing
 
-Latch is persisted in **`aura_capital_shutdown.sqlite`** (separate file from the paper fill DB). It is **not** part of the fill `BEGIN IMMEDIATE` transaction and is **not** lost on fill `ROLLBACK`. In-memory latch is set immediately. Uncommitted fills abort after order insert, after ledger insert, and before commit (`blocked_shutdown` / not filled). Process-kill after insert persists the latch then dies; recovery finds shutdown and does not fill. Covered by `aura:capital-test`. Founder shutdown POST remains **503** while the module flag is off.
+Latch is persisted in **`aura_capital_shutdown.sqlite`** (separate file from the paper fill DB). It is **not** part of the fill `BEGIN IMMEDIATE` transaction and is **not** lost on fill `ROLLBACK`. In-memory latch is set immediately. Uncommitted fills abort after order insert, after ledger insert, and before commit (`blocked_shutdown` / not filled). Process-kill after insert persists the latch then dies; recovery finds shutdown and does not fill. **Incomplete restore cannot clear shutdown.** Covered by `aura:capital-test`. Founder shutdown POST remains **503** while the module flag is off.
 
 ### 5. Rejected signals excluded from portfolio valuations
 
@@ -303,4 +306,4 @@ Procedure (automated in `script/aura-capital-intelligence-test.mjs`):
 
 `startCapitalSignalMonitor()` is scheduled from HQ Express `initializeHqModules` (deferred ~80s after boot) inside the **ifcdc-hq** process. Architecture: `in-process HQ Express process / in-process monitor (not client-only; not a microservice)`. When `AURA_CAPITAL_ENABLED=false`, init/monitor are skipped (production log path); Command Center reads remain server-rendered APIs, not a browser-only engine. No new port or `@ifcdc/*` package.
 
-**Unknowns:** TradingView 2FA state (Founder account; HQ does not log in); Cloudflare mTLS ingress not deployed; production Render env must keep all Capital flags false (not re-read from Render dashboard this pass); 403 not live-probed with a non-Founder user; PR #118 is already **MERGED** — this prep rides a follow-up review PR, still **do not merge** further until Founder authorizes.
+**Unknowns:** TradingView 2FA state (Founder account; HQ does not log in); Cloudflare mTLS/Worker inventory **Unknown** (dash login wall 2026-12-11); non-Founder 403 not live-probed; HMAC secret not configured in production (fail-closed). Live SHA `a072087` confirmed. Follow-up recovery-set PR must **not** merge/deploy until Founder authorizes. See `AURA-CAPITAL-PR120-LIVE-VERIFY.md`.

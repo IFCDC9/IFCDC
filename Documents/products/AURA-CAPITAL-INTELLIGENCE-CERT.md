@@ -39,7 +39,7 @@
 | Architecture freeze | PASS — HQ-only files |
 | Merge / deploy / autoDeploy / live flags | **NOT authorized** |
 | Rejected signals excluded from valuation | PASS — lastPrice ignores `rejected_*` / `blocked_shutdown` |
-| Isolated capital sqlite backup/restore | PASS — paper identity (`aura_capital_paper.sqlite` / `AURA_CAPITAL_PAPER`); refuses `ifcdc.db`, production dests, existing dest files, symlink aliases, AT-30 v2 HQ paths; restored file opened for integrity_check + P&amp;L reconciliation |
+| Isolated capital sqlite backup/restore | PASS — complete validated paper + shutdown recovery set from `IFCDC_DATA_DIR` (Render disk compatible); atomic no-overwrite; refuses paper-only/partial restore; incomplete dest is not operational (no init/trade); latch survives incomplete restore; refuses `ifcdc.db`, production dests, existing dest files, symlink aliases, AT-30 v2 HQ paths; never PUT to AT-30 R2 (`CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` frozen false); restored paper opened for integrity_check + P&amp;L; restored latch identity + flag |
 | Emergency shutdown during active fill | PASS — independent `aura_capital_shutdown.sqlite` latch; uncommitted fills after order/ledger insert abort and roll back; latch survives rollback and process-kill |
 | Simulated long-only buy then flatten sell | PASS — isolated temp dir; not live TV |
 | Founder HQ API flags-off | PASS — authenticated GET command-center/signals/ledger/audit **200** read-only; unauthenticated **401**; shutdown/webhook **503** `module_disabled` |
@@ -58,4 +58,4 @@ No webhook secrets, brokerage keys, or Founder passwords appear in this report o
 
 ## Production
 
-**NOT READY.** Do not merge, deploy, enable TradingView live webhooks, or authorize financial transactions.
+**NOT READY.** Do not merge, deploy, enable TradingView live webhooks, or authorize financial transactions. Full production DR remains **UNCERTIFIED**. HQ AT-30 `ifcdc.db` backups are a separate path and must not include Capital sqlite.

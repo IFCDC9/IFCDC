@@ -51,6 +51,22 @@ Origin remains the existing Render HQ service. Do not add a second public webhoo
 - No mixing Capital paper sqlite (`aura_capital_paper.sqlite`) with AT-30 v2 HQ backups (`ifcdc.db` / `hq-db-backup`)
 - No live trades, no brokerage credentials
 
+## Isolated paper E2E (existing HQ/ifcdc.org/Render/Cloudflare only)
+
+**Do not enable flags. Do not paste the webhook into live TradingView.**
+
+1. Local only: `IFCDC_DATA_DIR` temp directory; `npm run aura:capital-test` (HMAC-signed simulated SPY 1h buy + flatten sell; shutdown latch; recovery set of both sqlite files).
+2. Production remains flags-off: Founder-only Command Center **200** read-only (`moduleEnabled: false`, `hardBlock: true`). Webhook without flags stays **503** `module_disabled`.
+3. Cloudflare: reuse existing `ifcdc.org` edge TLS. **Inventory only** after Founder dash login — Workers / mTLS / Transform Rules. No purchase. No Worker deploy in this plan. Do not store Capital sqlite on AT-30 R2 (`ifcdc-hq-db-backups`).
+4. HMAC secret: Founder may add `AURA_CAPITAL_WEBHOOK_SECRET` later (≥32 chars) on **existing** Render `ifcdc-hq`. Secret alone does not enable ingest.
+5. Future isolated proof (still not live TV): a throwaway HMAC client against a **non-production** HQ process, or a Founder-authorized staging host on the same codebase. Production `https://ifcdc.org/api/hq/webhooks/tradingview/capital-engine` stays unused.
+
+## Cloudflare inventory (2026-12-11)
+
+Browser dash was a **login wall** (`dash.cloudflare.com/login`, redirect toward the existing R2 bucket `ifcdc-hq-db-backups`). **Unknown** whether the zone already has mTLS or a Worker.
+
+Repo/docs already say: Cloudflare DNS/edge for `ifcdc.org`; R2 for HQ/AT-30 off-server backups; HQ HMAC in-process (`X-IFCDC-Capital-Signature`). No Cloudflare Worker source in this repo for TradingView ingress. Live HQ responses include `server: cloudflare`.
+
 ## Verdict
 
 Ingress is **viable on existing HQ + ifcdc.org + Render** once a signer can attach HMAC after cert success. It is **not implemented and not deployed**. Production Capital flags stay **FALSE**.
