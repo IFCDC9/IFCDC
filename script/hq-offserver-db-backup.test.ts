@@ -322,7 +322,8 @@ test("the scheduled backup function does not copy onto the persistent backup dir
   assert.equal(backupCase.includes("last_run_status = 'success'"), false);
   assert.equal(backupCase.includes("last_error = NULL"), false);
   assert.equal(backupCase.includes("restoreVerified: true"), false);
-  assert.ok(backupCase.indexOf("assertOffServerUploadAuthorized") < backupCase.indexOf("createDatabaseBackup("));
+  assert.ok(backupCase.indexOf("offServerUploadEnabled") < backupCase.indexOf("createDatabaseBackup("));
+  assert.match(backupCase, /skipped_unauthorized/);
   assert.ok(backupCase.indexOf("createDatabaseBackup(") < backupCase.indexOf("uploaded: true"));
   assert.match(scheduler, /last_run_status = 'uploaded_unverified'/);
   assert.match(scheduler, /last_run_status = 'failed'/);
@@ -393,8 +394,10 @@ test("a scheduled backup stores uploaded_unverified or the gate failure and adva
     const failed = dbBackupRunRecord({ ranAt, error: gateMessage });
     assert.match(gateMessage, /IFCDC_DB_BACKUP_UPLOAD_ENABLED/);
     assert.match(gateMessage, /not authorized/);
-    assert.equal(failed.lastRunStatus, "failed");
-    assert.equal(failed.lastError, gateMessage);
+    assert.match(gateMessage, /not an infrastructure outage/);
+    assert.equal(failed.lastRunStatus, "skipped_unauthorized");
+    assert.notEqual(failed.lastRunStatus, "failed");
+    assert.match(failed.lastError ?? "", /not an infrastructure outage/);
     assert.equal(failed.nextRunAt, nextDay);
     assert.equal(failed.lastError?.includes("success"), false);
 
