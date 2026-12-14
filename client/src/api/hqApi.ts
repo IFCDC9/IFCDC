@@ -438,8 +438,10 @@ export interface AuraCapitalCommandCenter {
     generatedAt: string;
     gitSha: string | null;
     liveTradingHardBlock: true;
-    autoDeploy: false;
+    autoDeploy: "unknown" | false | true;
     merge: false;
+    dashboardReady?: boolean;
+    paperPerformanceCert?: "withheld";
     lanes: {
       liveMarketConnectivity: {
         id: string;
@@ -473,8 +475,10 @@ export interface AuraCapitalCommandCenter {
   };
   deployment: {
     readyForProduction: boolean;
+    dashboardReady?: boolean;
+    paperPerformanceCert?: "withheld";
     merge: boolean;
-    autoDeploy: boolean;
+    autoDeploy: boolean | "unknown";
     liveBrokerage: boolean;
   };
 }

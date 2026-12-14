@@ -3112,6 +3112,12 @@ export async function assertNonprofitSegregation(): Promise<{ ok: boolean; mixed
 
 export const CAPITAL_WORKER_DEFAULT_URL = "https://aura-capital-webhook.813786b.workers.dev";
 const WORKER_PROBE_TTL_MS = 60_000;
+/**
+ * Founder HQ message "TradingView configuration is complete / corrected JSON accepted"
+ * timestamp Sunday 2026-12-13 8:58 PM America/New_York = 2026-12-14T01:58:00.000Z.
+ * HMAC row d6249847 at 2026-12-14T01:11:34.105Z is PRE-FIX historical, not post-correction reject.
+ */
+export const FOUNDER_TV_JSON_COMPLETE_AT = "2026-12-14T01:58:00.000Z";
 
 export type ConnectivityTone = "verified" | "pending" | "blocked";
 export type ConnectivityLane = "hq" | "ingress" | "paper" | "market" | "brokerage" | "intelligence";
@@ -3268,20 +3274,24 @@ export function buildOperationalConnectivity(opts: {
   lastSignalStatus: string | null;
   lastSignalAuthMethod: string | null;
   lastSignalAgeMs: number | null;
+  lastSignalReceivedAt?: string | null;
+  genuineHmacFills: number;
   fills: number;
   monitorRunning: boolean;
   monitorTicks: number;
   monitorStale: boolean;
   live: { enabled: false; hardBlock: true; brokerageConfigured: false };
   worker: WorkerProbeResult;
-  market?: { label?: string; status?: string; source?: string } | null;
+  market?: { label?: string; status?: string; source?: string; lastBarDate?: string | null; blockReason?: string | null; probedAt?: string | null } | null;
   intelligencePresent: boolean;
 }): {
   generatedAt: string;
   gitSha: string | null;
   liveTradingHardBlock: true;
-  autoDeploy: false;
+  autoDeploy: "unknown";
   merge: false;
+  dashboardReady: boolean;
+  paperPerformanceCert: "withheld";
   lanes: {
     liveMarketConnectivity: ConnectivityIndicator;
     activePaperTrading: ConnectivityIndicator;
@@ -3290,11 +3300,17 @@ export function buildOperationalConnectivity(opts: {
   indicators: ConnectivityIndicator[];
 } {
   const lastReject = Boolean(opts.lastSignalStatus && String(opts.lastSignalStatus).startsWith("rejected_"));
-  const hmacIngestVerified = opts.hmacSignals > 0 || opts.lastSignalAuthMethod === "hmac";
-  const paperExecutionVerified = opts.fills > 0;
-  const tvAcceptedVerified = opts.fills > 0 && !lastReject;
+  const hmacHistorical = opts.hmacSignals > 0 || opts.lastSignalAuthMethod === "hmac";
+  const correctionMs = Date.parse(FOUNDER_TV_JSON_COMPLETE_AT);
+  const lastAtMs = opts.lastSignalReceivedAt ? Date.parse(opts.lastSignalReceivedAt) : NaN;
+  const lastIsPreFix =
+    Number.isFinite(lastAtMs) && Number.isFinite(correctionMs) && lastAtMs < correctionMs;
+  const postFixDelivery = Number.isFinite(lastAtMs) && lastAtMs >= correctionMs && opts.lastSignalAuthMethod === "hmac";
+  const hmacCurrent = Boolean(opts.lastSignalAuthMethod === "hmac" && !opts.monitorStale && !lastIsPreFix);
+  const paperExecutionVerified = opts.genuineHmacFills > 0;
+  const tvAcceptedVerified = paperExecutionVerified && !lastReject;
   const marketObserved = opts.market?.label === "observed" && (opts.market?.status === "ok" || opts.market?.status === "observed");
-  const signalFresh = opts.lastSignalAgeMs != null && !opts.monitorStale;
+  const signalFresh = opts.lastSignalAgeMs != null && !opts.monitorStale && !lastIsPreFix;
 
   const hqHealth: ConnectivityIndicator = {
     id: "hq_health",
@@ -3319,13 +3335,33 @@ export function buildOperationalConnectivity(opts: {
       : "Not probed this process — do not assume green",
     lane: "ingress",
   };
+  const hmacIngestHistorical: ConnectivityIndicator = {
+    id: "hmac_ingest_historical",
+    label: "HMAC ingest (historical)",
+    tone: hmacHistorical ? "verified" : "pending",
+    detail: hmacHistorical
+      ? `${opts.hmacSignals} HMAC signal(s) recorded · last ${opts.lastSignalReceivedAt || "unknown"} ${opts.lastSignalStatus || ""} · not current TV delivery`
+      : `No HMAC-authenticated signal observed · secretConfigured=${opts.secretConfigured}`,
+    lane: "ingress",
+  };
   const hmacIngest: ConnectivityIndicator = {
     id: "hmac_ingest",
-    label: "HMAC ingest",
-    tone: hmacIngestVerified ? "verified" : "pending",
-    detail: hmacIngestVerified
-      ? `${opts.hmacSignals} HMAC signal(s) · last auth ${opts.lastSignalAuthMethod || "hmac"} · secretConfigured=${opts.secretConfigured}`
-      : `No HMAC-authenticated signal observed · secretConfigured=${opts.secretConfigured}`,
+    label: "HMAC ingest (current)",
+    tone: hmacCurrent ? "verified" : "pending",
+    detail: hmacCurrent
+      ? `Current HMAC row ${opts.lastSignalReceivedAt || ""} status ${opts.lastSignalStatus || "unknown"} · secretConfigured=${opts.secretConfigured}`
+      : lastIsPreFix
+        ? `Last HMAC ${opts.lastSignalReceivedAt || "none"} is PRE-FIX vs Founder JSON complete ${FOUNDER_TV_JSON_COMPLETE_AT} — historical only`
+        : `No current HMAC delivery (fresh, post-correction) · secretConfigured=${opts.secretConfigured}`,
+    lane: "ingress",
+  };
+  const tvPostCorrection: ConnectivityIndicator = {
+    id: "tv_post_correction_delivery",
+    label: "TradingView post-correction delivery",
+    tone: postFixDelivery ? "verified" : "pending",
+    detail: postFixDelivery
+      ? `HMAC after ${FOUNDER_TV_JSON_COMPLETE_AT}: ${opts.lastSignalReceivedAt} ${opts.lastSignalStatus || ""}`
+      : `No HQ signal after Founder JSON complete ${FOUNDER_TV_JSON_COMPLETE_AT}. Worker cannot see TradingView alert history. Founder: wait for next SPY 1h bar or confirm alert webhook URL is still ${CAPITAL_WORKER_DEFAULT_URL} and JSON strategy exact.`,
     lane: "ingress",
   };
   const modulePaper: ConnectivityIndicator = {
@@ -3351,9 +3387,11 @@ export function buildOperationalConnectivity(opts: {
     detail:
       opts.lastSignalAgeMs == null
         ? "No signal observed"
-        : opts.monitorStale
-          ? `Last signal ${opts.lastSignalStatus || "unknown"} is stale (${Math.round(opts.lastSignalAgeMs / 60000)}m) — monitor ticks are separate`
-          : `Last signal ${opts.lastSignalStatus || "unknown"} age ${Math.round(opts.lastSignalAgeMs / 1000)}s`,
+        : lastIsPreFix
+          ? `Last signal ${opts.lastSignalReceivedAt} ${opts.lastSignalStatus || "unknown"} is PRE-FIX historical (JSON complete ${FOUNDER_TV_JSON_COMPLETE_AT}) — not a post-correction reject`
+          : opts.monitorStale
+            ? `Last signal ${opts.lastSignalStatus || "unknown"} is stale (${Math.round(opts.lastSignalAgeMs / 60000)}m) — monitor ticks are separate`
+            : `Last signal ${opts.lastSignalStatus || "unknown"} age ${Math.round(opts.lastSignalAgeMs / 1000)}s`,
     lane: "ingress",
   };
   const hardBlock: ConnectivityIndicator = {
@@ -3368,20 +3406,22 @@ export function buildOperationalConnectivity(opts: {
     label: "Paper execution",
     tone: paperExecutionVerified ? "verified" : "pending",
     detail:
-      opts.fills === 0
-        ? "0 genuine fills — paper flag is not paper execution"
-        : `${opts.fills} paper fill(s) observed${lastReject ? ` · last signal still ${opts.lastSignalStatus}` : ""}`,
+      opts.genuineHmacFills === 0
+        ? `0 genuine HMAC paper fills (ledger fills=${opts.fills}) — execution green only with HMAC+paper_filled provenance`
+        : `${opts.genuineHmacFills} genuine HMAC paper fill(s)${lastReject ? ` · last signal still ${opts.lastSignalStatus}` : ""}`,
     lane: "paper",
   };
   const tvAccepted: ConnectivityIndicator = {
     id: "tv_accepted_signals",
     label: "TradingView accepted signals",
     tone: tvAcceptedVerified ? "verified" : "pending",
-    detail: lastReject
-      ? `Last signal ${opts.lastSignalStatus} — HMAC is not an accepted strategy fill`
-      : opts.fills === 0
-        ? "0 paper fills — HMAC delivery is not TV-accepted execution"
-        : "Accepted paper fills observed",
+    detail: lastIsPreFix
+      ? `Last row ${opts.lastSignalStatus} at ${opts.lastSignalReceivedAt} is PRE-FIX historical — not post-correction reject evidence`
+      : lastReject
+        ? `Last signal ${opts.lastSignalStatus} — HMAC is not an accepted strategy fill`
+        : opts.genuineHmacFills === 0
+          ? "0 genuine HMAC paper fills — HMAC delivery is not TV-accepted execution"
+          : "Accepted paper fills with HMAC provenance",
     lane: "ingress",
   };
   const brokerage: ConnectivityIndicator = {
@@ -3393,18 +3433,33 @@ export function buildOperationalConnectivity(opts: {
   };
   const paperCert: ConnectivityIndicator = {
     id: "paper_cert",
-    label: "Paper trading cert",
+    label: "Paper trading performance cert",
     tone: "pending",
-    detail: "WITHHELD — requires genuine fills + separate cert + Founder authorization",
+    detail: "WITHHELD — separate from dashboard deploy readiness; requires genuine HMAC fills + Founder cert",
     lane: "paper",
+  };
+  const dashboardReadyInd: ConnectivityIndicator = {
+    id: "dashboard_ready",
+    label: "Dashboard deploy readiness",
+    tone: opts.moduleEnabled && opts.intelligencePresent && opts.live.hardBlock ? "verified" : "pending",
+    detail:
+      "Command Center can show honest pending/verified lanes without a trade. Not paper-performance certification. Auto-Deploy is not claimed.",
+    lane: "hq",
+  };
+  const autoDeployInd: ConnectivityIndicator = {
+    id: "auto_deploy",
+    label: "Render Auto-Deploy",
+    tone: "pending",
+    detail: "Unknown this process — Render dashboard not probed; Auto-Deploy is not hardcoded OFF or verified",
+    lane: "hq",
   };
   const market: ConnectivityIndicator = {
     id: "live_market_data",
     label: "Live market connectivity",
     tone: marketObserved ? "verified" : "pending",
     detail: marketObserved
-      ? `Observed public feed (${opts.market?.source || "public"}) — quotes only, not brokerage`
-      : `Market data ${opts.market?.status || "unknown"} / ${opts.market?.label || "unknown"} — not live brokerage`,
+      ? `Observed public feed (${opts.market?.source || "public"})${opts.market?.lastBarDate ? ` lastBar=${opts.market.lastBarDate}` : ""} — quotes only, not brokerage`
+      : `Market data ${opts.market?.status || "unknown"} / ${opts.market?.label || "unknown"}${opts.market?.blockReason ? ` · ${opts.market.blockReason}` : ""} — fail-closed Unknown, not live brokerage`,
     lane: "market",
   };
   const intel: ConnectivityIndicator = {
@@ -3430,19 +3485,26 @@ export function buildOperationalConnectivity(opts: {
     lane: "paper",
   };
   const realMoneyBrokerage: ConnectivityIndicator = brokerage;
+  const dashboardReady = opts.moduleEnabled && opts.intelligencePresent && opts.live.hardBlock;
 
   return {
     generatedAt: new Date().toISOString(),
     gitSha: opts.gitSha,
     liveTradingHardBlock: true,
-    autoDeploy: false,
+    autoDeploy: "unknown",
     merge: false,
+    dashboardReady,
+    paperPerformanceCert: "withheld",
     lanes: { liveMarketConnectivity, activePaperTrading, realMoneyBrokerage },
     indicators: [
       hqHealth,
+      dashboardReadyInd,
+      autoDeployInd,
       worker405,
       worker403,
+      hmacIngestHistorical,
       hmacIngest,
+      tvPostCorrection,
       modulePaper,
       monitor,
       lastSignalFreshness,
@@ -3483,6 +3545,14 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
   const hmacRow = db
     ? await db.get<{ hmac: number }>(
         "SELECT SUM(CASE WHEN auth_method = 'hmac' THEN 1 ELSE 0 END) as hmac FROM aura_capital_signals",
+      )
+    : undefined;
+  const genuineHmacFillRow = db
+    ? await db.get<{ c: number }>(
+        `SELECT COUNT(*) as c
+         FROM aura_capital_signals s
+         JOIN aura_capital_paper_ledger l ON l.signal_id = s.id AND l.entry_type = 'paper_fill'
+         WHERE s.auth_method = 'hmac' AND s.status = 'paper_filled'`,
       )
     : undefined;
   const analytics = await getCapitalAnalytics();
@@ -3585,12 +3655,17 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     operationalConnectivity: null as ReturnType<typeof buildOperationalConnectivity> | null,
     deployment: {
       readyForProduction: false,
+      dashboardReady: false,
+      paperPerformanceCert: "withheld" as const,
       merge: false,
-      autoDeploy: false,
+      autoDeploy: "unknown" as const,
       liveBrokerage: false,
     },
   };
-  const intel = snapshot.intelligence as { market?: { label?: string; status?: string; source?: string }; strategyLocked?: boolean };
+  const intel = snapshot.intelligence as {
+    market?: { label?: string; status?: string; source?: string; lastBarDate?: string | null; blockReason?: string | null; probedAt?: string | null };
+    strategyLocked?: boolean;
+  };
   snapshot.operationalConnectivity = buildOperationalConnectivity({
     gitSha: capitalGitSha(),
     moduleEnabled: isCapitalModuleEnabled(),
@@ -3600,6 +3675,8 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     lastSignalStatus: last?.status || null,
     lastSignalAuthMethod: last?.auth_method || null,
     lastSignalAgeMs: lastAgeMs,
+    lastSignalReceivedAt: last?.received_at || null,
+    genuineHmacFills: Number(genuineHmacFillRow?.c ?? 0),
     fills: Number(analytics.fills ?? 0),
     monitorRunning: Boolean(monitor.running),
     monitorTicks: Number(monitor.ticks ?? 0),
@@ -3611,6 +3688,8 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     market: intel?.market || null,
     intelligencePresent: Boolean(intel && (intel.strategyLocked === true || intel.market)),
   });
+  snapshot.deployment.dashboardReady = Boolean(snapshot.operationalConnectivity.dashboardReady);
+  snapshot.deployment.paperPerformanceCert = snapshot.operationalConnectivity.paperPerformanceCert;
   return snapshot;
 }
 

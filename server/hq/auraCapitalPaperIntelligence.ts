@@ -52,14 +52,28 @@ export interface RoundTrip {
   win: boolean;
 }
 
-type MarketFetch = (url: string) => Promise<{ ok: boolean; text: string; status: number }>;
+type MarketFetch = (url: string) => Promise<{ ok: boolean; text: string; status: number; contentType?: string | null }>;
 type AuraChat = (prompt: string) => Promise<string>;
 
 let marketFetchImpl: MarketFetch | null = null;
 let auraChatImpl: AuraChat | null = null;
-let marketCache: { at: number; value: { bars: SpyBar[]; source: string; label: CapitalDataLabel; status: "ok" | "unknown" } } | null =
-  null;
+type ObservedSpyFeed = {
+  bars: SpyBar[];
+  source: string;
+  label: CapitalDataLabel;
+  status: "ok" | "unknown";
+  probedAt: string;
+  httpStatus: number | null;
+  contentType: string | null;
+  blockReason: string | null;
+  lastBarDate: string | null;
+};
+
+let marketCache: { at: number; value: ObservedSpyFeed } | null = null;
 const MARKET_TTL_MS = 15 * 60 * 1000;
+const MARKET_FAIL_TTL_MS = 5 * 60 * 1000;
+/** Documented public daily CSV. Yahoo unofficial chart/download is extra risk and is not used. */
+export const STOOQ_SPY_DAILY_CSV = "https://stooq.com/q/d/l/?s=spy.us&i=d";
 
 export function setCapitalMarketFetchForTests(fn: MarketFetch | null): void {
   marketFetchImpl = fn;
@@ -265,6 +279,16 @@ export function evaluateLossLimits(opts: {
   return { breach: null, reason: null };
 }
 
+export function stooqBlockReason(text: string, contentType?: string | null, httpStatus?: number | null): string | null {
+  const body = String(text || "");
+  const type = String(contentType || "").toLowerCase();
+  if (httpStatus && httpStatus !== 200) return `stooq_http_${httpStatus}`;
+  if (type.includes("text/html") || /<!DOCTYPE html/i.test(body) || /verify your browser/i.test(body)) {
+    return "stooq_javascript_challenge";
+  }
+  return null;
+}
+
 export function parseStooqCsv(text: string): SpyBar[] {
   const lines = String(text || "")
     .trim()
@@ -333,43 +357,88 @@ export function observedMarketStats(bars: SpyBar[]): {
   };
 }
 
-async function defaultMarketFetch(url: string): Promise<{ ok: boolean; text: string; status: number }> {
+async function defaultMarketFetch(url: string): Promise<{ ok: boolean; text: string; status: number; contentType?: string | null }> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 4000);
   try {
-    const res = await fetch(url, { signal: ctrl.signal, headers: { "user-agent": "IFCDC-AURA-Capital-Paper/1.0" } });
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      headers: {
+        "user-agent": "IFCDC-AURA-Capital-Paper/1.0",
+        accept: "text/csv,text/plain;q=0.9,*/*;q=0.1",
+      },
+    });
     const text = await res.text();
-    return { ok: res.ok, text, status: res.status };
+    return { ok: res.ok, text, status: res.status, contentType: res.headers.get("content-type") };
   } catch {
-    return { ok: false, text: "", status: 0 };
+    return { ok: false, text: "", status: 0, contentType: null };
   } finally {
     clearTimeout(t);
   }
 }
 
-export async function fetchObservedSpyDaily(fetchImpl?: MarketFetch | null): Promise<{
-  bars: SpyBar[];
-  source: string;
-  label: CapitalDataLabel;
-  status: "ok" | "unknown";
-}> {
+function unknownFeed(partial: Partial<ObservedSpyFeed> & { source: string }): ObservedSpyFeed {
+  return {
+    bars: [],
+    label: "unknown",
+    status: "unknown",
+    probedAt: new Date().toISOString(),
+    httpStatus: null,
+    contentType: null,
+    blockReason: null,
+    lastBarDate: null,
+    ...partial,
+  };
+}
+
+export async function fetchObservedSpyDaily(fetchImpl?: MarketFetch | null): Promise<ObservedSpyFeed> {
+  const probedAt = new Date().toISOString();
   if ((process.env.AURA_CAPITAL_SKIP_MARKET || "").trim() === "1" && !fetchImpl && !marketFetchImpl) {
-    return { bars: [], source: "skipped", label: "unknown", status: "unknown" };
+    return unknownFeed({ source: "skipped", probedAt, blockReason: "skipped_by_env" });
   }
-  if (!fetchImpl && !marketFetchImpl && marketCache && Date.now() - marketCache.at < MARKET_TTL_MS) {
-    return marketCache.value;
+  if (!fetchImpl && !marketFetchImpl && marketCache) {
+    const ttl = marketCache.value.status === "ok" ? MARKET_TTL_MS : MARKET_FAIL_TTL_MS;
+    if (Date.now() - marketCache.at < ttl) return marketCache.value;
   }
   const fetchFn = fetchImpl || marketFetchImpl || defaultMarketFetch;
-  const url = "https://stooq.com/q/d/l/?s=spy.us&i=d";
-  const res = await fetchFn(url);
-  if (!res.ok) {
-    return { bars: [], source: "stooq", label: "unknown", status: "unknown" };
+  const res = await fetchFn(STOOQ_SPY_DAILY_CSV);
+  const contentType = "contentType" in res ? (res as { contentType?: string | null }).contentType || null : null;
+  const challenge = stooqBlockReason(res.text, contentType, res.status);
+  if (!res.ok || challenge) {
+    const value = unknownFeed({
+      source: "stooq",
+      probedAt,
+      httpStatus: res.status,
+      contentType,
+      blockReason: challenge || `stooq_http_${res.status || 0}`,
+    });
+    if (!fetchImpl) marketCache = { at: Date.now(), value };
+    return value;
   }
   const bars = parseStooqCsv(res.text).slice(-90);
   if (bars.length === 0) {
-    return { bars: [], source: "stooq", label: "unknown", status: "unknown" };
+    const value = unknownFeed({
+      source: "stooq",
+      probedAt,
+      httpStatus: res.status,
+      contentType,
+      blockReason: "stooq_csv_empty_or_unparsed",
+    });
+    if (!fetchImpl) marketCache = { at: Date.now(), value };
+    return value;
   }
-  const value = { bars, source: "stooq_public_csv", label: "observed" as const, status: "ok" as const };
+  const lastBarDate = bars[bars.length - 1]?.date || null;
+  const value: ObservedSpyFeed = {
+    bars,
+    source: "stooq_public_csv",
+    label: "observed",
+    status: "ok",
+    probedAt,
+    httpStatus: res.status,
+    contentType,
+    blockReason: null,
+    lastBarDate,
+  };
   if (!fetchImpl) marketCache = { at: Date.now(), value };
   return value;
 }
@@ -689,6 +758,10 @@ export async function getPaperIntelligenceSnapshot(opts?: { includeMarket?: bool
       label: feed.label,
       status: feed.status === "ok" ? stats.status : "unknown",
       lastClose: stats.lastClose,
+      lastBarDate: feed.lastBarDate,
+      probedAt: feed.probedAt,
+      httpStatus: feed.httpStatus,
+      blockReason: feed.blockReason,
       trend: stats.trend,
       realizedVolPct: stats.realizedVolPct,
       avgVolume: stats.avgVolume,

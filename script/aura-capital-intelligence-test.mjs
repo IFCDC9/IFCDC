@@ -347,8 +347,10 @@ const snap = await getCommandCenterSnapshot("https://ifcdc.org");
 assert(snap.webhook.proposedUrl === `https://ifcdc.org${CAPITAL_WEBHOOK_PATH}`, "proposed webhook URL");
 assert(snap.webhook.hmacRequired === true && snap.webhook.passphraseEquivalentToHmac === false, "snapshot HMAC required");
 assert(snap.deployment.readyForProduction === false, "not production ready");
-assert(snap.deployment.autoDeploy === false, "autoDeploy false");
-assert(snap.operationalConnectivity.autoDeploy === false && snap.operationalConnectivity.merge === false, "connectivity merge/deploy stay false");
+assert(snap.deployment.autoDeploy === "unknown", "autoDeploy unknown not hardcoded false");
+assert(snap.deployment.paperPerformanceCert === "withheld", "paper performance cert withheld on deployment object");
+assert(snap.operationalConnectivity.autoDeploy === "unknown" && snap.operationalConnectivity.merge === false, "connectivity Auto-Deploy unknown, merge false");
+assert(snap.operationalConnectivity.paperPerformanceCert === "withheld", "paper cert withheld separately from dashboard");
 assert(snap.operationalConnectivity.liveTradingHardBlock === true, "connectivity hard-block true");
 const connById = Object.fromEntries(snap.operationalConnectivity.indicators.map((i) => [i.id, i]));
 assert(connById.hq_health.tone === "verified", "HQ health green when snapshot serves");
@@ -357,10 +359,13 @@ assert(connById.live_brokerage.tone === "blocked", "live brokerage never green")
 assert(connById.worker_get_405.tone === "pending", "skipped worker probe is pending not green");
 assert(connById.financial_intelligence.tone === "verified", "financial intelligence greens only when engine snapshot is present");
 assert(connById.paper_cert.tone === "pending", "paper cert withheld pending");
+assert(connById.auto_deploy.tone === "pending", "Auto-Deploy is pending/unknown not verified");
+assert(connById.dashboard_ready.tone === "verified", "dashboard ready without requiring a trade");
 assert(connById.paper_execution.tone === "pending" || connById.paper_execution.tone === "verified", "paper execution is explicit");
 assert(connById.last_signal_freshness.tone === "verified" || connById.last_signal_freshness.tone === "pending", "signal freshness is not fake blocked");
 assert(connById.module_paper_flags.tone === "verified", "module+paper flags green when env true");
-assert(connById.hmac_ingest.tone === "verified", "HMAC ingest green after hmac signal");
+assert(connById.hmac_ingest_historical.tone === "verified", "historical HMAC ingest green after hmac signal");
+assert(connById.hmac_ingest.tone === "verified" || connById.hmac_ingest.tone === "pending", "current HMAC is explicit");
 assert(snap.operationalConnectivity.lanes.realMoneyBrokerage.tone === "blocked", "brokerage lane blocked");
 {
   const liveLike = buildOperationalConnectivity({
@@ -372,6 +377,8 @@ assert(snap.operationalConnectivity.lanes.realMoneyBrokerage.tone === "blocked",
     lastSignalStatus: "rejected_strategy_mismatch",
     lastSignalAuthMethod: "hmac",
     lastSignalAgeMs: 4 * 60 * 60 * 1000,
+    lastSignalReceivedAt: "2026-12-14T01:11:34.105Z",
+    genuineHmacFills: 0,
     fills: 0,
     monitorRunning: true,
     monitorTicks: 259,
@@ -390,7 +397,11 @@ assert(snap.operationalConnectivity.lanes.realMoneyBrokerage.tone === "blocked",
     intelligencePresent: false,
   });
   const byId = Object.fromEntries(liveLike.indicators.map((i) => [i.id, i]));
-  assert(byId.hmac_ingest.tone === "verified", "live-like HMAC ingest green");
+  assert(byId.hmac_ingest_historical.tone === "verified", "live-like historical HMAC ingest green");
+  assert(byId.hmac_ingest.tone === "pending", "live-like PRE-FIX HMAC is not current ingest green");
+  assert(byId.tv_post_correction_delivery.tone === "pending", "live-like 01:11:34Z is not post-correction delivery");
+  assert(byId.auto_deploy.tone === "pending", "live-like Auto-Deploy not hardcoded verified");
+  assert(byId.dashboard_ready.tone === "pending", "live-like dashboard pending when intelligence engine absent");
   assert(byId.monitor_running.tone === "verified", "live-like monitor green even if last signal stale");
   assert(byId.last_signal_freshness.tone === "pending", "live-like stale last signal is pending not green");
   assert(byId.paper_execution.tone === "pending", "live-like 0 fills paper execution pending");
@@ -399,6 +410,40 @@ assert(snap.operationalConnectivity.lanes.realMoneyBrokerage.tone === "blocked",
   assert(byId.live_brokerage.tone === "blocked", "live-like brokerage blocked");
   assert(liveLike.lanes.liveMarketConnectivity.tone === "pending", "live-like market pending unless observed");
   assert(liveLike.lanes.activePaperTrading.tone === "pending", "live-like paper lane pending without fills");
+  const postFix = buildOperationalConnectivity({
+    gitSha: "a2ed42b",
+    moduleEnabled: true,
+    paperFlag: true,
+    secretConfigured: true,
+    hmacSignals: 2,
+    lastSignalStatus: "queued",
+    lastSignalAuthMethod: "hmac",
+    lastSignalAgeMs: 60_000,
+    lastSignalReceivedAt: "2026-12-14T16:00:00.000Z",
+    genuineHmacFills: 0,
+    fills: 0,
+    monitorRunning: true,
+    monitorTicks: 2,
+    monitorStale: false,
+    live: { enabled: false, hardBlock: true, brokerageConfigured: false },
+    worker: {
+      urlHost: "aura-capital-webhook.813786b.workers.dev",
+      getStatus: 405,
+      postStatus: 403,
+      get405: true,
+      unauthorizedPost403: true,
+      probed: true,
+      detail: "GET 405 · POST 403",
+    },
+    market: { label: "unknown", status: "unknown", blockReason: "stooq_javascript_challenge" },
+    intelligencePresent: true,
+  });
+  const postById = Object.fromEntries(postFix.indicators.map((i) => [i.id, i]));
+  assert(postById.hmac_ingest.tone === "verified", "post-correction fresh HMAC is current ingest green");
+  assert(postById.tv_post_correction_delivery.tone === "verified", "post-correction HMAC delivery green");
+  assert(postById.paper_execution.tone === "pending", "post-correction without fills is not execution green");
+  assert(postById.dashboard_ready.tone === "verified", "dashboard ready with 0 fills");
+  assert(postFix.dashboardReady === true && postFix.paperPerformanceCert === "withheld", "dashboard ready split from paper cert");
 }
 assert(snap.segregation.ledgerNamespace === CAPITAL_LEDGER_NAMESPACE, "paper namespace");
 assert(snap.segregation.fundClass === CAPITAL_FUND_CLASS, "founder paper fund class");
@@ -1027,6 +1072,7 @@ const {
   evaluateLossLimits,
   suggestedPositionSize,
   parseStooqCsv,
+  stooqBlockReason,
   observedMarketStats,
   capitalNotifyKindEnabled,
   setCapitalMarketFetchForTests,
@@ -1071,6 +1117,8 @@ assert(evaluateLossLimits({ equity: 80000, startingCash: 100000, maxLossPct: 15,
 assert(evaluateLossLimits({ equity: 70000, startingCash: 100000, maxLossPct: 50, preservationCash: 75000 }).breach === "preservation", "preservation cash halt");
 assert(suggestedPositionSize({ cash: 100000, price: 500, maxQty: 100, maxNotional: 50000, riskPerTradePct: 1 }).qty === 2, "risk size 1% of 100k at 500 is 2");
 const csvBars = parseStooqCsv("Date,Open,High,Low,Close,Volume\n2026-01-01,100,101,99,100,10\n2026-01-02,100,102,99,101,12\n");
+assert(stooqBlockReason("<!DOCTYPE html><html>verify your browser", "text/html", 200) === "stooq_javascript_challenge", "Stooq JS challenge is fail-closed unknown");
+assert(stooqBlockReason("Date,Open,High,Low,Close,Volume\n2026-01-01,1,1,1,1,1\n", "text/csv", 200) == null, "valid Stooq CSV is not blocked");
 assert(csvBars.length === 2 && observedMarketStats(csvBars).label === "observed", "stooq csv observed");
 assert(observedMarketStats([]).status === "insufficient_data", "empty bars unknown");
 

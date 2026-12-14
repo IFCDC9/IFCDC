@@ -187,7 +187,12 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                     label={`REAL-MONEY BROKERAGE · ${data.operationalConnectivity.lanes.realMoneyBrokerage.tone}`}
                     variant={toneVariant(data.operationalConnectivity.lanes.realMoneyBrokerage.tone)}
                   />
-                  <StatusBadge label="Auto-Deploy OFF" variant="muted" />
+                  <StatusBadge
+                    label={`DASHBOARD READY · ${data.operationalConnectivity.dashboardReady ? "yes (not paper cert)" : "pending"}`}
+                    variant={data.operationalConnectivity.dashboardReady ? "success" : "warning"}
+                  />
+                  <StatusBadge label="PAPER PERF CERT · withheld" variant="warning" />
+                  <StatusBadge label="Auto-Deploy Unknown (not verified)" variant="muted" />
                   <StatusBadge label="Merge OFF" variant="muted" />
                 </div>
                 <p style={{ fontSize: "0.8rem", color: "var(--hq-text-muted)", marginBottom: "0.75rem" }}>
