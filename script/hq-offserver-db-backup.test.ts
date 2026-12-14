@@ -872,8 +872,12 @@ test("decrypt never overwrites getDbPath and tests never restoreFromBackup again
     service.indexOf("export function storedEvidenceFromKnownRecord"),
   );
   assert.match(service, /export function snapshotSqliteConsistent/);
-  assert.match(restoreFn, /snapshotSqliteConsistent/);
+  assert.match(restoreFn, /isLiveHqDatabasePath/);
+  assert.match(restoreFn, /Restore refused: live Headquarters database is online/);
   assert.equal(restoreFn.includes("copyFileSync"), false);
+  assert.equal(restoreFn.includes("unlinkSqliteWalSidecars"), false);
+  assert.equal(restoreFn.includes("renameSync"), false);
+  assert.equal(restoreFn.includes("success: true"), false);
 });
 
 test("wrong production key fingerprint rejects before any upload", async () => {

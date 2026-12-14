@@ -249,16 +249,27 @@ export function snapshotSqliteConsistent(sourcePath: string, destPath: string): 
   } finally {
     db.close();
   }
+  const check = new Database(dest, { fileMustExist: true });
+  try {
+    const integrity = String(check.pragma("integrity_check", { simple: true }));
+    if (integrity !== "ok") {
+      throw new Error("snapshot_integrity_check_failed");
+    }
+  } catch (err) {
+    try {
+      fs.unlinkSync(dest);
+    } catch {
+      /* rollback failed snapshot */
+    }
+    throw err;
+  } finally {
+    check.close();
+  }
 }
 
-function unlinkSqliteWalSidecars(dbPath: string): void {
-  for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
-    try {
-      if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
-    } catch {
-      /* sidecars may be absent */
-    }
-  }
+/** Live HQ sqlite currently opened by this process. In-process restore is refuse-closed. */
+export function isLiveHqDatabasePath(target: string): boolean {
+  return path.resolve(target) === path.resolve(getDbPath());
 }
 
 function assertBackupHeader(header: Buffer): void {
@@ -1440,41 +1451,19 @@ export async function listRestorePoints(limit = 20) {
   return rows;
 }
 
-export async function restoreFromBackup(snapshotId: string, actorEmail?: string): Promise<{ success: boolean; message: string }> {
-  await ensureBackupTables();
-  const db = await getDb();
-  const snap = await db.get<{ file_path: string; filename: string }>(
-    "SELECT file_path, filename FROM hq_backup_snapshots WHERE id = ?", snapshotId
-  );
-  if (!snap || !fs.existsSync(snap.file_path)) {
-    return { success: false, message: "Restore point not found" };
-  }
-
+export async function restoreFromBackup(_snapshotId: string, _actorEmail?: string): Promise<{ success: boolean; message: string }> {
   const dest = getDbPath();
-  const preRestore = await createDatabaseBackup(actorEmail ?? "pre-restore");
-  const incoming = `${dest}.vacuum-restore-${crypto.randomUUID()}`;
-  try {
-    snapshotSqliteConsistent(snap.file_path, incoming);
-    unlinkSqliteWalSidecars(dest);
-    fs.renameSync(incoming, dest);
-  } finally {
-    try {
-      if (fs.existsSync(incoming)) fs.unlinkSync(incoming);
-    } catch {
-      /* temp snapshot */
-    }
+  if (isLiveHqDatabasePath(dest)) {
+    return {
+      success: false,
+      message:
+        "Restore refused: live Headquarters database is online. Isolated offline restore is required. WAL/SHM were not deleted. The live file was not replaced.",
+    };
   }
-
-  const { logHqAudit } = await import("./hqAuditLog");
-  await logHqAudit({
-    action: "database_restore",
-    entityType: "backup",
-    entityId: snapshotId,
-    detail: `Restored from ${snap.filename}; pre-restore backup: ${preRestore.id}`,
-    actorEmail,
-  });
-
-  return { success: true, message: `Restored from ${snap.filename}` };
+  return {
+    success: false,
+    message: "Restore refused: no safe in-process restore path while Headquarters handles may be open.",
+  };
 }
 
 export function storedEvidenceFromKnownRecord(

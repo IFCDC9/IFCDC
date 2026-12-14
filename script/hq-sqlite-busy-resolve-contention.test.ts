@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +36,10 @@ test("HQ and Resolve connections enable WAL instead of raising busy_timeout", ()
     backupSource.indexOf("export function storedEvidenceFromKnownRecord"),
   );
   assert.equal(restoreFn.includes("copyFileSync"), false);
+  assert.match(restoreFn, /isLiveHqDatabasePath/);
+  assert.equal(restoreFn.includes("unlinkSqliteWalSidecars"), false);
+  assert.equal(restoreFn.includes("renameSync"), false);
+  assert.equal(restoreFn.includes("success: true"), false);
   assert.match(hqRoutes, /res.status\(503\)/);
   assert.match(
     hqRoutes.slice(hqRoutes.indexOf('router.post("/aura/resolve/node/heartbeat"')),
@@ -103,10 +107,32 @@ test("overlapping Resolve heartbeats and concurrent HQ writes do not SQLITE_BUSY
   const recovered = await resolve.authenticateAuraResolveNode(req);
   assert.ok(recovered);
 
-  const { snapshotSqliteConsistent } = await import("../server/hq/hqBackupService.ts");
+  const live = path.join(dataDir, "ifcdc.db");
+  const wal = `${live}-wal`;
+  const shm = `${live}-shm`;
+  const liveBefore = readFileSync(live);
+  const walBefore = existsSync(wal) ? readFileSync(wal) : null;
+  const shmBefore = existsSync(shm) ? readFileSync(shm) : null;
+  const { snapshotSqliteConsistent, restoreFromBackup, isLiveHqDatabasePath } = await import(
+    "../server/hq/hqBackupService.ts"
+  );
+  assert.equal(isLiveHqDatabasePath(live), true);
+  const refused = await restoreFromBackup("live-open-handles");
+  assert.equal(refused.success, false);
+  assert.match(refused.message, /live Headquarters database is online/);
+  assert.deepEqual(readFileSync(live), liveBefore);
+  if (walBefore) {
+    assert.equal(existsSync(wal), true);
+    assert.deepEqual(readFileSync(wal), walBefore);
+  }
+  if (shmBefore) {
+    assert.equal(existsSync(shm), true);
+    assert.deepEqual(readFileSync(shm), shmBefore);
+  }
+
   const restoreDir = mkdtempSync(path.join(os.tmpdir(), "ifcdc-wal-restore-"));
   const dest = path.join(restoreDir, "ifcdc.db");
-  snapshotSqliteConsistent(path.join(dataDir, "ifcdc.db"), dest);
+  snapshotSqliteConsistent(live, dest);
   const { open } = await import("sqlite");
   const sqlite3 = (await import("sqlite3")).default;
   const restored = await open({ filename: dest, driver: sqlite3.Database });
