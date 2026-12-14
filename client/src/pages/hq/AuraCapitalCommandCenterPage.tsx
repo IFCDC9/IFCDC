@@ -36,6 +36,13 @@ function asText(v: unknown, fallback = "Unknown"): string {
   return fallback;
 }
 
+function toneVariant(tone: string | undefined): "success" | "warning" | "danger" | "muted" {
+  if (tone === "verified") return "success";
+  if (tone === "blocked") return "danger";
+  if (tone === "pending") return "warning";
+  return "muted";
+}
+
 const AuraCapitalCommandCenterPage: React.FC = () => {
   const qc = useQueryClient();
   const [shutdownReason, setShutdownReason] = useState("Founder emergency shutdown — paper only");
@@ -89,29 +96,44 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
   return (
     <HQLayout
       title="AURA Capital Intelligence"
-      subtitle="Trading Command Center — simulated paper engine only. Live brokerage DISABLED. Segregated from nonprofit funds."
+      subtitle="Trading Command Center — real-time operational connectivity. Live market data ≠ paper execution ≠ real-money brokerage. Live brokerage HARD-BLOCKED."
       auraModule="aura"
       auraActions={["ask", "explain"]}
     >
       <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem", alignItems: "center" }}>
-        <StatusBadge label="LIVE TRADING OFF" variant="danger" />
-        <StatusBadge label="PAPER ONLY" variant="gold" pulse />
-        <StatusBadge label="LONG-ONLY PILOT" variant="muted" />
+        <StatusBadge label="LIVE BROKERAGE HARD-BLOCK" variant="danger" />
         <StatusBadge
-          label={data?.moduleEnabled ? "MODULE ON" : "AURA_CAPITAL_ENABLED=false"}
+          label={data?.liveTrading.hardBlock ? "HARD-BLOCK VERIFIED" : "HARD-BLOCK UNKNOWN"}
+          variant={data?.liveTrading.hardBlock ? "success" : "warning"}
+        />
+        <StatusBadge
+          label={data?.moduleEnabled ? "MODULE FLAG ON" : "MODULE FLAG OFF"}
           variant={data?.moduleEnabled ? "success" : "warning"}
         />
         <StatusBadge
-          label={data?.paperTrading.emergencyShutdown ? "EMERGENCY SHUTDOWN" : "PAPER ENGINE"}
-          variant={data?.paperTrading.emergencyShutdown ? "danger" : "success"}
+          label={data?.paperTrading.enabled ? "PAPER FLAG ON" : "PAPER FLAG OFF"}
+          variant={data?.paperTrading.enabled ? "success" : "warning"}
+        />
+        <StatusBadge
+          label={
+            Number(data?.analytics.fills ?? 0) > 0 && !String(data?.monitor.lastSignalStatus || "").startsWith("rejected_")
+              ? "PAPER FILLS OBSERVED"
+              : "PAPER EXECUTION PENDING"
+          }
+          variant={
+            Number(data?.analytics.fills ?? 0) > 0 && !String(data?.monitor.lastSignalStatus || "").startsWith("rejected_")
+              ? "success"
+              : "warning"
+          }
+        />
+        <StatusBadge
+          label={data?.paperTrading.emergencyShutdown ? "EMERGENCY SHUTDOWN" : "LONG-ONLY PILOT"}
+          variant={data?.paperTrading.emergencyShutdown ? "danger" : "muted"}
         />
         <StatusBadge
           label={data?.segregation.ledgerNamespace || "AURA_CAPITAL_PAPER"}
           variant="muted"
         />
-        <span style={{ color: "var(--hq-text-muted)", fontSize: "0.78rem" }}>
-          Founder / KeeKee isolated development — not production-ready
-        </span>
       </div>
 
       <HqQueryBoundary query={center} hasRenderableData={Boolean(data)} loadingMessage="Loading Trading Command Center…">
@@ -148,13 +170,58 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
               <KpiCard
                 label="Monitor"
                 value={data.monitor.running ? "IN-PROCESS" : "IDLE"}
-                meta={data.monitor.architecture}
+                meta={`${data.monitor.ticks ?? 0} ticks · ${data.monitor.stale ? "last signal stale" : "signal fresh"} · ${data.monitor.architecture}`}
                 icon={Shield}
-                variant={data.monitor.stale ? "warning" : "success"}
+                variant={data.monitor.running ? "success" : "warning"}
               />
             </div>
 
-            <div className="hq-grid-2 hq-fade-in" style={{ marginBottom: "1.25rem" }}>
+            {data.operationalConnectivity ? (
+              <HqPanel
+                title="Operational connectivity (real-time)"
+                subtitle="Green only when this HQ process has verified the fact. Pending is not green. Live market data, paper trading, and real-money brokerage are separate lanes."
+                className="hq-fade-in"
+              >
+                <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
+                  <StatusBadge
+                    label={`LIVE MARKET · ${data.operationalConnectivity.lanes.liveMarketConnectivity.tone}`}
+                    variant={toneVariant(data.operationalConnectivity.lanes.liveMarketConnectivity.tone)}
+                  />
+                  <StatusBadge
+                    label={`PAPER TRADING · ${data.operationalConnectivity.lanes.activePaperTrading.tone}`}
+                    variant={toneVariant(data.operationalConnectivity.lanes.activePaperTrading.tone)}
+                  />
+                  <StatusBadge
+                    label={`REAL-MONEY BROKERAGE · ${data.operationalConnectivity.lanes.realMoneyBrokerage.tone}`}
+                    variant={toneVariant(data.operationalConnectivity.lanes.realMoneyBrokerage.tone)}
+                  />
+                  <StatusBadge
+                    label={`DASHBOARD READY · ${data.operationalConnectivity.dashboardReady ? "yes (not paper cert)" : "pending"}`}
+                    variant={data.operationalConnectivity.dashboardReady ? "success" : "warning"}
+                  />
+                  <StatusBadge label="PAPER PERF CERT · withheld" variant="warning" />
+                  <StatusBadge label="Auto-Deploy Unknown (not verified)" variant="muted" />
+                  <StatusBadge label="Merge OFF" variant="muted" />
+                </div>
+                <p style={{ fontSize: "0.8rem", color: "var(--hq-text-muted)", marginBottom: "0.75rem" }}>
+                  {data.operationalConnectivity.lanes.liveMarketConnectivity.detail} ·{" "}
+                  {data.operationalConnectivity.lanes.activePaperTrading.detail} ·{" "}
+                  {data.operationalConnectivity.lanes.realMoneyBrokerage.detail}
+                </p>
+                <dl className="hq-dl">
+                  {data.operationalConnectivity.indicators.map((row) => (
+                    <React.Fragment key={row.id}>
+                      <dt>
+                        <StatusBadge label={row.tone} variant={toneVariant(row.tone)} /> {row.label}
+                      </dt>
+                      <dd>{row.detail}</dd>
+                    </React.Fragment>
+                  ))}
+                </dl>
+              </HqPanel>
+            ) : null}
+
+            <div className="hq-grid-2 hq-fade-in" style={{ marginBottom: "1.25rem", marginTop: "1.25rem" }}>
               <HqPanel
                 title="TradingView (Founder config)"
                 subtitle="HQ does not log into TradingView or enable live alerts."
