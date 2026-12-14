@@ -126,6 +126,7 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
           label={data?.segregation.ledgerNamespace || "AURA_CAPITAL_PAPER"}
           variant="muted"
         />
+        <StatusBadge label="LIVE READINESS · FLAGS OFF" variant="warning" />
       </div>
 
       <HqQueryBoundary query={center} hasRenderableData={Boolean(data)} loadingMessage="Loading Trading Command Center…">
@@ -212,6 +213,75 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                 </dl>
               </HqPanel>
             ) : null}
+
+            {(() => {
+              const lr = asRecord(data.liveReadiness);
+              const brokers = asRecord(lr.brokers);
+              const rows = Array.isArray(brokers.brokers) ? brokers.brokers : [];
+              const sandbox = asRecord(lr.sandbox);
+              const ledger = asRecord(lr.ledger);
+              const limits = asRecord(lr.limits);
+              const livePath = asRecord(lr.livePath);
+              const reasons = Array.isArray(livePath.reasons) ? livePath.reasons.map((r) => asText(r)) : [];
+              return (
+                <HqPanel
+                  title="Real-money trading readiness (isolated)"
+                  subtitle="Sandbox connectivity only. Production SHA stays live. LIVE_TRADING_HARD_BLOCK remains. No real orders."
+                  className="hq-fade-in"
+                >
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
+                    <StatusBadge label="LIVE PATH FAIL-CLOSED" variant="danger" />
+                    <StatusBadge
+                      label={`SANDBOX KEYS · ${asText(sandbox.reason, "unset")}`}
+                      variant={sandbox.ok ? "success" : "warning"}
+                    />
+                    <StatusBadge label={`PAPER NS · ${asText(ledger.paperNamespace, "AURA_CAPITAL_PAPER")}`} variant="muted" />
+                    <StatusBadge
+                      label={`LIVE-READINESS NS · ${asText(ledger.liveReadinessNamespace)} · unwritten`}
+                      variant="muted"
+                    />
+                  </div>
+                  <p style={{ fontSize: "0.8rem", color: "var(--hq-text-muted)", marginBottom: "0.75rem" }}>
+                    Live gate: {reasons.join(", ") || "LIVE_TRADING_HARD_BLOCK"}. Limits: max investment {asText(limits.maxInvestment)} ·
+                    max position {asText(limits.maxPositionQty)} · max daily loss {asText(limits.maxDailyLoss)} (0 = fail-closed on live path).
+                    Duplicate prevention: order_identity_key. Emergency shutdown is HQ + API (this page works on mobile web).
+                  </p>
+                  <div className="hq-table-wrap">
+                    <table className="hq-table">
+                      <thead>
+                        <tr>
+                          <th>Broker</th>
+                          <th>Sandbox</th>
+                          <th>Account</th>
+                          <th>Fees</th>
+                          <th>API</th>
+                          <th>This build</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((row) => {
+                          const b = asRecord(row);
+                          return (
+                            <tr key={asText(b.id)}>
+                              <td>{asText(b.name)}</td>
+                              <td>{asText(b.sandboxAvailability)}</td>
+                              <td>{asText(b.accountRequirements)}</td>
+                              <td>{asText(b.fees)}</td>
+                              <td>{asText(b.apiPermissions)}</td>
+                              <td>{b.compatibleThisBuild ? "sandbox client only" : "not wired"}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <p style={{ fontSize: "0.78rem", color: "var(--hq-text-muted)", marginTop: "0.75rem" }}>
+                    Founder action: Alpaca paper-only signup if you want real sandbox keys in env. Agent will not create accounts, buy
+                    subscriptions, transfer money, or call production brokerage.
+                  </p>
+                </HqPanel>
+              );
+            })()}
 
             <div className="hq-grid-2 hq-fade-in" style={{ marginBottom: "1.25rem", marginTop: "1.25rem" }}>
               <HqPanel
@@ -328,6 +398,8 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
               const delivery = asRecord(auto.tvSignalDelivery);
               const market = asRecord(intel.market);
               const ai = asRecord(intel.aiCommentary);
+              const buffett = asRecord(intel.buffettLiteracy);
+              const buffettQuotes = Array.isArray(buffett.quotes) ? buffett.quotes : [];
               const risk = asRecord(intel.risk);
               const perf = asRecord(intel.performance);
               const oos = asRecord(perf.outOfSample);
@@ -357,9 +429,9 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                         <dd>{asText(auto.lastRejectedRationale)}</dd>
                       </dl>
                     </HqPanel>
-                    <HqPanel title="Market intelligence" subtitle="Observed public data vs AI — never invented as live quotes">
+                    <HqPanel title="Market intelligence" subtitle="Observed facts vs Buffett-sourced verified quotes vs AI — never invented as live quotes">
                       <p style={{ fontSize: "0.8rem", color: "var(--hq-gold)" }}>
-                        Observed label: {asText(market.label)} · status {asText(market.status)} · source {asText(market.source)}
+                        Dashboard: {asText(market.dashboardLabel, "Unknown")} · label {asText(market.label)} · status {asText(market.status)} · source {asText(market.source)}
                       </p>
                       <dl className="hq-dl">
                         <dt>SPY last close (observed)</dt>
@@ -371,6 +443,19 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                         </dd>
                         <dt>Econ calendar</dt>
                         <dd>Unknown — no public econ feed wired</dd>
+                        <dt>Buffett (cited public)</dt>
+                        <dd>
+                          {buffettQuotes.length === 0
+                            ? "none"
+                            : buffettQuotes.slice(0, 2).map((q) => {
+                                const quote = asRecord(q);
+                                return (
+                                  <span key={asText(quote.url)} style={{ display: "block", marginBottom: "0.35rem" }}>
+                                    “{asText(quote.text)}” — {asText(quote.attribution)}, {asText(quote.citation)} ({asText(quote.label)})
+                                  </span>
+                                );
+                              })}
+                        </dd>
                         <dt>AI commentary ({asText(ai.label)})</dt>
                         <dd>{asText(ai.text)}</dd>
                       </dl>

@@ -434,6 +434,7 @@ export interface AuraCapitalCommandCenter {
     fundClass: string;
   };
   intelligence?: Record<string, unknown>;
+  liveReadiness?: Record<string, unknown>;
   operationalConnectivity?: {
     generatedAt: string;
     gitSha: string | null;
@@ -1481,6 +1482,10 @@ export const hqApi = {
   auraCapitalAudit: (limit = 50) =>
     hqFetch<{ audit: AuraCapitalAuditRow[]; liveTrading: { enabled: boolean } }>(
       `/aura/capital/audit?limit=${limit}`,
+    ),
+  auraCapitalLiveReadiness: () =>
+    hqFetch<{ liveReadiness: Record<string, unknown> | null; liveTrading: { enabled: boolean; hardBlock: boolean } }>(
+      "/aura/capital/live-readiness",
     ),
   auraCapitalEmergencyShutdown: (reason: string) =>
     hqFetch<{ ok: boolean; emergencyShutdown: boolean; liveTrading: { enabled: boolean } }>(

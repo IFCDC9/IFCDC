@@ -38,6 +38,7 @@
 | In-process monitor (not a new microservice) | PASS |
 | Architecture freeze | PASS — HQ-only files |
 | Merge / deploy / autoDeploy / live flags | **NOT authorized** |
+| Live-readiness isolated (2026-12-14) | PASS — sandbox client fail-closed without env keys; production broker base refused; live path throws; `LIVE_TRADING_HARD_BLOCK` retained; live-readiness ledger unwritten |
 | Rejected signals excluded from valuation | PASS — lastPrice ignores `rejected_*` / `blocked_shutdown` |
 | Isolated capital sqlite backup/restore | PASS — complete validated paper + shutdown recovery set from `IFCDC_DATA_DIR` (Render disk compatible); atomic no-overwrite; refuses paper-only/partial restore; incomplete dest is not operational (no init/trade); latch survives incomplete restore; refuses `ifcdc.db`, production dests, existing dest files, symlink aliases, AT-30 v2 HQ paths; never PUT to AT-30 R2 (`CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` frozen false); restored paper opened for integrity_check + P&amp;L; restored latch identity + flag |
 | Fail-closed incomplete recovery (no marker) | PASS — paper-only or shutdown-only without a recovery marker is not first-run; boot/webhook/queued execution/monitor return **503** `incomplete_recovery_set`; missing shutdown sqlite is not silently recreated; first-run initializes and validates both sqlite files before accepting signals; interrupted first-run stays blocked |

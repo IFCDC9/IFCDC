@@ -5,7 +5,7 @@
  *
  *   ./node_modules/.bin/tsx script/aura-capital-intelligence-test.mjs
  */
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1186,6 +1186,196 @@ setCapitalWorkerProbeForTests(null);
 process.env.AURA_CAPITAL_SKIP_WORKER_PROBE = "1";
 setCapitalMarketFetchForTests(null);
 setCapitalAuraChatForTests(null);
+
+const {
+  REGULATED_BROKER_TABLE,
+  readSandboxBrokerCredentials,
+  probeBrokerSandbox,
+  executeLiveBrokerOrder,
+  isForbiddenLiveBrokerBase,
+  ALPACA_LIVE_API_BASE,
+} = await import("../server/hq/auraCapitalBrokerage.ts");
+const {
+  evaluateLiveExecutionGate,
+  executeLivePathOrThrow,
+  applyPaperFillSimulation,
+  setPaperFillSimulationForTests,
+  setSandboxFetchForTests,
+  founderInvestmentLimits,
+  evaluateDailyLossLimit,
+  evaluateMaxInvestment,
+  marketDataIsStale,
+  getLiveReadinessSnapshot,
+  CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE,
+} = await import("../server/hq/auraCapitalLiveReadiness.ts");
+const { formatDailyPaperReport, buildDailyPaperReport, BUFFETT_SOURCED_VERIFIED_QUOTES } = await import(
+  "../server/hq/auraCapitalPaperIntelligence.ts"
+);
+
+assert(REGULATED_BROKER_TABLE.some((b) => b.id === "alpaca" && b.sandboxAvailability === "official_paper_api"), "Alpaca official paper API listed");
+assert(REGULATED_BROKER_TABLE.every((b) => b.productionOrdersAllowedInThisBuild === false), "no broker allows production orders in this build");
+assert(REGULATED_BROKER_TABLE.find((b) => b.id === "schwab")?.sandboxAvailability === "platform_only_no_order_api", "Schwab paperMoney is not an order API");
+assert(isForbiddenLiveBrokerBase(ALPACA_LIVE_API_BASE) === true, "Alpaca live API base is forbidden");
+assert(readSandboxBrokerCredentials().reason === "sandbox_credentials_unset", "sandbox keys unset fail-closed");
+const unsetProbe = await probeBrokerSandbox();
+assert(unsetProbe.ok === false && unsetProbe.calledNetwork === false && unsetProbe.productionCalled === false, "no sandbox keys → no network, no production");
+setSandboxFetchForTests(async (url) => {
+  assert(!isForbiddenLiveBrokerBase(url), "mock sandbox fetch must not target live Alpaca");
+  return { ok: true, status: 200, json: { status: "ACTIVE" } };
+});
+process.env.AURA_CAPITAL_BROKER_SANDBOX_KEY = "paper-key";
+process.env.AURA_CAPITAL_BROKER_SANDBOX_SECRET = "paper-secret";
+const mocked = await probeBrokerSandbox({
+  fetchImpl: async (url) => {
+    assert(String(url).startsWith("https://paper-api.alpaca.markets"), `sandbox URL ${url}`);
+    return { ok: true, status: 200, json: { status: "ACTIVE" } };
+  },
+});
+assert(mocked.ok && mocked.calledNetwork && mocked.accountStatus === "ACTIVE", "injected sandbox fetch can probe paper account");
+delete process.env.AURA_CAPITAL_BROKER_SANDBOX_KEY;
+delete process.env.AURA_CAPITAL_BROKER_SANDBOX_SECRET;
+setSandboxFetchForTests(null);
+process.env.APCA_API_BASE_URL = ALPACA_LIVE_API_BASE;
+process.env.APCA_API_KEY_ID = "live-looking";
+process.env.APCA_API_SECRET_KEY = "live-looking-secret";
+assert(readSandboxBrokerCredentials().reason === "production_broker_base_refused", "production Alpaca base refused even with keys");
+delete process.env.APCA_API_BASE_URL;
+delete process.env.APCA_API_KEY_ID;
+delete process.env.APCA_API_SECRET_KEY;
+
+let liveThrew = false;
+try {
+  executeLiveBrokerOrder({ symbol: "SPY", qty: 1 });
+} catch (e) {
+  liveThrew = String(e?.message || e) === "live_brokerage_hard_blocked";
+}
+assert(liveThrew, "LIVE brokerage execute throws hard-block");
+let livePathThrew = false;
+try {
+  executeLivePathOrThrow();
+} catch (e) {
+  livePathThrew = String(e?.message || e) === "live_brokerage_hard_blocked";
+}
+assert(livePathThrew, "LIVE readiness path throws hard-block");
+const gate = evaluateLiveExecutionGate({
+  marketStatus: "ok",
+  marketLastBarDate: "2026-12-13",
+  marketProbedAt: new Date().toISOString(),
+  connectivityOk: true,
+  dailyRealizedPnl: 0,
+  deployedNotional: 0,
+});
+assert(gate.allowed === false && gate.hardBlock === true && gate.reasons.includes("LIVE_TRADING_HARD_BLOCK"), "live gate never allows");
+assert(evaluateDailyLossLimit({ dailyRealizedPnl: 0, maxDailyLoss: 0 }).reason === "daily_loss_limit_fail_closed", "live daily loss default 0 fail-closed");
+assert(evaluateMaxInvestment({ deployedNotional: 1, maxInvestment: 0 }).reason === "max_investment_fail_closed", "live max investment default 0 fail-closed");
+assert(marketDataIsStale({ lastBarDate: null, probedAt: null, status: "unknown" }) === true, "unknown market is stale/fail-closed");
+assert(founderInvestmentLimits().livePathFailClosed === true, "live path limits fail-closed");
+
+process.env.AURA_CAPITAL_MAX_DAILY_TRADES = "100";
+process.env.AURA_CAPITAL_MAX_POSITION_QTY = "20";
+process.env.AURA_CAPITAL_WEBHOOK_RATE_LIMIT = "500";
+assert(applyPaperFillSimulation(2).filled === true, "default paper sim is full");
+setPaperFillSimulationForTests("reject");
+assert(applyPaperFillSimulation(2).filled === false && applyPaperFillSimulation(2).reason === "simulated_reject", "paper sim reject");
+await closeTestDbs();
+const fillSimDir = path.join(tmp, "fill-sim");
+fs.mkdirSync(fillSimDir, { recursive: true });
+copySqliteWithSidecars(completePaper, path.join(fillSimDir, CAPITAL_DB_FILENAME));
+copySqliteWithSidecars(completeShutdown, path.join(fillSimDir, CAPITAL_SHUTDOWN_FILENAME));
+process.env.IFCDC_DATA_DIR = fillSimDir;
+await recoverCapitalEngineOnBoot();
+await setEmergencyShutdown({ shutdown: false, reason: "resume isolated fill-sim fixture" });
+const simReject = await executePaperOrder(
+  {
+    strategy: CAPITAL_STRATEGY,
+    ticker: CAPITAL_SYMBOL,
+    exchange: "NYSE",
+    interval: CAPITAL_TIMEFRAME,
+    action: "buy",
+    qty: 1,
+    price: 430,
+    priceSource: "order_price",
+    timeIso: new Date().toISOString(),
+    orderId: "sim-reject-1",
+    deliveryKey: "sim-reject-1",
+    orderIdentityKey: "sim-reject-1",
+    dedupeKey: "sim-reject-1",
+  },
+  randomUUID(),
+);
+assert(simReject.filled === false && simReject.reason === "simulated_reject", `paper simulated reject (${simReject.reason})`);
+setPaperFillSimulationForTests("partial");
+const simPartial = await executePaperOrder(
+  {
+    strategy: CAPITAL_STRATEGY,
+    ticker: CAPITAL_SYMBOL,
+    exchange: "NYSE",
+    interval: CAPITAL_TIMEFRAME,
+    action: "buy",
+    qty: 2,
+    price: 431,
+    priceSource: "order_price",
+    timeIso: new Date().toISOString(),
+    orderId: "sim-partial-1",
+    deliveryKey: "sim-partial-1",
+    orderIdentityKey: "sim-partial-1",
+    dedupeKey: "sim-partial-1",
+  },
+  randomUUID(),
+);
+assert(
+  simPartial.filled === true && simPartial.reason === "paper_partial_fill" && simPartial.executedQty === 1,
+  `paper partial fill executedQty=${simPartial.executedQty} reason=${simPartial.reason}`,
+);
+setPaperFillSimulationForTests(null);
+process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+await closeTestDbs();
+
+const emptyDaily = formatDailyPaperReport({
+  asOf: "2026-12-14T00:00:00.000Z",
+  audience: "founder_only",
+  mode: "paper",
+  liveTrading: "disabled",
+  mixesNonprofitFunds: false,
+  capital: { startingCapital: 100000, currentPortfolioValue: 100000, availableCash: 100000, openPositionQty: 0, openPositionNotional: 0 },
+  pnl: {
+    daily: 0,
+    cumulative: 0,
+    realized: 0,
+    unrealized: null,
+    fills: 0,
+    dailyStatus: "insufficient_data",
+    cumulativeStatus: "insufficient_data",
+    trackRecordStatus: "insufficient_data",
+  },
+  signals: { accepted: 0, rejected: 0, total: 0, hmac: 0 },
+  risk: {
+    exposureQty: 0,
+    exposureNotional: 0,
+    preservationStatus: "intact",
+    maxDrawdownPctObserved: null,
+    maxDrawdownStatus: "insufficient_data",
+  },
+  connectivity: { marketData: { status: "unknown", label: "unknown", note: "unknown this cycle" } },
+});
+assert(emptyDaily.includes("$0.00") && emptyDaily.includes("insufficient data — 0 paper fills"), "daily report $0 insufficient_data with no fills");
+const builtDaily = await buildDailyPaperReport({ includeMarket: false });
+assert(builtDaily.liveTrading === "disabled" && builtDaily.mixesNonprofitFunds === false, "built daily report live disabled, personal ledger");
+assert(BUFFETT_SOURCED_VERIFIED_QUOTES.every((q) => q.label === "buffett_sourced_verified" && q.url.includes("berkshirehathaway.com")), "Buffett quotes cited public Berkshire letters");
+assert(stooqBlockReason("<html>Just a moment", "text/html", 200) === "stooq_javascript_challenge", "Just a moment JS challenge fail-closed");
+
+const snapLr = await getCommandCenterSnapshot("https://ifcdc.org");
+assert(snapLr.liveTrading.enabled === false && snapLr.liveTrading.hardBlock === true, "command center live still disabled after readiness");
+assert(LIVE_TRADING_HARD_BLOCK === true, "LIVE_TRADING_HARD_BLOCK not removed");
+assert(snapLr.liveReadiness.liveEnabled === false && snapLr.liveReadiness.liveHardBlock === true, "liveReadiness flags off");
+assert(snapLr.liveReadiness.livePath.allowed === false, "live path not allowed");
+assert(snapLr.segregation.liveReadinessNamespace === CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE, "live-readiness namespace distinct");
+assert(snapLr.segregation.liveReadinessLedgerWritten === false, "live-readiness ledger unwritten");
+assert(snapLr.intelligence.buffettLiteracy.label === "buffett_sourced_verified", "Buffett lane labeled");
+assert(snapLr.intelligence.market.dashboardLabel === "Observed" || snapLr.intelligence.market.dashboardLabel === "Unknown", "market dashboard Observed or Unknown");
+const lr = await getLiveReadinessSnapshot({ market: { status: "unknown" }, connectivityOk: false });
+assert(lr.sandbox.calledNetwork === false, "readiness snapshot does not hit production brokerage");
+assert(lr.notify.via === "@ifcdc/notifications" && lr.notify.liveFlagsOff === true, "live-readiness notify path flags off");
 
 const crashDir = path.join(tmp, "crash-data");
 fs.mkdirSync(crashDir, { recursive: true });

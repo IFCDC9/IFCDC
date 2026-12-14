@@ -111,6 +111,15 @@ router.get("/aura/capital/audit", hqAuthRequired, requireHQModule("executive"), 
   res.json({ audit: await listCapitalAudit(limit), liveTrading: { enabled: false } });
 });
 
+router.get("/aura/capital/live-readiness", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
+  if (!requireFounder(req, res)) return;
+  const snap = await getCommandCenterSnapshot();
+  res.json({
+    liveReadiness: (snap as { liveReadiness?: unknown }).liveReadiness || null,
+    liveTrading: { enabled: false, hardBlock: true },
+  });
+});
+
 router.post("/aura/capital/emergency-shutdown", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
   if (!requireFounder(req, res)) return;
   if (!isCapitalModuleEnabled()) {

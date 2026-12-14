@@ -24,6 +24,12 @@ import { getDb } from "../db";
 import { logHqAudit } from "./hqAuditLog";
 import { getFounderEmail } from "./auraFounderTrustEngine";
 import { sendHqNotification } from "../lib/notifications";
+import {
+  applyPaperFillSimulation,
+  getLiveReadinessSnapshot,
+  CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE,
+  CAPITAL_LIVE_READINESS_FUND_CLASS,
+} from "./auraCapitalLiveReadiness";
 
 export const CAPITAL_MODULE = "aura_capital_intelligence";
 export const CAPITAL_STRATEGY = "IFCDC Capital Engine V5 Breakout Trend";
@@ -2273,6 +2279,17 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
   const maxQty = envInt("AURA_CAPITAL_MAX_POSITION_QTY", 100);
   const maxNotional = envInt("AURA_CAPITAL_MAX_NOTIONAL", 50_000);
   const maxDaily = envInt("AURA_CAPITAL_MAX_DAILY_TRADES", 10);
+  const fillSim = applyPaperFillSimulation(signal.qty);
+  if (!fillSim.filled) {
+    const db = await getCapitalDb();
+    await db.run(
+      `UPDATE aura_capital_signals SET status = ?, error = ? WHERE id = ?`,
+      `${CAPITAL_TERMINAL_REJECT_PREFIX}${fillSim.reason}`,
+      fillSim.reason,
+      signalId,
+    );
+    return { filled: false, reason: fillSim.reason };
+  }
   const adj = applyPaperFillAdjustments(signal.action === "close" ? "sell" : signal.action, signal.price);
 
   try {
@@ -2314,7 +2331,7 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
       let notional = 0;
 
       if (signal.action === "buy") {
-        executedQty = signal.qty;
+        executedQty = fillSim.executedQty;
         notional = executedQty * adj.fillPrice;
         txCost = adj.cost * executedQty;
         if (notional > maxNotional) return { filled: false as const, reason: "notional_limit" };
@@ -2329,7 +2346,7 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
         note = `BUY ${executedQty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} (order ${signal.price}, ${signal.priceSource}; entry cost ${txCost}) ns=${CAPITAL_LEDGER_NAMESPACE}`;
       } else {
         if (qty <= 0) return { filled: false as const, reason: "would_open_short" };
-        executedQty = Math.min(signal.qty, qty);
+        executedQty = Math.min(fillSim.executedQty, qty);
         if (executedQty <= 0) return { filled: false as const, reason: "would_open_short" };
         notional = executedQty * adj.fillPrice;
         txCost = adj.cost * executedQty;
@@ -2425,7 +2442,7 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
       await abortIfShutdown();
       return {
         filled: true as const,
-        reason: "paper_fill",
+        reason: fillSim.reason === "paper_partial_fill" ? "paper_partial_fill" : "paper_fill",
         orderId,
         fillPrice: adj.fillPrice,
         executedQty,
@@ -3610,6 +3627,9 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     segregation: {
       ledgerNamespace: CAPITAL_LEDGER_NAMESPACE,
       fundClass: CAPITAL_FUND_CLASS,
+      liveReadinessNamespace: CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE,
+      liveReadinessFundClass: CAPITAL_LIVE_READINESS_FUND_CLASS,
+      liveReadinessLedgerWritten: false,
       mixesNonprofitFunds: false,
       neverMixGrantsOperatingDonations: true,
       neverMixPayroll: true,
@@ -3690,7 +3710,19 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
   });
   snapshot.deployment.dashboardReady = Boolean(snapshot.operationalConnectivity.dashboardReady);
   snapshot.deployment.paperPerformanceCert = snapshot.operationalConnectivity.paperPerformanceCert;
-  return snapshot;
+  const liveReadiness = await getLiveReadinessSnapshot({
+    market: intel?.market
+      ? {
+          status: String(intel.market.status || "unknown"),
+          label: intel.market.label,
+          lastBarDate: intel.market.lastBarDate ?? null,
+          probedAt: intel.market.probedAt ?? null,
+        }
+      : { status: "unknown" },
+    connectivityOk: Boolean(worker.get405 && worker.unauthorizedPost403),
+    emergencyShutdown,
+  });
+  return { ...snapshot, liveReadiness };
 }
 
 let monitorTimer: ReturnType<typeof setInterval> | null = null;

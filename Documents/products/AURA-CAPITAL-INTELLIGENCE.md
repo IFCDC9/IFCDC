@@ -188,7 +188,7 @@ Personal P&amp;L, positions, and capital alerts are **Founder-only** (email to F
 - Black-and-gold IFCDC HQ layout
 - KPIs (including realized P&amp;L / Sharpe), webhook proposal, risk/shutdown, paper ledger, audit
 - Operational connectivity panel: green only for verified facts (HQ health, Worker GET 405, HMAC ingest, module+paper flags, monitor running, live hard-block). Paper execution, TV-accepted signals, live brokerage, and paper cert stay pending/blocked until independently verified. Live market data, active paper trading, and real-money brokerage are separate lanes.
-- Same page panels: autonomous paper performance, observed vs AI market intelligence, risk/preservation, SPY B&amp;H analytics, isolated research (no second dashboard). Intelligence data-source labels are `observed` / `ai_generated` / `unknown`; short history is `insufficient_data`.
+- Same page panels: autonomous paper performance, observed vs AI market intelligence, Buffett-sourced verified quotes (Berkshire letters, cited), risk/preservation, SPY B&amp;H analytics, isolated research (no second dashboard). Intelligence data-source labels are `observed` / `ai_generated` / `buffett_sourced_verified` / `unknown`; short history is `insufficient_data`. Stooq JS challenges stay **Unknown**. Isolated **live-readiness** panel (sandbox brokers, fail-closed live path) does not enable live trading. See `AURA-CAPITAL-LIVE-READINESS.md`.
 
 ---
 
