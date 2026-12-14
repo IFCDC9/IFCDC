@@ -9,6 +9,25 @@ export const ALPACA_PAPER_API_BASE = "https://paper-api.alpaca.markets";
 export const ALPACA_LIVE_API_BASE = "https://api.alpaca.markets";
 export const ALPACA_DATA_API_BASE = "https://data.alpaca.markets";
 export const ALPACA_PAPER_IEX_FEED = "iex";
+
+/** Founder-verified external paper snapshot (2026-12-14). Not this-agent-observed. Not a current-process green. */
+export const FOUNDER_VERIFIED_ALPACA_PAPER = {
+  source: "founder_verified_external",
+  thisAgentObserved: false as const,
+  recordedAt: "2026-12-14T17:13:00.000Z",
+  httpStatus: 200,
+  accountStatus: "ACTIVE",
+  cash: 100_000,
+  buyingPower: 200_000,
+  equity: 100_000,
+  positionCount: 0,
+  clockOpen: true,
+  spyOk: true,
+  spyLast: 703.03,
+  spyAgeMsApprox: 3000,
+  spyFeed: ALPACA_PAPER_IEX_FEED,
+  note: "Founder-verified isolated paper auth + IEX SPY. Do not treat as this HQ process probe.",
+} as const;
 const PAPER_BROKER_PROBE_TTL_MS = 20_000;
 const PAPER_BROKER_PROBE_TIMEOUT_MS = 4_000;
 
@@ -612,6 +631,7 @@ export async function placeAlpacaPaperOrder(opts: {
   clientOrderId: string;
   alpacaStatus: string | null;
   filledQty: number | null;
+  filledAvgPrice: number | null;
 }> {
   const creds = readSandboxBrokerCredentials();
   if (!creds.present || !creds.credentials) {
@@ -624,6 +644,7 @@ export async function placeAlpacaPaperOrder(opts: {
       clientOrderId: opts.clientOrderId,
       alpacaStatus: null,
       filledQty: null,
+      filledAvgPrice: null,
     };
   }
   const fetchImpl = opts.fetchImpl ?? injectedPaperFetch ?? sandboxNetworkFetchOrNull();
@@ -637,6 +658,7 @@ export async function placeAlpacaPaperOrder(opts: {
       clientOrderId: opts.clientOrderId,
       alpacaStatus: null,
       filledQty: null,
+      filledAvgPrice: null,
     };
   }
   const body: Record<string, unknown> = {
@@ -661,7 +683,245 @@ export async function placeAlpacaPaperOrder(opts: {
     clientOrderId: opts.clientOrderId,
     alpacaStatus,
     filledQty: numOrNull(json.filled_qty),
+    filledAvgPrice: numOrNull(json.filled_avg_price),
   };
+}
+
+export async function getAlpacaPaperOrderByClientId(opts: {
+  fetchImpl?: BrokerHttpFetch | null;
+  clientOrderId: string;
+}): Promise<{
+  ok: boolean;
+  productionCalled: false;
+  status: string | null;
+  filledQty: number | null;
+  filledAvgPrice: number | null;
+  idLast4: string | null;
+  side: string | null;
+}> {
+  const empty = {
+    ok: false,
+    productionCalled: false as const,
+    status: null,
+    filledQty: null,
+    filledAvgPrice: null,
+    idLast4: null,
+    side: null,
+  };
+  const creds = readSandboxBrokerCredentials();
+  if (!creds.present || !creds.credentials) return empty;
+  const fetchImpl = opts.fetchImpl ?? injectedPaperFetch ?? sandboxNetworkFetchOrNull();
+  if (!fetchImpl) return empty;
+  const res = await callPaper(
+    fetchImpl,
+    creds.credentials,
+    `${creds.credentials.baseUrl}/v2/orders:by_client_order_id?client_order_id=${encodeURIComponent(opts.clientOrderId)}`,
+  );
+  const json = asObj(res.json);
+  return {
+    ok: res.ok,
+    productionCalled: false,
+    status: typeof json.status === "string" ? json.status : null,
+    filledQty: numOrNull(json.filled_qty),
+    filledAvgPrice: numOrNull(json.filled_avg_price),
+    idLast4: redactId(typeof json.id === "string" ? json.id : null),
+    side: typeof json.side === "string" ? json.side : null,
+  };
+}
+
+export async function getAlpacaPaperPositionQty(opts: {
+  fetchImpl?: BrokerHttpFetch | null;
+  symbol?: string;
+}): Promise<{ qty: number; productionCalled: false }> {
+  const creds = readSandboxBrokerCredentials();
+  if (!creds.present || !creds.credentials) return { qty: 0, productionCalled: false };
+  const fetchImpl = opts.fetchImpl ?? injectedPaperFetch ?? sandboxNetworkFetchOrNull();
+  if (!fetchImpl) return { qty: 0, productionCalled: false };
+  const symbol = (opts.symbol || "SPY").toUpperCase();
+  const res = await callPaper(fetchImpl, creds.credentials, `${creds.credentials.baseUrl}/v2/positions/${encodeURIComponent(symbol)}`);
+  if (res.status === 404 || !res.ok) return { qty: 0, productionCalled: false };
+  return { qty: Math.max(0, numOrNull(asObj(res.json).qty) || 0), productionCalled: false };
+}
+
+function orderIsFilled(status: string | null, filledQty: number | null, requestedQty: number): boolean {
+  if ((filledQty || 0) >= requestedQty) return true;
+  return status === "filled";
+}
+
+export async function waitForAlpacaPaperFill(opts: {
+  fetchImpl?: BrokerHttpFetch | null;
+  clientOrderId: string;
+  requestedQty: number;
+  timeoutMs?: number;
+  pollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}): Promise<{ filled: boolean; status: string | null; filledQty: number | null; filledAvgPrice: number | null; idLast4: string | null }> {
+  const timeoutMs = opts.timeoutMs ?? 45_000;
+  const pollMs = opts.pollMs ?? 500;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const started = Date.now();
+  let last = await getAlpacaPaperOrderByClientId({ fetchImpl: opts.fetchImpl, clientOrderId: opts.clientOrderId });
+  while (Date.now() - started <= timeoutMs) {
+    if (orderIsFilled(last.status, last.filledQty, opts.requestedQty)) {
+      return {
+        filled: true,
+        status: last.status,
+        filledQty: last.filledQty,
+        filledAvgPrice: last.filledAvgPrice,
+        idLast4: last.idLast4,
+      };
+    }
+    if (last.status === "canceled" || last.status === "expired" || last.status === "rejected") {
+      return { filled: false, status: last.status, filledQty: last.filledQty, filledAvgPrice: last.filledAvgPrice, idLast4: last.idLast4 };
+    }
+    await sleep(pollMs);
+    last = await getAlpacaPaperOrderByClientId({ fetchImpl: opts.fetchImpl, clientOrderId: opts.clientOrderId });
+  }
+  return { filled: false, status: last.status, filledQty: last.filledQty, filledAvgPrice: last.filledAvgPrice, idLast4: last.idLast4 };
+}
+
+export async function runAlpacaPaperLongOnlyRoundTrip(opts?: {
+  fetchImpl?: BrokerHttpFetch | null;
+  qty?: number;
+  timeoutMs?: number;
+  pollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}): Promise<{
+  ok: boolean;
+  productionCalled: false;
+  liveTradingHardBlock: true;
+  reason: string;
+  buy: Record<string, unknown> | null;
+  sell: Record<string, unknown> | null;
+  duplicate: Record<string, unknown> | null;
+  sellBlockedShort: boolean;
+  reconAfterBuy: AlpacaPaperConnectivity | null;
+  reconAfterSell: AlpacaPaperConnectivity | null;
+  leftoverCanceled: boolean;
+}> {
+  const qty = opts?.qty ?? 1;
+  const fetchImpl = opts?.fetchImpl;
+  const clientBuy = `ifcdc-ac-cert-buy-${cryptoRandom()}`;
+  const clientSell = `ifcdc-ac-cert-sell-${cryptoRandom()}`;
+  const buy = await placeAlpacaPaperOrder({ fetchImpl, side: "buy", qty, clientOrderId: clientBuy, type: "market" });
+  const duplicate = await placeAlpacaPaperOrder({ fetchImpl, side: "buy", qty, clientOrderId: clientBuy, type: "market" });
+  if (!buy.ok) {
+    return {
+      ok: false,
+      productionCalled: false,
+      liveTradingHardBlock: true,
+      reason: buy.reason,
+      buy: redactOrder(buy, clientBuy),
+      sell: null,
+      duplicate: redactOrder(duplicate, clientBuy),
+      sellBlockedShort: false,
+      reconAfterBuy: null,
+      reconAfterSell: null,
+      leftoverCanceled: await cancelCertLeftovers(fetchImpl),
+    };
+  }
+  const buyFill = await waitForAlpacaPaperFill({
+    fetchImpl,
+    clientOrderId: clientBuy,
+    requestedQty: qty,
+    timeoutMs: opts?.timeoutMs,
+    pollMs: opts?.pollMs,
+    sleep: opts?.sleep,
+  });
+  clearPaperBrokerProbeCache();
+  const reconAfterBuy = await probeAlpacaPaperConnectivity({ fetchImpl, useCache: false });
+  if (!buyFill.filled) {
+    await cancelAlpacaPaperOrder({ fetchImpl, clientOrderId: clientBuy });
+    return {
+      ok: false,
+      productionCalled: false,
+      liveTradingHardBlock: true,
+      reason: "buy_not_filled_sell_not_submitted",
+      buy: { ...redactOrder(buy, clientBuy), fill: buyFill },
+      sell: null,
+      duplicate: redactOrder(duplicate, clientBuy),
+      sellBlockedShort: false,
+      reconAfterBuy,
+      reconAfterSell: null,
+      leftoverCanceled: await cancelCertLeftovers(fetchImpl),
+    };
+  }
+  const pos = await getAlpacaPaperPositionQty({ fetchImpl, symbol: "SPY" });
+  if (pos.qty < qty) {
+    return {
+      ok: false,
+      productionCalled: false,
+      liveTradingHardBlock: true,
+      reason: "would_open_short",
+      buy: { ...redactOrder(buy, clientBuy), fill: buyFill },
+      sell: null,
+      duplicate: redactOrder(duplicate, clientBuy),
+      sellBlockedShort: true,
+      reconAfterBuy,
+      reconAfterSell: null,
+      leftoverCanceled: await cancelCertLeftovers(fetchImpl),
+    };
+  }
+  const sellQty = Math.min(qty, pos.qty);
+  const sell = await placeAlpacaPaperOrder({ fetchImpl, side: "sell", qty: sellQty, clientOrderId: clientSell, type: "market" });
+  const sellFill = sell.ok
+    ? await waitForAlpacaPaperFill({
+        fetchImpl,
+        clientOrderId: clientSell,
+        requestedQty: sellQty,
+        timeoutMs: opts?.timeoutMs,
+        pollMs: opts?.pollMs,
+        sleep: opts?.sleep,
+      })
+    : { filled: false, status: sell.alpacaStatus, filledQty: sell.filledQty, filledAvgPrice: null, idLast4: sell.orderIdLast4 };
+  clearPaperBrokerProbeCache();
+  const reconAfterSell = await probeAlpacaPaperConnectivity({ fetchImpl, useCache: false });
+  const leftoverCanceled = await cancelCertLeftovers(fetchImpl);
+  return {
+    ok: Boolean(buyFill.filled && sell.ok && sellFill.filled && duplicate.ok === false && !LIVE_HARD_BLOCK_FALSE()),
+    productionCalled: false,
+    liveTradingHardBlock: true,
+    reason: sellFill.filled ? "paper_round_trip_filled" : "sell_not_filled",
+    buy: { ...redactOrder(buy, clientBuy), fill: buyFill },
+    sell: { ...redactOrder(sell, clientSell), fill: sellFill },
+    duplicate: redactOrder(duplicate, clientBuy),
+    sellBlockedShort: false,
+    reconAfterBuy,
+    reconAfterSell,
+    leftoverCanceled,
+  };
+}
+
+function LIVE_HARD_BLOCK_FALSE(): boolean {
+  return false;
+}
+
+function cryptoRandom(): string {
+  return Math.random().toString(16).slice(2, 10);
+}
+
+function redactOrder(order: { ok: boolean; reason: string; orderIdLast4: string | null; alpacaStatus: string | null; filledQty: number | null; filledAvgPrice?: number | null }, clientOrderId: string) {
+  return {
+    ok: order.ok,
+    reason: order.reason,
+    idLast4: order.orderIdLast4,
+    clientOrderIdSuffix: clientOrderId.slice(-8),
+    alpacaStatus: order.alpacaStatus,
+    filledQty: order.filledQty,
+    filledAvgPrice: order.filledAvgPrice ?? null,
+  };
+}
+
+async function cancelCertLeftovers(fetchImpl?: BrokerHttpFetch | null): Promise<boolean> {
+  const open = await listOpenAlpacaPaperOrders({ fetchImpl });
+  let ok = true;
+  for (const row of open.orders) {
+    if (row.clientOrderId && String(row.clientOrderId).startsWith("ifcdc-ac-cert-")) {
+      const c = await cancelAlpacaPaperOrder({ fetchImpl, clientOrderId: row.clientOrderId });
+      if (!c.ok) ok = false;
+    }
+  }
+  return ok;
 }
 
 export async function cancelAlpacaPaperOrder(opts: {

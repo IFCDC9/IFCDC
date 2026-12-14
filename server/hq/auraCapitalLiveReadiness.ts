@@ -5,6 +5,7 @@
  */
 import {
   executeLiveBrokerOrder,
+  FOUNDER_VERIFIED_ALPACA_PAPER,
   getBrokerRegistrySnapshot,
   probeAlpacaPaperConnectivity,
   probeAlpacaPaperTlsVerifyOn,
@@ -230,6 +231,7 @@ export async function getLiveReadinessSnapshot(opts?: {
     sandbox,
     paperBroker,
     paperTls,
+    founderVerifiedPaper: FOUNDER_VERIFIED_ALPACA_PAPER,
     brokers: getBrokerRegistrySnapshot(),
     notify: {
       samePathAsPaper: true,

@@ -30,6 +30,23 @@ Alpaca leaf: Let's Encrypt **YR1**, `CN=paper-api.alpaca.markets`, notBefore 202
 
 Render Auto-Deploy is **Unknown** → **STOP before any merge.**
 
+## Founder-verified external (not this-agent-observed)
+
+Recorded from Founder 2026-12-14. Source label: **`founder_verified_external`**. Command Center must **not** green these as current-process.
+
+| Field | Founder-verified |
+|-------|------------------|
+| HTTP | **200** |
+| Account | **ACTIVE** |
+| Cash | **$100,000** |
+| Buying power | **$200,000** |
+| Equity | **$100,000** |
+| Positions | **0** |
+| Clock | **open true** |
+| SPY | **$703.03** · age **~3s** · feed **IEX** (not SIP) |
+
+This agent did **not** re-measure those balances (keys unset here). Isolated fill-then-sell requires the bash command below.
+
 ## Items 1–8
 
 ### 1. Isolated authentication (private credentials)
@@ -59,12 +76,13 @@ unset AURA_CAPITAL_BROKER_SANDBOX_KEY AURA_CAPITAL_BROKER_SANDBOX_SECRET
 
 **Policy:** `https://data.alpaca.markets` IEX (`feed=iex`) with paper keys. **No Yahoo scrape. No paid SIP.**  
 **Isolated mocks:** **PASS** — SPY last `601.25`, ageMs **0**, feed `iex`.  
-**Live IEX this agent:** **FAIL / keys unset**. No Yahoo. No paid SIP.
+**Runtime provider on this branch:** Alpaca IEX first; Stooq is **not** the default fallback (JS challenge / Unknown). Stale IEX fail-closed. Injected Stooq CSV remains for unit tests only. No Yahoo. No paid SIP.  
+**Founder-verified IEX:** SPY **703.03** age ~3s. **This agent live IEX:** keys unset.
 
 ### 4. Simulated brokerage buy AND sell (not TV HMAC)
 
-HQ Command Center **never** places Alpaca orders. Isolated cert script only (`AURA_CAPITAL_ALPACA_PAPER_CERT_ORDERS=1`). Leftover `ifcdc-ac-cert-*` orders are canceled.  
-**This session:** **FAIL / not run** (keys unset). Mocks: buy accepted last-4 `…eeee`; duplicate `client_order_id` **422**.
+HQ Command Center **never** places Alpaca orders. Isolated `runAlpacaPaperLongOnlyRoundTrip`: **buy → wait fill → long qty check → sell → wait fill**. Duplicate `client_order_id` rejected. Sell without long **blocked** (`would_open_short`). Leftover `ifcdc-ac-cert-*` canceled.  
+**This agent live orders:** **not run** (keys unset). Isolated mocks: fill-then-sell **PASS**; duplicate reject **PASS**; no-short **PASS**.
 
 ### 5. Recon, duplicate, emergency shutdown, risk
 

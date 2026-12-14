@@ -243,6 +243,34 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
 
             {(() => {
               const lr = asRecord(data.liveReadiness);
+              const fv = asRecord(lr.founderVerifiedPaper);
+              if (!fv.source) return null;
+              return (
+                <HqPanel
+                  title="Founder-verified Alpaca paper (external)"
+                  subtitle="Labeled Founder-verified. Not a current HQ-process probe. Does not green live_brokerage. Production SHA 13e2644."
+                  className="hq-fade-in"
+                >
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
+                    <StatusBadge label="FOUNDER-VERIFIED · not this process" variant="muted" />
+                    <StatusBadge label={`ACCOUNT · ${asText(fv.accountStatus)}`} variant="warning" />
+                    <StatusBadge label={`CASH · ${asText(fv.cash)}`} variant="warning" />
+                    <StatusBadge label={`BP · ${asText(fv.buyingPower)}`} variant="warning" />
+                    <StatusBadge label={`SPY · ${asText(fv.spyLast)} IEX`} variant="warning" />
+                    <StatusBadge label="LIVE BROKERAGE · blocked" variant="danger" />
+                  </div>
+                  <p style={{ fontSize: "0.8rem", color: "var(--hq-text-muted)" }}>
+                    HTTP {asText(fv.httpStatus)} ACTIVE cash {asText(fv.cash)} buyingPower {asText(fv.buyingPower)} equity{" "}
+                    {asText(fv.equity)} positions {asText(fv.positionCount)} clockOpen {asText(fv.clockOpen)} SPY{" "}
+                    {asText(fv.spyLast)} ageMs~{asText(fv.spyAgeMsApprox)} feed {asText(fv.spyFeed)}. Source{" "}
+                    {asText(fv.source)}. Current-process probes are the Operational connectivity greens above.
+                  </p>
+                </HqPanel>
+              );
+            })()}
+
+            {(() => {
+              const lr = asRecord(data.liveReadiness);
               const brokers = asRecord(lr.brokers);
               const rows = Array.isArray(brokers.brokers) ? brokers.brokers : [];
               const sandbox = asRecord(lr.sandbox);

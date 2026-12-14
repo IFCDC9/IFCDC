@@ -1200,6 +1200,8 @@ const {
   probeAlpacaPaperTlsVerifyOn,
   tlsVerificationDisabled,
   probeAlpacaPaperConnectivity,
+  runAlpacaPaperLongOnlyRoundTrip,
+  FOUNDER_VERIFIED_ALPACA_PAPER,
   placeAlpacaPaperOrder,
   evaluatePaperSandboxOrderGate,
   setPaperBrokerFetchForTests,
@@ -1302,6 +1304,76 @@ assert(
 assert(paperInd.alpaca_paper_order_cert.tone === "pending", "CC never greens order cert from snapshot");
 assert(paperInd.live_brokerage.tone === "blocked", "live brokerage stays blocked while paper Alpaca is verified");
 assert(snapPaper.liveReadiness.paperBroker.authOk === true, "liveReadiness paperBroker current");
+assert(snapPaper.liveReadiness.founderVerifiedPaper.thisAgentObserved === false, "Founder-verified is not this-process");
+assert(FOUNDER_VERIFIED_ALPACA_PAPER.cash === 100000 && FOUNDER_VERIFIED_ALPACA_PAPER.spyLast === 703.03, "Founder-verified numbers recorded");
+
+const seenClients = new Set();
+let spyQty = 0;
+const roundFetch = async (url, init) => {
+  assert(!isForbiddenLiveBrokerBase(url), "roundtrip mock not live");
+  const u = String(url);
+  if (u.includes("/v2/account") && !u.includes("orders")) {
+    return { ok: true, status: 200, json: { status: "ACTIVE", cash: spyQty ? "99296.97" : "100000", buying_power: spyQty ? "198593.94" : "200000", equity: "100000", account_number: "PA12345678" } };
+  }
+  if (u.includes("/v2/positions/SPY")) {
+    return spyQty > 0
+      ? { ok: true, status: 200, json: { symbol: "SPY", qty: String(spyQty) } }
+      : { ok: false, status: 404, json: { message: "position does not exist" } };
+  }
+  if (u.includes("/v2/positions")) return { ok: true, status: 200, json: spyQty ? [{ symbol: "SPY", qty: String(spyQty) }] : [] };
+  if (u.includes("/v2/clock")) return { ok: true, status: 200, json: { is_open: true, timestamp: new Date().toISOString() } };
+  if (u.startsWith(ALPACA_DATA_API_BASE)) {
+    return { ok: true, status: 200, json: { latestTrade: { p: 703.03, t: new Date().toISOString() } } };
+  }
+  if (u.includes("/v2/orders") && init?.method === "POST") {
+    const body = JSON.parse(init.body || "{}");
+    if (seenClients.has(body.client_order_id)) return { ok: false, status: 422, json: { message: "duplicate client_order_id" } };
+    seenClients.add(body.client_order_id);
+    if (body.side === "buy") spyQty += Number(body.qty);
+    if (body.side === "sell") spyQty = Math.max(0, spyQty - Number(body.qty));
+    return { ok: true, status: 200, json: { id: "11111111-2222-3333-4444-555555555555", status: "filled", filled_qty: body.qty, filled_avg_price: "703.03", client_order_id: body.client_order_id, side: body.side } };
+  }
+  if (u.includes("by_client_order_id")) {
+    return { ok: true, status: 200, json: { id: "11111111-2222-3333-4444-555555555555", status: "filled", filled_qty: "1", filled_avg_price: "703.03" } };
+  }
+  if (u.includes("/v2/orders") && init?.method === "DELETE") return { ok: true, status: 204, json: {} };
+  if (u.includes("/v2/orders")) return { ok: true, status: 200, json: [] };
+  return { ok: false, status: 404, json: {} };
+};
+const rt = await runAlpacaPaperLongOnlyRoundTrip({
+  fetchImpl: roundFetch,
+  timeoutMs: 50,
+  pollMs: 1,
+  sleep: async () => {},
+});
+assert(rt.ok && rt.buy.fill.filled && rt.sell.fill.filled, `fill-then-sell ${rt.reason}`);
+assert(rt.duplicate.ok === false, "duplicate client_order_id rejected in roundtrip");
+assert(rt.sellBlockedShort === false, "sell after confirmed long");
+assert(rt.reconAfterBuy.positionCount === 1, "recon after buy has SPY");
+assert(rt.reconAfterSell.positionCount === 0, "recon after sell flat");
+
+const noLongFetch = async (url, init) => {
+  const u = String(url);
+  if (u.includes("/v2/account") && !u.includes("orders")) {
+    return { ok: true, status: 200, json: { status: "ACTIVE", cash: "100000", buying_power: "200000", equity: "100000" } };
+  }
+  if (u.includes("/v2/positions")) return { ok: false, status: 404, json: {} };
+  if (u.includes("/v2/clock")) return { ok: true, status: 200, json: { is_open: true } };
+  if (u.startsWith(ALPACA_DATA_API_BASE)) return { ok: true, status: 200, json: { latestTrade: { p: 703.03, t: new Date().toISOString() } } };
+  if (u.includes("/v2/orders") && init?.method === "POST") {
+    const body = JSON.parse(init.body || "{}");
+    if (body.side === "sell") throw new Error("sell submitted without long");
+    if (String(body.client_order_id).includes("sell")) throw new Error("sell client posted");
+    return { ok: true, status: 200, json: { id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee1", status: "filled", filled_qty: "1", filled_avg_price: "703.03", client_order_id: body.client_order_id } };
+  }
+  if (u.includes("by_client_order_id")) {
+    return { ok: true, status: 200, json: { status: "filled", filled_qty: "1", filled_avg_price: "703.03", id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee1" } };
+  }
+  if (u.includes("/v2/orders")) return { ok: true, status: 200, json: [] };
+  return { ok: false, status: 404, json: {} };
+};
+const blocked = await runAlpacaPaperLongOnlyRoundTrip({ fetchImpl: noLongFetch, timeoutMs: 20, pollMs: 1, sleep: async () => {} });
+assert(blocked.sellBlockedShort && blocked.sell == null, "sell not submitted without long position");
 assert(snapPaper.liveTrading.hardBlock === true, "hard-block remains during paper Alpaca probe");
 process.env.AURA_CAPITAL_SKIP_BROKER_PROBE = prevSkip || "1";
 delete process.env.AURA_CAPITAL_BROKER_SANDBOX_KEY;

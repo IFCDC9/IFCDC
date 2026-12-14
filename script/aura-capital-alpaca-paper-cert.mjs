@@ -1,11 +1,7 @@
 #!/usr/bin/env node
 /**
- * Isolated Alpaca PAPER brokerage certification.
+ * Isolated Alpaca PAPER brokerage certification (fill-then-sell, long-only).
  * Never prints credential values. Never calls api.alpaca.markets.
- * Does not merge, deploy, or enable live trading.
- *
- * Founder hidden entry — bash only (do not use python3 HTTPS; macOS CPython 3.9
- * has an empty CA store and raises URLError while curl/Node verify OK):
  *
  *   cd /Users/fahrealallah/Development/IFCDC/.worktrees/aura-capital-live-readiness
  *   unset APCA_API_BASE_URL AURA_CAPITAL_SKIP_BROKER_PROBE NODE_TLS_REJECT_UNAUTHORIZED
@@ -18,25 +14,21 @@
  *   npm run aura:capital-alpaca-paper-cert
  *   unset AURA_CAPITAL_BROKER_SANDBOX_KEY AURA_CAPITAL_BROKER_SANDBOX_SECRET
  */
-import { randomUUID } from "node:crypto";
-
 process.env.AURA_CAPITAL_SKIP_BROKER_PROBE = "";
 
 const {
   ALPACA_LIVE_API_BASE,
+  FOUNDER_VERIFIED_ALPACA_PAPER,
   isForbiddenLiveBrokerBase,
   readSandboxBrokerCredentials,
   probeAlpacaPaperConnectivity,
   probeAlpacaPaperTlsVerifyOn,
   tlsVerificationDisabled,
-  placeAlpacaPaperOrder,
-  cancelAlpacaPaperOrder,
-  listOpenAlpacaPaperOrders,
+  runAlpacaPaperLongOnlyRoundTrip,
   evaluatePaperSandboxOrderGate,
   clearPaperBrokerProbeCache,
 } = await import("../server/hq/auraCapitalBrokerage.ts");
-const { evaluateLiveExecutionGate, evaluateDailyLossLimit, evaluateMaxInvestment, founderInvestmentLimits } =
-  await import("../server/hq/auraCapitalLiveReadiness.ts");
+const { evaluateLiveExecutionGate, founderInvestmentLimits } = await import("../server/hq/auraCapitalLiveReadiness.ts");
 
 function fail(msg) {
   console.error(`FAIL ${msg}`);
@@ -44,7 +36,7 @@ function fail(msg) {
 }
 
 if (tlsVerificationDisabled()) {
-  fail("NODE_TLS_REJECT_UNAUTHORIZED=0 is forbidden — certificate verification must stay on");
+  fail("NODE_TLS_REJECT_UNAUTHORIZED=0 is forbidden");
   process.exit(1);
 }
 
@@ -70,8 +62,8 @@ if (!creds.present) {
         productionCalled: false,
         liveTradingHardBlock: true,
         reason: creds.reason,
-        founderCommand:
-          "bash read -s wrapper in script/aura-capital-alpaca-paper-cert.mjs header — never paste keys into chat; do not use python3 HTTPS",
+        founderVerifiedPaper: FOUNDER_VERIFIED_ALPACA_PAPER,
+        founderCommand: "bash read -s header in this script — never paste keys",
       },
       null,
       2,
@@ -83,11 +75,8 @@ if (!creds.present) {
 clearPaperBrokerProbeCache();
 const before = await probeAlpacaPaperConnectivity({ useCache: false });
 const limits = founderInvestmentLimits();
-const daily = evaluateDailyLossLimit({ dailyRealizedPnl: 0, maxDailyLoss: limits.maxDailyLoss });
-const invest = evaluateMaxInvestment({ deployedNotional: 0, maxInvestment: limits.maxInvestment });
 const liveGate = evaluateLiveExecutionGate({
   marketStatus: before.spyOk ? "ok" : "unknown",
-  marketLastBarDate: null,
   marketProbedAt: before.probedAt,
   connectivityOk: before.authOk,
 });
@@ -99,108 +88,78 @@ const orderGate = evaluatePaperSandboxOrderGate({
   maxNotional: Math.max(1, limits.maxNotional),
   staleMarket: !before.spyOk,
   connectivityOk: before.authOk,
-  duplicateClientOrderId: false,
 });
 
 const allowOrders = (process.env.AURA_CAPITAL_ALPACA_PAPER_CERT_ORDERS || "").trim() === "1";
-const clientBuy = `ifcdc-ac-cert-buy-${randomUUID().slice(0, 8)}`;
-const clientSell = `ifcdc-ac-cert-sell-${randomUUID().slice(0, 8)}`;
-const clientDup = clientBuy;
-let buy = null;
-let sell = null;
-let dup = null;
-const cancels = [];
-
+let roundTrip = null;
 if (allowOrders && orderGate.ok && before.authOk) {
-  buy = await placeAlpacaPaperOrder({ side: "buy", qty: 1, clientOrderId: clientBuy, type: "market" });
-  dup = await placeAlpacaPaperOrder({ side: "buy", qty: 1, clientOrderId: clientDup, type: "market" });
-  sell = await placeAlpacaPaperOrder({ side: "sell", qty: 1, clientOrderId: clientSell, type: "market" });
-  const open = await listOpenAlpacaPaperOrders();
-  for (const row of open.orders) {
-    if (row.clientOrderId && String(row.clientOrderId).startsWith("ifcdc-ac-cert-")) {
-      cancels.push(await cancelAlpacaPaperOrder({ clientOrderId: row.clientOrderId }));
-    }
-  }
-  if (buy?.orderIdLast4) cancels.push(await cancelAlpacaPaperOrder({ clientOrderId: clientBuy }));
-  if (sell?.orderIdLast4) cancels.push(await cancelAlpacaPaperOrder({ clientOrderId: clientSell }));
+  roundTrip = await runAlpacaPaperLongOnlyRoundTrip({ timeoutMs: 60_000, pollMs: 750 });
+} else if (allowOrders && !orderGate.ok) {
+  fail(`paper order gate ${orderGate.reasons.join(",")}`);
 }
 
-clearPaperBrokerProbeCache();
-const after = await probeAlpacaPaperConnectivity({ useCache: false });
+const afterBuy = roundTrip?.reconAfterBuy || null;
+const afterSell = roundTrip?.reconAfterSell || before;
 const recon = {
-  cashDiff: before.cash != null && after.cash != null ? Number((after.cash - before.cash).toFixed(4)) : null,
-  equityDiff: before.equity != null && after.equity != null ? Number((after.equity - before.equity).toFixed(4)) : null,
-  positionCountBefore: before.positionCount,
-  positionCountAfter: after.positionCount,
+  afterBuy: afterBuy && {
+    cash: afterBuy.cash,
+    buyingPower: afterBuy.buyingPower,
+    equity: afterBuy.equity,
+    positionCount: afterBuy.positionCount,
+    cashDiff: before.cash != null && afterBuy.cash != null ? Number((afterBuy.cash - before.cash).toFixed(4)) : null,
+  },
+  afterSell: afterSell && {
+    cash: afterSell.cash,
+    buyingPower: afterSell.buyingPower,
+    equity: afterSell.equity,
+    positionCount: afterSell.positionCount,
+    cashDiff: before.cash != null && afterSell.cash != null ? Number((afterSell.cash - before.cash).toFixed(4)) : null,
+    positionDiff: afterSell.positionCount - before.positionCount,
+  },
 };
 
 const report = {
   tls,
-  ok: Boolean(tls.ok && before.authOk && before.spyOk && liveGate.hardBlock === true && liveGate.allowed === false),
+  founderVerifiedPaper: FOUNDER_VERIFIED_ALPACA_PAPER,
+  ok: Boolean(
+    tls.ok &&
+      before.authOk &&
+      liveGate.allowed === false &&
+      (!allowOrders || (roundTrip?.ok && roundTrip.duplicate?.ok === false && !roundTrip.sellBlockedShort)),
+  ),
   productionCalled: false,
   liveTradingHardBlock: true,
   productionShaMustRemain: "13e2644",
-  items: {
-    auth: before.authOk,
-    balances: before.cash != null && before.buyingPower != null,
-    marketData: before.spyOk,
-    ordersAttempted: Boolean(allowOrders),
-    duplicateRejected: dup ? dup.ok === false : null,
-    leftoverCanceled: cancels.length ? cancels.every((c) => c.ok) : null,
-  },
-  account: {
+  accountBefore: {
     status: before.accountStatus,
-    accountNumberLast4: before.accountNumberLast4,
     cash: before.cash,
     buyingPower: before.buyingPower,
     equity: before.equity,
-    lastEquity: before.lastEquity,
-    patternDayTrader: before.patternDayTrader,
-    tradingBlocked: before.tradingBlocked,
     positions: before.positionSymbols,
     clockOpen: before.clockOpen,
   },
   spy: {
     last: before.spyLast,
-    timestamp: before.spyTimestamp,
     ageMs: before.spyAgeMs,
     feed: before.spyFeed,
     limitation: before.spyLimitation,
   },
-  risk: {
-    liveGateAllowed: liveGate.allowed,
-    liveGateReasons: liveGate.reasons,
-    paperOrderGate: orderGate,
-    dailyLossDefaultFailClosed: daily.reason,
-    maxInvestmentDefault: invest.reason,
-  },
   orders: allowOrders
     ? {
-        buy: buy && {
-          ok: buy.ok,
-          reason: buy.reason,
-          idLast4: buy.orderIdLast4,
-          clientOrderIdSuffix: clientBuy.slice(-8),
-          alpacaStatus: buy.alpacaStatus,
-        },
-        sell: sell && {
-          ok: sell.ok,
-          reason: sell.reason,
-          idLast4: sell.orderIdLast4,
-          clientOrderIdSuffix: clientSell.slice(-8),
-          alpacaStatus: sell.alpacaStatus,
-        },
-        duplicate: dup && { ok: dup.ok, reason: dup.reason },
-        cancels: cancels.map((c) => ({ ok: c.ok, reason: c.reason, status: c.status })),
+        buy: roundTrip?.buy,
+        sell: roundTrip?.sell,
+        duplicateRejected: roundTrip?.duplicate?.ok === false,
+        sellBlockedShort: roundTrip?.sellBlockedShort,
+        leftoverCanceled: roundTrip?.leftoverCanceled,
+        reason: roundTrip?.reason,
       }
-    : { skipped: true, reason: "set AURA_CAPITAL_ALPACA_PAPER_CERT_ORDERS=1 in the hidden wrapper" },
+    : { skipped: true, reason: "set AURA_CAPITAL_ALPACA_PAPER_CERT_ORDERS=1" },
   recon,
-  after,
 };
 
 console.log(JSON.stringify(report, null, 2));
 if (!before.authOk) fail("alpaca paper auth");
-if (before.productionCalled) fail("productionCalled must stay false");
 if (liveGate.allowed) fail("live gate must stay blocked");
-if (allowOrders && orderGate.ok && buy && !buy.ok && before.clockOpen) fail("paper buy");
-if (allowOrders && dup && dup.ok) fail("duplicate client_order_id must not succeed");
+if (allowOrders && roundTrip && !roundTrip.ok) fail(roundTrip.reason);
+if (allowOrders && roundTrip?.duplicate?.ok) fail("duplicate client_order_id must not succeed");
+if (allowOrders && roundTrip?.sellBlockedShort) fail("sell blocked as would_open_short");

@@ -16,12 +16,14 @@ No secrets in this file.
 5. Do **not** Restart HQ only to load Save Only keys onto `13e2644` (that SHA lacks this client).  
 6. No live keys, no `api.alpaca.markets`, no `NODE_TLS_REJECT_UNAUTHORIZED=0`.
 
-## Merge sequence (report only)
+## Merge sequence (REVIEW only — Auto-Deploy Unknown → do not merge)
 
-1. **PR #127** `5af7f76` — Stooq fail-closed Unknown  
-2. **PR #128** `13ce8a6` — daily paper summary  
-3. **PR #129** — rebase onto 127+128, then merge (Alpaca **paper** client; live hard-blocked)
+1. **PR #127** `5af7f76` — Stooq fail-closed Unknown (overlap: #129 runtime market lane is **Alpaca IEX**, no Stooq scrape).  
+2. **PR #128** `13ce8a6` — daily paper summary.  
+3. **PR #129** — **rebase onto 127+128**, resolve Command Center / intel overlap, keep Alpaca IEX primary + live hard-block.
+
+Founder-verified paper (external, not this process): cash **100000**, BP **200000**, SPY **703.03** IEX. Fill-then-sell still requires Founder bash cert with keys.
 
 ## Isolated cert SHA
 
-See `AURA-CAPITAL-ALPACA-PAPER-CERT.md` on `feat/aura-capital-live-readiness`.
+See `AURA-CAPITAL-ALPACA-PAPER-CERT.md` on `feat/aura-capital-live-readiness`. Production stays **`13e2644`**.

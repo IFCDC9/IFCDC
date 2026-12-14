@@ -24,6 +24,7 @@ import {
   liveTradingStatus,
   setEmergencyShutdown,
 } from "./auraCapitalIntelligence";
+import { probeAlpacaPaperConnectivity } from "./auraCapitalBrokerage";
 
 export const CAPITAL_STRATEGY_LOCKED = true;
 export const CAPITAL_RESEARCH_ISOLATED = true;
@@ -416,6 +417,9 @@ function unknownFeed(partial: Partial<ObservedSpyFeed> & { source: string }): Ob
   };
 }
 
+const ALPACA_IEX_OPEN_STALE_MS = 15 * 60 * 1000;
+const ALPACA_IEX_CLOSED_STALE_MS = 4 * 24 * 60 * 60 * 1000;
+
 export async function fetchObservedSpyDaily(fetchImpl?: MarketFetch | null): Promise<ObservedSpyFeed> {
   const probedAt = new Date().toISOString();
   if ((process.env.AURA_CAPITAL_SKIP_MARKET || "").trim() === "1" && !fetchImpl && !marketFetchImpl) {
@@ -424,6 +428,43 @@ export async function fetchObservedSpyDaily(fetchImpl?: MarketFetch | null): Pro
   if (!fetchImpl && !marketFetchImpl && marketCache) {
     const ttl = marketCache.value.status === "ok" ? MARKET_TTL_MS : MARKET_FAIL_TTL_MS;
     if (Date.now() - marketCache.at < ttl) return marketCache.value;
+  }
+  if (!fetchImpl && !marketFetchImpl) {
+    const alpaca = await probeAlpacaPaperConnectivity({ useCache: true });
+    const maxAge = alpaca.clockOpen ? ALPACA_IEX_OPEN_STALE_MS : ALPACA_IEX_CLOSED_STALE_MS;
+    const fresh = Boolean(alpaca.spyOk && alpaca.spyLast && alpaca.spyAgeMs != null && alpaca.spyAgeMs <= maxAge);
+    if (fresh && alpaca.authOk) {
+      const tradeDay = alpaca.spyTimestamp ? alpaca.spyTimestamp.slice(0, 10) : probedAt.slice(0, 10);
+      const px = alpaca.spyLast as number;
+      const value: ObservedSpyFeed = {
+        bars: [{ date: tradeDay, open: px, high: px, low: px, close: px, volume: 0 }],
+        source: "alpaca_iex",
+        label: "observed",
+        status: "ok",
+        probedAt,
+        httpStatus: alpaca.httpStatus,
+        contentType: "application/json",
+        blockReason: null,
+        lastBarDate: tradeDay,
+      };
+      marketCache = { at: Date.now(), value };
+      return value;
+    }
+    const value = unknownFeed({
+      source: "alpaca_iex",
+      probedAt,
+      httpStatus: alpaca.httpStatus,
+      contentType: "application/json",
+      blockReason: alpaca.authOk
+        ? alpaca.spyOk
+          ? "alpaca_iex_stale_fail_closed"
+          : "alpaca_iex_unavailable_fail_closed"
+        : alpaca.keysPresent
+          ? `alpaca_auth_fail_closed:${alpaca.reason}`
+          : "alpaca_keys_unset_no_stooq_fallback",
+    });
+    marketCache = { at: Date.now(), value };
+    return value;
   }
   const fetchFn = fetchImpl || marketFetchImpl || defaultMarketFetch;
   const res = await fetchFn(STOOQ_SPY_DAILY_CSV);
