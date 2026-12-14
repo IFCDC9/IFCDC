@@ -38,6 +38,7 @@ const {
   liveTradingStatus,
   setEmergencyShutdown,
   getCommandCenterSnapshot,
+  getCapitalAnalytics,
   assertNonprofitSegregation,
   listCapitalLedger,
   hmacSha256Hex,
@@ -1082,6 +1083,9 @@ const {
   reviewResearchProposal,
   harvestRejectedLessons,
   generateAiMarketCommentary,
+  buildDailyPaperReport,
+  formatDailyPaperReport,
+  dailySummaryMessage,
   CAPITAL_STRATEGY_LOCKED,
   CAPITAL_RESEARCH_ISOLATED,
   isCapitalAiAnalysisEnabled,
@@ -1153,6 +1157,94 @@ assert(intelSnap.performance.outOfSample.status === "insufficient_data", "short 
 assert(intelSnap.market.label === "observed" || intelSnap.market.label === "unknown", "market labeled observed or unknown");
 assert(intelSnap.aiCommentary.via === "@ifcdc/aura-ai", "AI path is @ifcdc/aura-ai");
 assert(intelSnap.notifyFlags.via === "@ifcdc/notifications", "notify via @ifcdc/notifications");
+
+const zeroFillReport = {
+  asOf: "2026-12-14T15:00:00.000Z",
+  audience: "founder_only",
+  mode: "paper",
+  liveTrading: "disabled",
+  mixesNonprofitFunds: false,
+  capital: {
+    startingCapital: 100000,
+    currentPortfolioValue: 100000,
+    availableCash: 100000,
+    openPositionQty: 0,
+    openPositionNotional: 0,
+  },
+  pnl: {
+    daily: 0,
+    cumulative: 0,
+    realized: 0,
+    unrealized: null,
+    fills: 0,
+    dailyStatus: "insufficient_data",
+    cumulativeStatus: "insufficient_data",
+    trackRecordStatus: "insufficient_data",
+  },
+  signals: {
+    accepted: 0,
+    rejected: 1,
+    total: 1,
+    hmac: 1,
+    historical: { count: 1, lastAt: "2026-12-14T01:11:34.105Z", lastStatus: "rejected_strategy_mismatch" },
+    current: { count: 0, lastAt: null, lastStatus: null },
+  },
+  risk: {
+    exposureQty: 0,
+    exposureNotional: 0,
+    preservationStatus: "intact",
+    maxDrawdownPctObserved: null,
+    maxDrawdownStatus: "insufficient_data",
+  },
+  connectivity: {
+    marketData: { status: "unknown", label: "unknown", source: "stooq", note: "unknown this cycle — not a live brokerage quote" },
+    tradingView: {
+      historicalHmac: true,
+      currentHmac: false,
+      postCorrectionDelivery: false,
+      note: "historical HMAC is recorded; current TradingView delivery after the Founder JSON correction is pending",
+    },
+  },
+};
+const zeroMsg = formatDailyPaperReport(zeroFillReport);
+assert(zeroMsg.includes("Starting capital: $100,000.00"), "daily report names starting capital in USD");
+assert(zeroMsg.includes("Current portfolio value: $100,000.00"), "daily report names current portfolio value");
+assert(zeroMsg.includes("Available cash: $100,000.00"), "daily report names available cash");
+assert(zeroMsg.includes("Open positions: none"), "daily report names open positions");
+assert(zeroMsg.includes("Daily P&L:") && zeroMsg.includes("$0.00"), "0 fills is honest $0 daily P&L");
+assert(zeroMsg.includes("Cumulative P&L:") && zeroMsg.includes("insufficient data — 0 paper fills"), "0 fills is insufficient_data not a track record");
+assert(zeroMsg.includes("Accepted (paper filled): 0"), "daily report accepted signals");
+assert(zeroMsg.includes("Rejected: 1"), "daily report rejected signals");
+assert(zeroMsg.includes("Realized gains/losses: $0.00"), "daily report realized");
+assert(/Unrealized gains\/losses: insufficient data/.test(zeroMsg), "unrealized is insufficient_data when unmarked");
+assert(zeroMsg.includes("Capital preservation: intact"), "daily report preservation status");
+assert(zeroMsg.includes("Market data: unknown"), "daily report market-data connectivity");
+assert(zeroMsg.includes("TradingView:"), "daily report TradingView connectivity");
+assert(zeroMsg.includes("Historical HMAC activity:"), "daily report historical signal activity");
+assert(zeroMsg.includes("Current signal activity"), "daily report current signal activity");
+assert(!/AURA_CAPITAL_[A-Z0-9_]+/.test(zeroMsg), "daily report must not leak raw environment variable names");
+assert(zeroMsg.includes("Founder-only") && zeroMsg.includes("Live brokerage remains disabled"), "daily report is founder-only paper with live disabled");
+assert(zeroMsg.includes("not a certified performance track record"), "zero-fill copy refuses fabricated track record");
+
+const liveReport = await buildDailyPaperReport({ includeMarket: true });
+const liveMsg = formatDailyPaperReport(liveReport);
+const liveAnalytics = await getCapitalAnalytics();
+assert(liveReport.audience === "founder_only" && liveReport.liveTrading === "disabled", "built report is founder-only paper");
+assert(liveReport.mixesNonprofitFunds === false, "daily report keeps nonprofit segregation");
+assert(liveReport.pnl.fills === Number(liveAnalytics.fills ?? 0), "report fills match paper ledger");
+assert(Math.abs(liveReport.pnl.realized - Number(liveAnalytics.realizedPnl ?? 0)) < 1e-9, "report realized P&L matches ledger");
+assert(Math.abs(liveReport.capital.availableCash - Number(liveAnalytics.cash ?? 0)) < 1e-9, "report cash matches ledger");
+if (liveReport.pnl.fills === 0) {
+  assert(liveReport.pnl.daily === 0 && liveReport.pnl.cumulative === 0, "zero fills cannot invent P&L");
+  assert(liveReport.pnl.dailyStatus === "insufficient_data" && liveReport.pnl.cumulativeStatus === "insufficient_data", "zero fills are insufficient_data");
+} else {
+  assert(liveReport.pnl.cumulativeStatus === "ok", "nonzero fills report ledger cumulative P&L");
+  assert(liveReport.pnl.trackRecordStatus === "insufficient_data" || liveAnalytics.fills >= 20, "do not fabricate a long track record");
+}
+assert(!/AURA_CAPITAL_[A-Z0-9_]+/.test(liveMsg), "ledger-backed daily message has no raw env var names");
+const fromHelper = await dailySummaryMessage();
+assert(fromHelper.includes("Starting capital:") && fromHelper.includes("@ifcdc/notifications"), "dailySummaryMessage uses professional payload");
+assert(fromHelper.includes("Historical HMAC activity:"), "dailySummaryMessage includes historical vs current signals");
 const snap2 = await getCommandCenterSnapshot("https://ifcdc.org");
 assert(snap2.intelligence && snap2.intelligence.strategyLocked === true, "Command Center includes intelligence (no second dashboard)");
 assert(snap2.liveTrading.enabled === false, "command center live still disabled");
