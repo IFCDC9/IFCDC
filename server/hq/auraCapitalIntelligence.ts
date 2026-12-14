@@ -30,7 +30,7 @@ import {
   CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE,
   CAPITAL_LIVE_READINESS_FUND_CLASS,
 } from "./auraCapitalLiveReadiness";
-import { probeAlpacaPaperConnectivity } from "./auraCapitalBrokerage";
+import { probeAlpacaPaperConnectivity, probeAlpacaPaperTlsVerifyOn } from "./auraCapitalBrokerage";
 
 export const CAPITAL_MODULE = "aura_capital_intelligence";
 export const CAPITAL_STRATEGY = "IFCDC Capital Engine V5 Breakout Trend";
@@ -3321,6 +3321,13 @@ export function buildOperationalConnectivity(opts: {
     clockOpen?: boolean | null;
     productionCalled?: false;
   } | null;
+  paperTls?: {
+    ok?: boolean;
+    tlsVerified?: boolean;
+    unauthStatus?: number | null;
+    reason?: string;
+    skipped?: boolean;
+  } | null;
 }): {
   generatedAt: string;
   gitSha: string | null;
@@ -3476,6 +3483,18 @@ export function buildOperationalConnectivity(opts: {
     Number.isFinite(pb.spyAgeMs) &&
     pb.spyAgeMs >= 0 &&
     pb.spyAgeMs <= 24 * 60 * 60 * 1000;
+  const tls = opts.paperTls || null;
+  const alpacaPaperTls: ConnectivityIndicator = {
+    id: "alpaca_paper_tls",
+    label: "Alpaca paper TLS verify-on (this process)",
+    tone: tls?.ok && tls?.tlsVerified ? "verified" : "pending",
+    detail: tls?.ok && tls?.tlsVerified
+      ? `CURRENT Node fetch TLS verified · unauth HTTP ${tls.unauthStatus} (expect 401) · ${tls.reason}`
+      : tls?.skipped
+        ? "TLS probe skipped this process — not green"
+        : `Node TLS not current (${tls?.reason || "not probed"}). Python 3.9 empty CA store is not used by HQ.`,
+    lane: "brokerage",
+  };
   const alpacaPaperAuth: ConnectivityIndicator = {
     id: "alpaca_paper_auth",
     label: "Alpaca paper auth (this process)",
@@ -3598,6 +3617,7 @@ export function buildOperationalConnectivity(opts: {
       paperExecution,
       tvAccepted,
       brokerage,
+      alpacaPaperTls,
       alpacaPaperAuth,
       alpacaPaperAccount,
       alpacaPaperMarket,
@@ -3760,6 +3780,7 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     strategyLocked?: boolean;
   };
   const paperBroker = await probeAlpacaPaperConnectivity({ useCache: true });
+  const paperTls = await probeAlpacaPaperTlsVerifyOn();
   snapshot.operationalConnectivity = buildOperationalConnectivity({
     gitSha: capitalGitSha(),
     moduleEnabled: isCapitalModuleEnabled(),
@@ -3782,6 +3803,7 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     market: intel?.market || null,
     intelligencePresent: Boolean(intel && (intel.strategyLocked === true || intel.market)),
     paperBroker,
+    paperTls,
   });
   snapshot.deployment.dashboardReady = Boolean(snapshot.operationalConnectivity.dashboardReady);
   snapshot.deployment.paperPerformanceCert = snapshot.operationalConnectivity.paperPerformanceCert;

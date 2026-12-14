@@ -357,6 +357,7 @@ const connById = Object.fromEntries(snap.operationalConnectivity.indicators.map(
 assert(connById.hq_health.tone === "verified", "HQ health green when snapshot serves");
 assert(connById.live_hard_block.tone === "verified", "hard-block is verified green");
 assert(connById.live_brokerage.tone === "blocked", "live brokerage never green");
+assert(connById.alpaca_paper_tls.tone === "pending", "Alpaca paper TLS pending when broker probe skipped");
 assert(connById.alpaca_paper_auth.tone === "pending", "Alpaca paper auth pending without current probe");
 assert(connById.alpaca_paper_account.tone === "pending", "Alpaca paper balances pending without current probe");
 assert(connById.alpaca_paper_market_data.tone === "pending", "Alpaca paper IEX pending without current probe");
@@ -1196,6 +1197,8 @@ const {
   REGULATED_BROKER_TABLE,
   readSandboxBrokerCredentials,
   probeBrokerSandbox,
+  probeAlpacaPaperTlsVerifyOn,
+  tlsVerificationDisabled,
   probeAlpacaPaperConnectivity,
   placeAlpacaPaperOrder,
   evaluatePaperSandboxOrderGate,
@@ -1223,6 +1226,14 @@ const { formatDailyPaperReport, buildDailyPaperReport, BUFFETT_SOURCED_VERIFIED_
   "../server/hq/auraCapitalPaperIntelligence.ts"
 );
 
+assert(tlsVerificationDisabled() === false, "tests must not disable TLS verification");
+const tlsMock = await probeAlpacaPaperTlsVerifyOn({
+  fetchImpl: async (url) => {
+    assert(String(url).startsWith("https://paper-api.alpaca.markets"), "tls probe paper-api only");
+    return { ok: false, status: 401, json: { message: "unauthorized." } };
+  },
+});
+assert(tlsMock.ok && tlsMock.tlsVerified && tlsMock.unauthStatus === 401, "unauth 401 proves TLS verify-on");
 assert(REGULATED_BROKER_TABLE.some((b) => b.id === "alpaca" && b.sandboxAvailability === "official_paper_api"), "Alpaca official paper API listed");
 assert(REGULATED_BROKER_TABLE.every((b) => b.productionOrdersAllowedInThisBuild === false), "no broker allows production orders in this build");
 assert(REGULATED_BROKER_TABLE.find((b) => b.id === "schwab")?.sandboxAvailability === "platform_only_no_order_api", "Schwab paperMoney is not an order API");

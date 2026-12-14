@@ -7,6 +7,7 @@ import {
   executeLiveBrokerOrder,
   getBrokerRegistrySnapshot,
   probeAlpacaPaperConnectivity,
+  probeAlpacaPaperTlsVerifyOn,
   probeBrokerSandbox,
   type BrokerHttpFetch,
 } from "./auraCapitalBrokerage";
@@ -203,6 +204,7 @@ export async function getLiveReadinessSnapshot(opts?: {
 }) {
   const sandbox = await probeBrokerSandbox({ fetchImpl: sandboxFetchForTests });
   const paperBroker = await probeAlpacaPaperConnectivity({ useCache: true });
+  const paperTls = await probeAlpacaPaperTlsVerifyOn();
   const gate = evaluateLiveExecutionGate({
     marketStatus: opts?.market?.status,
     marketLastBarDate: opts?.market?.lastBarDate ?? null,
@@ -227,6 +229,7 @@ export async function getLiveReadinessSnapshot(opts?: {
     },
     sandbox,
     paperBroker,
+    paperTls,
     brokers: getBrokerRegistrySnapshot(),
     notify: {
       samePathAsPaper: true,

@@ -190,11 +190,16 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                   />
                   {(() => {
                     const rows = data.operationalConnectivity.indicators;
+                    const tls = rows.find((r) => r.id === "alpaca_paper_tls");
                     const auth = rows.find((r) => r.id === "alpaca_paper_auth");
                     const acct = rows.find((r) => r.id === "alpaca_paper_account");
                     const mkt = rows.find((r) => r.id === "alpaca_paper_market_data");
                     return (
                       <>
+                        <StatusBadge
+                          label={`ALPACA PAPER TLS · ${tls?.tone || "pending"}`}
+                          variant={toneVariant(tls?.tone)}
+                        />
                         <StatusBadge
                           label={`ALPACA PAPER AUTH · ${auth?.tone || "pending"}`}
                           variant={toneVariant(auth?.tone)}

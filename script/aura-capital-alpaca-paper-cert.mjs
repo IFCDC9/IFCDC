@@ -4,22 +4,19 @@
  * Never prints credential values. Never calls api.alpaca.markets.
  * Does not merge, deploy, or enable live trading.
  *
- * Founder hidden entry (run in a real TTY; do not paste keys into chat/git):
+ * Founder hidden entry — bash only (do not use python3 HTTPS; macOS CPython 3.9
+ * has an empty CA store and raises URLError while curl/Node verify OK):
  *
  *   cd /Users/fahrealallah/Development/IFCDC/.worktrees/aura-capital-live-readiness
- *   python3 - <<'PY'
- *   import getpass, os, subprocess, sys
- *   key = getpass.getpass("AURA_CAPITAL_BROKER_SANDBOX_KEY (hidden): ")
- *   secret = getpass.getpass("AURA_CAPITAL_BROKER_SANDBOX_SECRET (hidden): ")
- *   env = os.environ.copy()
- *   env["AURA_CAPITAL_BROKER_SANDBOX_KEY"] = key.strip()
- *   env["AURA_CAPITAL_BROKER_SANDBOX_SECRET"] = secret.strip()
- *   env.pop("APCA_API_BASE_URL", None)
- *   env.pop("AURA_CAPITAL_SKIP_BROKER_PROBE", None)
- *   env["AURA_CAPITAL_ALPACA_PAPER_CERT_ORDERS"] = "1"
- *   rc = subprocess.call(["npm", "run", "aura:capital-alpaca-paper-cert"], env=env)
- *   sys.exit(rc)
- *   PY
+ *   unset APCA_API_BASE_URL AURA_CAPITAL_SKIP_BROKER_PROBE NODE_TLS_REJECT_UNAUTHORIZED
+ *   printf 'AURA_CAPITAL_BROKER_SANDBOX_KEY (hidden): '
+ *   read -r -s AURA_CAPITAL_BROKER_SANDBOX_KEY; echo
+ *   printf 'AURA_CAPITAL_BROKER_SANDBOX_SECRET (hidden): '
+ *   read -r -s AURA_CAPITAL_BROKER_SANDBOX_SECRET; echo
+ *   export AURA_CAPITAL_BROKER_SANDBOX_KEY AURA_CAPITAL_BROKER_SANDBOX_SECRET
+ *   export AURA_CAPITAL_ALPACA_PAPER_CERT_ORDERS=1
+ *   npm run aura:capital-alpaca-paper-cert
+ *   unset AURA_CAPITAL_BROKER_SANDBOX_KEY AURA_CAPITAL_BROKER_SANDBOX_SECRET
  */
 import { randomUUID } from "node:crypto";
 
@@ -30,6 +27,8 @@ const {
   isForbiddenLiveBrokerBase,
   readSandboxBrokerCredentials,
   probeAlpacaPaperConnectivity,
+  probeAlpacaPaperTlsVerifyOn,
+  tlsVerificationDisabled,
   placeAlpacaPaperOrder,
   cancelAlpacaPaperOrder,
   listOpenAlpacaPaperOrders,
@@ -44,6 +43,17 @@ function fail(msg) {
   process.exitCode = 1;
 }
 
+if (tlsVerificationDisabled()) {
+  fail("NODE_TLS_REJECT_UNAUTHORIZED=0 is forbidden — certificate verification must stay on");
+  process.exit(1);
+}
+
+const tls = await probeAlpacaPaperTlsVerifyOn();
+if (!tls.ok) {
+  fail(`paper-api TLS probe ${tls.reason}`);
+  process.exit(1);
+}
+
 const requestedBase = (process.env.APCA_API_BASE_URL || process.env.AURA_CAPITAL_BROKER_SANDBOX_BASE || "").trim();
 if (requestedBase && isForbiddenLiveBrokerBase(requestedBase)) {
   fail(`production broker base refused (${ALPACA_LIVE_API_BASE} never called)`);
@@ -56,11 +66,12 @@ if (!creds.present) {
     JSON.stringify(
       {
         ok: false,
+        tls,
         productionCalled: false,
         liveTradingHardBlock: true,
         reason: creds.reason,
         founderCommand:
-          "python3 getpass wrapper in script/aura-capital-alpaca-paper-cert.mjs header — never paste keys into chat",
+          "bash read -s wrapper in script/aura-capital-alpaca-paper-cert.mjs header — never paste keys into chat; do not use python3 HTTPS",
       },
       null,
       2,
@@ -124,7 +135,8 @@ const recon = {
 };
 
 const report = {
-  ok: Boolean(before.authOk && before.spyOk && liveGate.hardBlock === true && liveGate.allowed === false),
+  tls,
+  ok: Boolean(tls.ok && before.authOk && before.spyOk && liveGate.hardBlock === true && liveGate.allowed === false),
   productionCalled: false,
   liveTradingHardBlock: true,
   productionShaMustRemain: "13e2644",

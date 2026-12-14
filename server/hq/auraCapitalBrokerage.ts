@@ -190,6 +190,9 @@ async function defaultPaperBrokerFetch(
   url: string,
   init: { method: string; headers: Record<string, string>; body?: string },
 ): Promise<{ ok: boolean; status: number; json: unknown }> {
+  if (tlsVerificationDisabled()) {
+    return { ok: false, status: 0, json: { error: "tls_reject_unauthorized_disabled" } };
+  }
   if (isForbiddenLiveBrokerBase(url) || !urlAllowedForPaper(url)) {
     return { ok: false, status: 0, json: { error: "broker_url_not_allowlisted" } };
   }
@@ -211,6 +214,81 @@ async function defaultPaperBrokerFetch(
 export function sandboxNetworkFetchOrNull(): BrokerHttpFetch | null {
   if (skipBrokerNetworkProbe()) return null;
   return defaultPaperBrokerFetch;
+}
+
+export function tlsVerificationDisabled(): boolean {
+  return (process.env.NODE_TLS_REJECT_UNAUTHORIZED || "").trim() === "0";
+}
+
+/**
+ * Unauthenticated TLS probe. Expect 401 from paper-api if the handshake verified.
+ * Never disables certificate verification. Python 3.9 on this Mac has an empty CA
+ * store (URLError); Node/curl use a real CA bundle and succeed.
+ */
+export async function probeAlpacaPaperTlsVerifyOn(opts?: {
+  fetchImpl?: BrokerHttpFetch | null;
+}): Promise<{
+  ok: boolean;
+  productionCalled: false;
+  tlsVerified: boolean;
+  unauthStatus: number | null;
+  reason: string;
+  skipped: boolean;
+}> {
+  if (tlsVerificationDisabled()) {
+    return {
+      ok: false,
+      productionCalled: false,
+      tlsVerified: false,
+      unauthStatus: null,
+      reason: "tls_reject_unauthorized_disabled",
+      skipped: false,
+    };
+  }
+  if (skipBrokerNetworkProbe() && !opts?.fetchImpl) {
+    return {
+      ok: false,
+      productionCalled: false,
+      tlsVerified: false,
+      unauthStatus: null,
+      reason: "sandbox_probe_skipped",
+      skipped: true,
+    };
+  }
+  const fetchImpl = opts?.fetchImpl ?? sandboxNetworkFetchOrNull();
+  if (!fetchImpl) {
+    return {
+      ok: false,
+      productionCalled: false,
+      tlsVerified: false,
+      unauthStatus: null,
+      reason: "sandbox_fetch_not_injected_fail_closed",
+      skipped: false,
+    };
+  }
+  const url = `${ALPACA_PAPER_API_BASE}/v2/account`;
+  try {
+    const res = await fetchImpl(url, { method: "GET", headers: { accept: "application/json" } });
+    const ok = res.status === 401 || res.status === 403;
+    return {
+      ok,
+      productionCalled: false,
+      tlsVerified: true,
+      unauthStatus: res.status,
+      reason: ok ? "tls_ok_unauth_401" : `tls_handshake_ok_http_${res.status}`,
+      skipped: false,
+    };
+  } catch (e) {
+    const msg = String((e as { message?: string })?.message || e);
+    return {
+      ok: false,
+      productionCalled: false,
+      tlsVerified: false,
+      unauthStatus: null,
+      reason: `tls_verify_failed:${msg.slice(0, 180)}`,
+      skipped: false,
+    };
+  }
 }
 
 export async function probeBrokerSandbox(opts?: {
