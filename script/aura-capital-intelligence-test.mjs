@@ -30,6 +30,7 @@ process.env.AURA_CAPITAL_SKIP_MARKET = "1";
 process.env.AURA_CAPITAL_SKIP_WORKER_PROBE = "1";
 process.env.AURA_CAPITAL_SKIP_BROKER_PROBE = "1";
 process.env.AURA_CAPITAL_ALPACA_PAPER_ROUTING = "false";
+process.env.AURA_CAPITAL_ALPACA_FILL_WAIT_MS = "40";
 process.env.AURA_CAPITAL_AI_ANALYSIS = "false";
 fs.mkdirSync(process.env.IFCDC_DATA_DIR, { recursive: true });
 
@@ -1465,19 +1466,42 @@ assert(snapPaper.liveReadiness.paperRouting.founderVerifiedExternalIsNotThisProc
 
 {
   const { isAlpacaPaperHmacRoutingEnabled, alpacaPaperClientOrderId } = await import("../server/hq/auraCapitalAlpacaPaperRouting.ts");
+  assert(isAlpacaPaperHmacRoutingEnabled() === false, "HMAC→Alpaca routing defaults false even with sandbox keys");
   process.env.AURA_CAPITAL_ALPACA_PAPER_ROUTING = "true";
   await setEmergencyShutdown({ shutdown: false, reason: "resume isolated hmac-alpaca routing test" });
   const prevMaxQty = process.env.AURA_CAPITAL_MAX_POSITION_QTY;
   const prevDaily = process.env.AURA_CAPITAL_MAX_DAILY_TRADES;
   process.env.AURA_CAPITAL_MAX_POSITION_QTY = "100";
   process.env.AURA_CAPITAL_MAX_DAILY_TRADES = "100";
-  assert(isAlpacaPaperHmacRoutingEnabled() === true, "HMAC→Alpaca routing on when keys + flag");
+  assert(isAlpacaPaperHmacRoutingEnabled() === true, "HMAC→Alpaca routing on only with explicit Founder flag");
   const hmacOrders = new Map();
   let hmacPos = 0;
+  let hmacPosts = 0;
+  let spyTradeAt = () => new Date().toISOString();
+  let accountOk = true;
+  let forcePartial = false;
+  const hmacSig = (over = {}) => ({
+    strategy: CAPITAL_STRATEGY,
+    ticker: CAPITAL_SYMBOL,
+    exchange: "NYSE",
+    interval: CAPITAL_TIMEFRAME,
+    action: "buy",
+    qty: 1,
+    price: 601.25,
+    priceSource: "order_price",
+    timeIso: new Date().toISOString(),
+    orderId: "hmac-alpaca-1",
+    deliveryKey: "hmac-alpaca-1",
+    orderIdentityKey: "hmac-alpaca-1",
+    dedupeKey: "hmac-alpaca-1",
+    authMethod: "hmac",
+    ...over,
+  });
   const hmacFetch = async (url, init) => {
     const u = String(url);
     if (u.includes("/v2/account") && !u.includes("orders")) {
-      return { ok: true, status: 200, json: { status: "ACTIVE", cash: "100000", buying_power: "200000", equity: "100000", account_number: "PA12345678" } };
+      if (!accountOk) return { ok: false, status: 500, json: { message: "disconnect" } };
+      return { ok: true, status: 200, json: { status: "ACTIVE", cash: "100000", buying_power: "200000", equity: "100000", account_number: "PA12345678", trading_blocked: false } };
     }
     if (u.includes("/v2/positions/SPY")) {
       return hmacPos > 0 ? { ok: true, status: 200, json: { qty: String(hmacPos) } } : { ok: false, status: 404, json: {} };
@@ -1485,21 +1509,23 @@ assert(snapPaper.liveReadiness.paperRouting.founderVerifiedExternalIsNotThisProc
     if (u.includes("/v2/positions")) return { ok: true, status: 200, json: hmacPos ? [{ symbol: "SPY", qty: String(hmacPos) }] : [] };
     if (u.includes("/v2/clock")) return { ok: true, status: 200, json: { is_open: true, timestamp: new Date().toISOString() } };
     if (u.startsWith(ALPACA_DATA_API_BASE)) {
-      return { ok: true, status: 200, json: { latestTrade: { p: 601.25, t: new Date().toISOString() } } };
+      return { ok: true, status: 200, json: { latestTrade: { p: 601.25, t: spyTradeAt() } } };
     }
     if (u.includes("/v2/orders") && init?.method === "POST") {
+      hmacPosts += 1;
       const body = JSON.parse(init.body || "{}");
       if (hmacOrders.has(body.client_order_id)) return { ok: false, status: 409, json: { message: "duplicate client_order_id" } };
+      const filledQty = forcePartial ? "1" : String(body.qty);
       hmacOrders.set(body.client_order_id, {
         id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-        status: "filled",
-        filled_qty: String(body.qty),
+        status: forcePartial ? "partially_filled" : "filled",
+        filled_qty: filledQty,
         filled_avg_price: "601.25",
         side: body.side,
         client_order_id: body.client_order_id,
       });
-      if (body.side === "buy") hmacPos += Number(body.qty);
-      if (body.side === "sell") hmacPos = Math.max(0, hmacPos - Number(body.qty));
+      if (body.side === "buy") hmacPos += Number(filledQty);
+      if (body.side === "sell") hmacPos = Math.max(0, hmacPos - Number(filledQty));
       return { ok: true, status: 200, json: hmacOrders.get(body.client_order_id) };
     }
     if (u.includes("orders:by_client_order_id")) {
@@ -1510,64 +1536,35 @@ assert(snapPaper.liveReadiness.paperRouting.founderVerifiedExternalIsNotThisProc
     return { ok: false, status: 404, json: {} };
   };
   setPaperBrokerFetchForTests(hmacFetch);
+  const unsigned = await executePaperOrder(hmacSig({ authMethod: "none", orderId: "no-hmac", deliveryKey: "no-hmac", orderIdentityKey: "no-hmac", dedupeKey: "no-hmac" }), randomUUID());
+  assert(unsigned.filled === false && unsigned.reason === "hmac_required_for_alpaca_paper", `unsigned recovered path cannot hit Alpaca (${unsigned.reason})`);
+  assert(hmacPosts === 0, "no Alpaca POST without HMAC");
+  spyTradeAt = () => "2020-01-01T00:00:00.000Z";
+  const stale = await executePaperOrder(hmacSig({ orderId: "stale", deliveryKey: "stale", orderIdentityKey: "stale", dedupeKey: "stale" }), randomUUID());
+  assert(stale.filled === false && stale.reason === "stale_or_unknown_market_data", `stale IEX fail-closed (${stale.reason})`);
+  assert(hmacPosts === 0, "no Alpaca POST on stale market");
+  spyTradeAt = () => new Date().toISOString();
+  accountOk = false;
+  const disconnected = await executePaperOrder(hmacSig({ orderId: "disc", deliveryKey: "disc", orderIdentityKey: "disc", dedupeKey: "disc" }), randomUUID());
+  assert(disconnected.filled === false && disconnected.reason === "connectivity_failure", `disconnect fail-closed (${disconnected.reason})`);
+  assert(hmacPosts === 0, "no Alpaca POST on disconnect");
+  accountOk = true;
   const hmacBuyId = randomUUID();
-  const hmacBuy = await executePaperOrder(
-    {
-      strategy: CAPITAL_STRATEGY,
-      ticker: CAPITAL_SYMBOL,
-      exchange: "NYSE",
-      interval: CAPITAL_TIMEFRAME,
-      action: "buy",
-      qty: 1,
-      price: 601.25,
-      priceSource: "order_price",
-      timeIso: new Date().toISOString(),
-      orderId: "hmac-alpaca-1",
-      deliveryKey: "hmac-alpaca-1",
-      orderIdentityKey: "hmac-alpaca-1",
-      dedupeKey: "hmac-alpaca-1",
-    },
-    hmacBuyId,
-  );
+  const hmacBuy = await executePaperOrder(hmacSig(), hmacBuyId);
   assert(hmacBuy.filled === true && hmacBuy.reason === "alpaca_paper_fill", `HMAC→Alpaca buy filled (${hmacBuy.reason})`);
-  const hmacDup = await executePaperOrder(
-    {
-      strategy: CAPITAL_STRATEGY,
-      ticker: CAPITAL_SYMBOL,
-      exchange: "NYSE",
-      interval: CAPITAL_TIMEFRAME,
-      action: "buy",
-      qty: 1,
-      price: 601.25,
-      priceSource: "order_price",
-      timeIso: new Date().toISOString(),
-      orderId: "hmac-alpaca-1",
-      deliveryKey: "hmac-alpaca-1",
-      orderIdentityKey: "hmac-alpaca-1",
-      dedupeKey: "hmac-alpaca-1",
-    },
-    hmacBuyId,
-  );
+  const postsAfterBuy = hmacPosts;
+  const hmacDup = await executePaperOrder(hmacSig(), hmacBuyId);
   assert(hmacDup.filled === true && hmacDup.reason === "paper_fill_idempotent", "HMAC→Alpaca duplicate signal_id is sqlite+client idempotent");
+  assert(hmacPosts === postsAfterBuy, "idempotent fill does not POST a second Alpaca order");
+  forcePartial = true;
+  const partialId = randomUUID();
+  const partial = await executePaperOrder(hmacSig({ qty: 2, orderId: "partial", deliveryKey: "partial", orderIdentityKey: "partial", dedupeKey: "partial" }), partialId);
+  assert(partial.filled === true && partial.reason === "alpaca_paper_partial_fill" && partial.executedQty === 1, `partial-fill recovery (${partial.reason} qty=${partial.executedQty})`);
+  const partialAgain = await executePaperOrder(hmacSig({ qty: 2, orderId: "partial", deliveryKey: "partial", orderIdentityKey: "partial", dedupeKey: "partial" }), partialId);
+  assert(partialAgain.reason === "paper_fill_idempotent", "restart recovery does not double-fill partial");
+  forcePartial = false;
   await setEmergencyShutdown({ shutdown: true, reason: "hmac routing shutdown drill" });
-  const hmacShut = await executePaperOrder(
-    {
-      strategy: CAPITAL_STRATEGY,
-      ticker: CAPITAL_SYMBOL,
-      exchange: "NYSE",
-      interval: CAPITAL_TIMEFRAME,
-      action: "buy",
-      qty: 1,
-      price: 601.25,
-      priceSource: "order_price",
-      timeIso: new Date().toISOString(),
-      orderId: "hmac-alpaca-shut",
-      deliveryKey: "hmac-alpaca-shut",
-      orderIdentityKey: "hmac-alpaca-shut",
-      dedupeKey: "hmac-alpaca-shut",
-    },
-    randomUUID(),
-  );
+  const hmacShut = await executePaperOrder(hmacSig({ orderId: "hmac-alpaca-shut", deliveryKey: "hmac-alpaca-shut", orderIdentityKey: "hmac-alpaca-shut", dedupeKey: "hmac-alpaca-shut" }), randomUUID());
   assert(hmacShut.filled === false && hmacShut.reason === "emergency_shutdown", "emergency shutdown blocks HMAC→Alpaca");
   await setEmergencyShutdown({ shutdown: false, reason: "resume after hmac routing shutdown drill" });
   process.env.AURA_CAPITAL_ALPACA_PAPER_ROUTING = "false";

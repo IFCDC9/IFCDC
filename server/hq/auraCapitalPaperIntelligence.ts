@@ -432,31 +432,30 @@ async function defaultMarketFetch(url: string): Promise<{ ok: boolean; text: str
 }
 
 function unknownFeed(partial: Partial<ObservedSpyFeed> & { source: string; bodyText?: string }): ObservedSpyFeed {
-  const bodyKind = classifyMarketBody(partial.bodyText || "", partial.contentType);
-  const { bodyText: _ignored, ...rest } = partial;
-  void _ignored;
+  const { bodyText, ...rest } = partial;
+  const bodyKind = rest.bodyKind ?? classifyMarketBody(bodyText || "", rest.contentType);
   return {
-    bars: [],
+    bars: rest.bars ?? [],
+    source: rest.source,
     label: "unknown",
     status: "unknown",
     dashboardLabel: "Unknown",
-    probedAt: new Date().toISOString(),
-    httpStatus: null,
-    contentType: null,
-    blockReason: null,
-    lastBarDate: null,
+    probedAt: rest.probedAt ?? new Date().toISOString(),
+    httpStatus: rest.httpStatus ?? null,
+    contentType: rest.contentType ?? null,
+    blockReason: rest.blockReason ?? null,
+    lastBarDate: rest.lastBarDate ?? null,
     notLiveQuote: true,
     failClosed: true,
     liveQuote: false,
     bodyKind,
     connectivityResolved: false,
-    connectivityEvidence: bodyKind === "html" ? "HTML challenge or non-CSV body — fail-closed Unknown" : `Unknown feed (${partial.blockReason || partial.source})`,
-    alternativesTried: MARKET_DATA_ALTERNATIVES_TRIED,
-    ...rest,
-    dashboardLabel: "Unknown",
-    notLiveQuote: true,
-    liveQuote: false,
-    failClosed: true,
+    connectivityEvidence:
+      rest.connectivityEvidence ??
+      (bodyKind === "html"
+        ? "HTML challenge or non-CSV body — fail-closed Unknown"
+        : `Unknown feed (${rest.blockReason || rest.source})`),
+    alternativesTried: rest.alternativesTried ?? MARKET_DATA_ALTERNATIVES_TRIED,
   };
 }
 

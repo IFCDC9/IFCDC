@@ -462,25 +462,39 @@ export interface PaperSandboxOrderGate {
 
 export function evaluatePaperSandboxOrderGate(opts: {
   emergencyShutdown?: boolean;
+  action?: "buy" | "sell";
   qty: number;
   estimatedPrice: number | null;
   maxPositionQty: number;
   maxNotional: number;
+  currentPositionQty?: number;
+  cash?: number | null;
+  dailyFilledTrades?: number;
+  maxDailyTrades?: number;
   staleMarket?: boolean;
   connectivityOk?: boolean;
   duplicateClientOrderId?: boolean;
 }): PaperSandboxOrderGate {
   const reasons: string[] = [];
+  const side = opts.action === "sell" ? "sell" : "buy";
   if (opts.emergencyShutdown) reasons.push("emergency_shutdown");
   if (opts.duplicateClientOrderId) reasons.push("duplicate_client_order_id");
   if (opts.staleMarket) reasons.push("stale_or_unknown_market_data");
   if (opts.connectivityOk === false) reasons.push("connectivity_failure");
   if (!Number.isFinite(opts.qty) || opts.qty <= 0) reasons.push("qty_invalid");
   if (opts.qty > opts.maxPositionQty) reasons.push("max_position_qty");
+  const current = Number(opts.currentPositionQty ?? 0);
+  if (side === "buy" && current + opts.qty > opts.maxPositionQty) reasons.push("position_limit");
   const px = opts.estimatedPrice;
   if (px == null || !(px > 0)) reasons.push("stale_or_unknown_market_data");
   else if (opts.qty * px > opts.maxNotional) reasons.push("max_notional");
   if (opts.maxNotional <= 0) reasons.push("max_notional_fail_closed");
+  if (side === "buy" && opts.cash != null && px != null && px > 0 && opts.cash < opts.qty * px) {
+    reasons.push("insufficient_paper_cash");
+  }
+  if (opts.maxDailyTrades != null && Number(opts.dailyFilledTrades ?? 0) >= opts.maxDailyTrades) {
+    reasons.push("daily_trade_limit");
+  }
   return { ok: reasons.length === 0, reasons };
 }
 

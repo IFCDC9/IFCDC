@@ -5,7 +5,7 @@
 **Readiness to merge/deploy:** **FALSE**  
 **Production SHA (must remain live):** `13e2644` (`builtAt` 2026-12-14T15:30:03.991Z)  
 **Rollback SHA:** `13e2644`  
-**Would-be Manual Deploy SHA (isolated, NOT live):** `2344d826166b90b50f586084f8bac5110ee26922` on `feat/aura-capital-127-128-129-integrate`. Production remains `13e2644`. **Do not merge.** Auto-Deploy still Unknown to this agent.  
+**Would-be Manual Deploy SHA:** isolated PR #130 branch HEAD after defect fix (do not merge). Production remains `13e2644`. Rollback: Manual Deploy `13e2644`. Restore rehearsal: existing v2 `2026-12-09T12:04:32Z` (integrity-only, not DR). **Do not** enable upload flags. Auto-Deploy still Unknown to this agent.  
 **Live trading:** DISABLED. `LIVE_TRADING_HARD_BLOCK` stays true.  
 **R2 30-day lock:** not unlocked, not changed. Historical outbox not resent.
 

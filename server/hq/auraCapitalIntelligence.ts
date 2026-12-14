@@ -105,6 +105,7 @@ export interface CapitalSignal {
   deliveryKey: string | null;
   orderIdentityKey: string;
   dedupeKey: string;
+  authMethod?: "hmac" | "passphrase" | "none" | string | null;
 }
 
 export interface WebhookAuthResult {
@@ -2099,7 +2100,8 @@ async function replayQueuedSignals(): Promise<number> {
     order_identity_key: string;
     dedupe_key: string;
     exchange: string | null;
-  }>(`SELECT id, action, qty, price, price_source, signal_time, order_id, delivery_key, order_identity_key, dedupe_key, exchange
+    auth_method: string | null;
+  }>(`SELECT id, action, qty, price, price_source, signal_time, order_id, delivery_key, order_identity_key, dedupe_key, exchange, auth_method
       FROM aura_capital_signals WHERE status IN ('queued', 'alpaca_paper_pending') ORDER BY received_at ASC`);
   const rows = Array.isArray(queued) ? queued : [];
   let n = 0;
@@ -2126,6 +2128,7 @@ async function replayQueuedSignals(): Promise<number> {
       deliveryKey: row.delivery_key,
       orderIdentityKey: row.order_identity_key,
       dedupeKey: row.dedupe_key,
+      authMethod: row.auth_method,
     };
     await processQueuedPaper(signal, row.id);
     n += 1;
@@ -2289,6 +2292,30 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
   let adj = applyPaperFillAdjustments(signal.action === "close" ? "sell" : signal.action, signal.price);
   let venue: "alpaca_paper" | "sqlite_sim" = "sqlite_sim";
   if (isAlpacaPaperHmacRoutingEnabled()) {
+    const authRow = await dbPre.get<{ auth_method: string | null }>(
+      `SELECT auth_method FROM aura_capital_signals WHERE id = ?`,
+      signalId,
+    );
+    const authMethod = signal.authMethod || authRow?.auth_method || null;
+    const posRow = await dbPre.get<{ qty: number }>(
+      "SELECT qty FROM aura_capital_paper_positions WHERE ticker = ? AND ledger_namespace = ?",
+      CAPITAL_SYMBOL,
+      CAPITAL_LEDGER_NAMESPACE,
+    );
+    const cashRowPre = await dbPre.get<{ cash_after: number }>(
+      `SELECT cash_after FROM aura_capital_paper_ledger
+       WHERE ledger_namespace = ? AND fund_class = ?
+       ORDER BY created_at DESC LIMIT 1`,
+      CAPITAL_LEDGER_NAMESPACE,
+      CAPITAL_FUND_CLASS,
+    );
+    const sincePre = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const dailyPre = await dbPre.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM aura_capital_paper_orders
+       WHERE created_at >= ? AND status = 'filled' AND ledger_namespace = ?`,
+      sincePre,
+      CAPITAL_LEDGER_NAMESPACE,
+    );
     const routed = await routeHmacSignalToAlpacaPaper({
       signalId,
       action: signal.action,
@@ -2297,6 +2324,12 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
       emergencyShutdown: capitalEmergencyShutdownLatch || (await isEmergencyShutdown()),
       maxPositionQty: maxQty,
       maxNotional,
+      maxDailyTrades: maxDaily,
+      dailyFilledTrades: Number(dailyPre?.c ?? 0),
+      ledgerPositionQty: Number(posRow?.qty ?? 0),
+      ledgerCash: Number(cashRowPre?.cash_after ?? 0),
+      authMethod,
+      timeoutMs: envInt("AURA_CAPITAL_ALPACA_FILL_WAIT_MS", 8_000),
     });
     if (!routed.filled) {
       if (routed.reason === "alpaca_paper_pending") {
@@ -2479,8 +2512,8 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
       return {
         filled: true as const,
         reason:
-          fillSim.reason === "paper_partial_fill"
-            ? "paper_partial_fill"
+          fillSim.reason === "paper_partial_fill" || fillSim.reason === "alpaca_paper_partial_fill"
+            ? fillSim.reason
             : fillSim.reason === "alpaca_paper_fill" || fillSim.reason === "alpaca_paper_idempotent"
               ? fillSim.reason
               : "paper_fill",

@@ -48,7 +48,7 @@
 | Paper intelligence on existing Command Center | PASS — no second dashboard; snapshot.intelligence |
 | Observed vs AI labels | PASS — Stooq public CSV observed/Unknown; `@ifcdc/aura-ai` ai_generated; AI default off (no extra spend) |
 | Market-data provider (isolated integrate #127+#128+#129) | PASS — Alpaca IEX is the authorized runtime feed; Stooq is fail-closed / injected-test only (not default); JS/HTML fail-closed Unknown; no Yahoo scrape; no paid SIP; TV strategy unchanged; live hard-block true |
-| HMAC → Alpaca PAPER routing (isolated, not live SHA 13e2644) | PASS — `AURA_CAPITAL_ALPACA_PAPER_ROUTING=true` + paper keys; client_order_id `tv-{signalId}`; duplicate 409 recon; emergency shutdown; capital limits; sqlite ledger `venue=alpaca_paper`; pending recon via `alpaca_paper_pending`; live brokerage throw remains |
+| HMAC → Alpaca PAPER routing (isolated, not live SHA 13e2644) | PASS — flag **defaults false** if keys exist; explicit `AURA_CAPITAL_ALPACA_PAPER_ROUTING=true` required; HMAC provenance required including queued/recovered; IEX freshness + connectivity probed (not hardcoded healthy); capital/daily/cash/position/shutdown **before** submit; client_order_id `tv-{signalId}` idempotent; partial-fill + restart recon; live brokerage throw remains |
 | Econ calendar | Unknown — no public feed |
 | Round-trip analytics + SPY B&amp;H | PASS — insufficient_data when short history; never invents live prices |
 | Loss / preservation halt | PASS — unit + paper emergency shutdown path; live hard-block unchanged |

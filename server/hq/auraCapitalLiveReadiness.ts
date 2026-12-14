@@ -12,6 +12,7 @@ import {
   probeBrokerSandbox,
   type BrokerHttpFetch,
 } from "./auraCapitalBrokerage";
+import { isAlpacaPaperHmacRoutingEnabled } from "./auraCapitalAlpacaPaperRouting";
 
 export const CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE = "AURA_CAPITAL_FOUNDER_PERSONAL_LIVE_READINESS";
 export const CAPITAL_LIVE_READINESS_FUND_CLASS = "FOUNDER_PERSONAL_LIVE_READINESS";
@@ -233,9 +234,11 @@ export async function getLiveReadinessSnapshot(opts?: {
     paperTls,
     founderVerifiedPaper: FOUNDER_VERIFIED_ALPACA_PAPER,
     paperRouting: {
-      hmacToAlpacaPaper: true,
-      venueWhenKeysPresent: "alpaca_paper",
-      venueWhenKeysUnset: "sqlite_sim",
+      hmacToAlpacaPaper: isAlpacaPaperHmacRoutingEnabled(),
+      requiresExplicitFounderFlag: true,
+      flag: "AURA_CAPITAL_ALPACA_PAPER_ROUTING",
+      venueWhenFlagAndHmac: "alpaca_paper",
+      venueWhenFlagOff: "sqlite_sim",
       liveBrokerage: "blocked",
       founderVerifiedExternalIsNotThisProcess: true,
       tvHmacIsIngressNotFill: true,

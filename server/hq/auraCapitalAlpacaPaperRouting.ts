@@ -2,32 +2,46 @@
  * HQ-process TradingView HMAC → Alpaca PAPER order routing.
  * Cloud HQ only (not Founder laptop). Live brokerage remains hard-blocked.
  * Personal paper ledger AURA_CAPITAL_PAPER / FOUNDER_PERSONAL_PAPER_TRADING.
+ *
+ * Routing is Founder-activated only: AURA_CAPITAL_ALPACA_PAPER_ROUTING must be
+ * exactly true/1/yes/on. Keys present does not enable routing.
  */
 import {
   evaluatePaperSandboxOrderGate,
   getAlpacaPaperOrderByClientId,
   getAlpacaPaperPositionQty,
   placeAlpacaPaperOrder,
-  readSandboxBrokerCredentials,
+  probeAlpacaPaperConnectivity,
   waitForAlpacaPaperFill,
 } from "./auraCapitalBrokerage";
 
 export const ALPACA_PAPER_HMAC_CLIENT_PREFIX = "tv-";
 export const ALPACA_PAPER_VENUE = "alpaca_paper" as const;
 export const SQLITE_SIM_VENUE = "sqlite_sim" as const;
+export const ALPACA_IEX_OPEN_STALE_MS = 15 * 60 * 1000;
+export const ALPACA_IEX_CLOSED_STALE_MS = 4 * 24 * 60 * 60 * 1000;
 
 export function alpacaPaperClientOrderId(signalId: string): string {
   const compact = String(signalId || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 45);
   return `${ALPACA_PAPER_HMAC_CLIENT_PREFIX}${compact}`.slice(0, 48);
 }
 
+/** Explicit Founder flag only. Sandbox credentials must not auto-enable routing. */
 export function isAlpacaPaperHmacRoutingEnabled(): boolean {
   const v = (process.env.AURA_CAPITAL_ALPACA_PAPER_ROUTING || "").trim().toLowerCase();
-  if (["0", "false", "no", "off"].includes(v)) return false;
-  const creds = readSandboxBrokerCredentials();
-  if (!creds.present) return false;
-  if (["1", "true", "yes", "on"].includes(v)) return true;
-  return true;
+  return v === "1" || v === "true" || v === "yes" || v === "on";
+}
+
+export function alpacaPaperIexIsFresh(opts: {
+  spyOk?: boolean;
+  spyLast?: number | null;
+  spyAgeMs?: number | null;
+  clockOpen?: boolean | null;
+}): boolean {
+  if (!opts.spyOk || !(opts.spyLast && opts.spyLast > 0)) return false;
+  if (opts.spyAgeMs == null || !Number.isFinite(opts.spyAgeMs) || opts.spyAgeMs < 0) return false;
+  const maxAge = opts.clockOpen ? ALPACA_IEX_OPEN_STALE_MS : ALPACA_IEX_CLOSED_STALE_MS;
+  return opts.spyAgeMs <= maxAge;
 }
 
 export async function routeHmacSignalToAlpacaPaper(opts: {
@@ -38,6 +52,11 @@ export async function routeHmacSignalToAlpacaPaper(opts: {
   emergencyShutdown: boolean;
   maxPositionQty: number;
   maxNotional: number;
+  maxDailyTrades: number;
+  dailyFilledTrades: number;
+  ledgerPositionQty: number;
+  ledgerCash: number;
+  authMethod: string | null | undefined;
   timeoutMs?: number;
 }): Promise<{
   filled: boolean;
@@ -45,9 +64,11 @@ export async function routeHmacSignalToAlpacaPaper(opts: {
   executedQty?: number;
   fillPrice?: number;
   duplicate: boolean;
+  partial: boolean;
   venue: typeof ALPACA_PAPER_VENUE;
   productionCalled: false;
   clientOrderId: string;
+  submitted: boolean;
 }> {
   const clientOrderId = alpacaPaperClientOrderId(opts.signalId);
   const empty = {
@@ -55,24 +76,54 @@ export async function routeHmacSignalToAlpacaPaper(opts: {
     productionCalled: false as const,
     clientOrderId,
     duplicate: false,
+    partial: false,
+    submitted: false,
   };
+  if (String(opts.authMethod || "").toLowerCase() !== "hmac") {
+    return { ...empty, filled: false, reason: "hmac_required_for_alpaca_paper" };
+  }
   if (opts.emergencyShutdown) {
     return { ...empty, filled: false, reason: "emergency_shutdown" };
   }
+
+  const conn = await probeAlpacaPaperConnectivity({ useCache: false });
+  const connectivityOk = Boolean(
+    conn.authOk && conn.productionCalled === false && conn.tradingBlocked !== true && conn.calledNetwork,
+  );
+  if (!connectivityOk) {
+    return { ...empty, filled: false, reason: "connectivity_failure" };
+  }
+  const fresh = alpacaPaperIexIsFresh({
+    spyOk: conn.spyOk,
+    spyLast: conn.spyLast,
+    spyAgeMs: conn.spyAgeMs,
+    clockOpen: conn.clockOpen,
+  });
+  if (!fresh) {
+    return { ...empty, filled: false, reason: "stale_or_unknown_market_data" };
+  }
+  const brokerPos = await getAlpacaPaperPositionQty({ requireNetwork: true, symbol: "SPY" });
   const side = opts.action === "buy" ? "buy" : "sell";
-  const pos = await getAlpacaPaperPositionQty({ requireNetwork: true, symbol: "SPY" });
-  if (side === "sell" && pos.qty <= 0) {
+  const cumulativeQty = Math.max(opts.ledgerPositionQty, brokerPos.qty);
+  if (side === "sell" && cumulativeQty <= 0) {
     return { ...empty, filled: false, reason: "would_open_short" };
   }
-  const qty = side === "sell" ? Math.min(opts.qty, pos.qty || opts.qty) : opts.qty;
+  const qty = side === "sell" ? Math.min(opts.qty, cumulativeQty || opts.qty) : opts.qty;
+  const cash = conn.cash != null ? Math.min(opts.ledgerCash, conn.cash) : opts.ledgerCash;
+  const px = conn.spyLast && conn.spyLast > 0 ? conn.spyLast : opts.price;
   const gate = evaluatePaperSandboxOrderGate({
     emergencyShutdown: opts.emergencyShutdown,
+    action: side,
     qty,
-    estimatedPrice: opts.price,
+    estimatedPrice: px,
     maxPositionQty: opts.maxPositionQty,
     maxNotional: opts.maxNotional,
-    staleMarket: false,
-    connectivityOk: true,
+    currentPositionQty: cumulativeQty,
+    cash,
+    dailyFilledTrades: opts.dailyFilledTrades,
+    maxDailyTrades: opts.maxDailyTrades,
+    staleMarket: !fresh,
+    connectivityOk,
     duplicateClientOrderId: false,
   });
   if (!gate.ok) {
@@ -81,6 +132,7 @@ export async function routeHmacSignalToAlpacaPaper(opts: {
 
   const existing = await getAlpacaPaperOrderByClientId({ requireNetwork: true, clientOrderId });
   let duplicate = Boolean(existing.ok && existing.status);
+  let submitted = Boolean(duplicate);
   if (!existing.ok) {
     const placed = await placeAlpacaPaperOrder({
       requireNetwork: true,
@@ -91,8 +143,9 @@ export async function routeHmacSignalToAlpacaPaper(opts: {
       timeInForce: "day",
     });
     duplicate = placed.reason === "paper_order_duplicate_client_id";
+    submitted = placed.ok || duplicate;
     if (!placed.ok && !duplicate) {
-      return { ...empty, filled: false, reason: placed.reason, duplicate };
+      return { ...empty, filled: false, reason: placed.reason, duplicate, submitted: false };
     }
   }
 
@@ -103,21 +156,37 @@ export async function routeHmacSignalToAlpacaPaper(opts: {
     timeoutMs: opts.timeoutMs ?? 8_000,
     pollMs: 250,
   });
-  if (!filledWait.filled || !(filledWait.filledAvgPrice && filledWait.filledAvgPrice > 0)) {
+  const filledQty = filledWait.filledQty || 0;
+  const avg = filledWait.filledAvgPrice;
+  if (filledWait.filled && avg && avg > 0) {
     return {
       ...empty,
-      filled: false,
-      reason: "alpaca_paper_pending",
+      filled: true,
+      reason: duplicate ? "alpaca_paper_idempotent" : "alpaca_paper_fill",
       duplicate,
-      executedQty: filledWait.filledQty || 0,
+      submitted,
+      executedQty: filledQty || qty,
+      fillPrice: avg,
+    };
+  }
+  if (filledQty > 0 && avg && avg > 0) {
+    return {
+      ...empty,
+      filled: true,
+      partial: true,
+      reason: "alpaca_paper_partial_fill",
+      duplicate,
+      submitted,
+      executedQty: filledQty,
+      fillPrice: avg,
     };
   }
   return {
     ...empty,
-    filled: true,
-    reason: duplicate ? "alpaca_paper_idempotent" : "alpaca_paper_fill",
+    filled: false,
+    reason: "alpaca_paper_pending",
     duplicate,
-    executedQty: filledWait.filledQty || qty,
-    fillPrice: filledWait.filledAvgPrice,
+    submitted,
+    executedQty: filledQty,
   };
 }
