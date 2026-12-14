@@ -46,6 +46,7 @@
 | Founder HQ API flags-off | PASS — authenticated GET command-center/signals/ledger/audit **200** read-only; unauthenticated **401**; shutdown/webhook **503** `module_disabled` |
 | Paper intelligence on existing Command Center | PASS — no second dashboard; snapshot.intelligence |
 | Observed vs AI labels | PASS — Stooq public CSV observed/Unknown; `@ifcdc/aura-ai` ai_generated; AI default off (no extra spend) |
+| Market-data provider (isolated, post-#125 / #127 on origin/main 13e2644 lineage) | PASS — Stooq only at runtime; JS/HTML fail-closed Unknown with bodyKind + evidence; 2026-12-14 datacenter-like probe: CSV URL returned HTML; TOS-clean no-key alternatives did not yield SPY OHLCV; no Yahoo scrape; no unofficial Cboe/Nasdaq CDN as a quote source; no paid/new keys; TV strategy unchanged; live hard-block true |
 | Econ calendar | Unknown — no public feed |
 | Round-trip analytics + SPY B&amp;H | PASS — insufficient_data when short history; never invents live prices |
 | Loss / preservation halt | PASS — unit + paper emergency shutdown path; live hard-block unchanged |

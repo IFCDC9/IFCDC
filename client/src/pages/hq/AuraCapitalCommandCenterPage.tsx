@@ -357,17 +357,37 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                         <dd>{asText(auto.lastRejectedRationale)}</dd>
                       </dl>
                     </HqPanel>
-                    <HqPanel title="Market intelligence" subtitle="Observed public data vs AI — never invented as live quotes">
+                    <HqPanel
+                      title="Market intelligence"
+                      subtitle="Stooq public CSV only. JS challenge = Unknown (fail-closed). Never a live quote. No Yahoo scrape. No paid keys."
+                    >
+                      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
+                        <StatusBadge
+                          label={`DASHBOARD · ${asText(market.dashboardLabel, "Unknown")}`}
+                          variant={asText(market.dashboardLabel, "Unknown") === "Observed" ? "success" : "warning"}
+                        />
+                        <StatusBadge label="NOT A LIVE QUOTE" variant="muted" />
+                        <StatusBadge label="LIVE BROKERAGE HARD-BLOCK" variant="danger" />
+                      </div>
                       <p style={{ fontSize: "0.8rem", color: "var(--hq-gold)" }}>
-                        Observed label: {asText(market.label)} · status {asText(market.status)} · source {asText(market.source)}
+                        Label {asText(market.label)} · status {asText(market.status)} · source {asText(market.source, "stooq")}
+                        {market.blockReason ? ` · block ${asText(market.blockReason)}` : ""}
+                        {market.bodyKind ? ` · body ${asText(market.bodyKind)}` : ""}
+                        {` · resolved ${asText(market.connectivityResolved, "false")}`}
                       </p>
                       <dl className="hq-dl">
                         <dt>SPY last close (observed)</dt>
-                        <dd>{market.lastClose == null ? "Unknown" : asText(market.lastClose)}</dd>
+                        <dd>{market.lastClose == null || asText(market.dashboardLabel, "Unknown") === "Unknown" ? "Unknown" : asText(market.lastClose)}</dd>
                         <dt>Trend / vol / volume</dt>
                         <dd>
-                          {asText(market.trend)} · vol {market.realizedVolPct == null ? "Unknown" : asText(market.realizedVolPct)}% ·
+                          {asText(market.trend, "unknown")} · vol {market.realizedVolPct == null ? "Unknown" : asText(market.realizedVolPct)}% ·
                           avg vol {market.avgVolume == null ? "Unknown" : asText(market.avgVolume)}
+                        </dd>
+                        <dt>Connectivity evidence</dt>
+                        <dd>{asText(market.connectivityEvidence, "Unknown — no public SPY CSV observed this process")}</dd>
+                        <dt>Provider decision</dt>
+                        <dd>
+                          Stooq public CSV authorized; fail-closed Unknown if blocked. Yahoo unofficial, Cboe/Nasdaq website JSON, and vendor API keys are not used. TOS-clean no-key alternatives (FRED without key, NASDAQ listed.txt, SSGA HTML) did not yield SPY OHLCV.
                         </dd>
                         <dt>Econ calendar</dt>
                         <dd>Unknown — no public econ feed wired</dd>

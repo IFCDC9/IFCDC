@@ -1076,8 +1076,15 @@ const {
   observedMarketStats,
   capitalNotifyKindEnabled,
   setCapitalMarketFetchForTests,
+  clearCapitalMarketCacheForTests,
   setCapitalAuraChatForTests,
   getPaperIntelligenceSnapshot,
+  fetchObservedSpyDaily,
+  MARKET_DATA_PROVIDER_DECISION,
+  MARKET_DATA_ALTERNATIVES_TRIED,
+  STOOQ_SPY_DAILY_CSV,
+  isAuthorizedStooqCsvUrl,
+  classifyMarketBody,
   createResearchProposal,
   reviewResearchProposal,
   harvestRejectedLessons,
@@ -1121,12 +1128,62 @@ assert(stooqBlockReason("<!DOCTYPE html><html>verify your browser", "text/html",
 assert(stooqBlockReason("Date,Open,High,Low,Close,Volume\n2026-01-01,1,1,1,1,1\n", "text/csv", 200) == null, "valid Stooq CSV is not blocked");
 assert(csvBars.length === 2 && observedMarketStats(csvBars).label === "observed", "stooq csv observed");
 assert(observedMarketStats([]).status === "insufficient_data", "empty bars unknown");
+assert(MARKET_DATA_PROVIDER_DECISION.paidKeys === false, "no paid market-data keys");
+assert(MARKET_DATA_PROVIDER_DECISION.additionalExpenses === false, "no additional market-data expenses");
+assert(MARKET_DATA_PROVIDER_DECISION.tvStrategyUnchanged === true, "TV strategy stays locked");
+assert(MARKET_DATA_PROVIDER_DECISION.whenStooqBlocked === "fail_closed_unknown", "blocked Stooq is Unknown");
+assert(isAuthorizedStooqCsvUrl(STOOQ_SPY_DAILY_CSV) === true, "authorized Stooq CSV URL");
+assert(isAuthorizedStooqCsvUrl("https://query1.finance.yahoo.com/v8/finance/chart/SPY") === false, "Yahoo unofficial URL rejected");
+assert(
+  stooqBlockReason("<!DOCTYPE html><html>verify your browser</html>", "text/html", 200) === "stooq_javascript_challenge",
+  "JS challenge detected",
+);
+assert(parseStooqCsv("<!DOCTYPE html>\nDate,Open,High,Low,Close,Volume\n2026-01-01,1,1,1,1,1").length === 0, "HTML is not parsed as CSV");
 
-setCapitalMarketFetchForTests(async () => ({
-  ok: true,
-  status: 200,
-  text: "Date,Open,High,Low,Close,Volume\n2026-01-01,400,401,399,400,1000\n2026-01-02,400,405,398,404,1100\n",
-}));
+clearCapitalMarketCacheForTests();
+const challengeUrls = [];
+setCapitalMarketFetchForTests(async (url) => {
+  challengeUrls.push(url);
+  return {
+    ok: true,
+    status: 200,
+    contentType: "text/html",
+    text: "<!DOCTYPE html><html><body>Just a moment... verify your browser</body></html>",
+  };
+});
+const blocked = await fetchObservedSpyDaily();
+assert(challengeUrls.length === 1 && challengeUrls[0] === STOOQ_SPY_DAILY_CSV, "challenge probe hits Stooq CSV only");
+assert(blocked.status === "unknown" && blocked.dashboardLabel === "Unknown", "JS challenge fail-closed Unknown");
+assert(blocked.blockReason === "stooq_javascript_challenge", "blockReason is stooq_javascript_challenge");
+assert(blocked.bars.length === 0 && blocked.lastBarDate == null, "challenge does not invent prices");
+assert(blocked.liveQuote === false && blocked.notLiveQuote === true, "challenge feed is not a live quote");
+assert(classifyMarketBody("<!DOCTYPE html><html>", "text/html") === "html", "HTML body classified html");
+assert(classifyMarketBody("Date,Open,High,Low,Close,Volume\n2026-01-01,1,1,1,1,1", "text/csv") === "csv", "CSV body classified csv");
+assert(blocked.bodyKind === "html" && blocked.connectivityResolved === false, "HTML challenge stays unresolved Unknown");
+assert(String(blocked.connectivityEvidence || "").includes("HTML"), "evidence records HTML not CSV");
+assert(
+  Array.isArray(blocked.alternativesTried) &&
+    blocked.alternativesTried.some((row) => row.id === "fred_sp500_csv_no_key" && row.authorizedRuntime === false) &&
+    blocked.alternativesTried.some((row) => row.id === "nasdaq_trader_listed_txt" && row.result === "symbols_only_no_prices"),
+  "TOS-clean alternatives documented without becoming quote sources",
+);
+assert(
+  MARKET_DATA_ALTERNATIVES_TRIED.every((row) => row.id !== "yahoo_unofficial") && MARKET_DATA_PROVIDER_DECISION.rejected.some((row) => row.id === "yahoo_unofficial"),
+  "Yahoo unofficial remains rejected",
+);
+setCapitalMarketFetchForTests(null);
+clearCapitalMarketCacheForTests();
+
+const csvUrls = [];
+setCapitalMarketFetchForTests(async (url) => {
+  csvUrls.push(url);
+  return {
+    ok: true,
+    status: 200,
+    contentType: "text/csv",
+    text: "Date,Open,High,Low,Close,Volume\n2026-01-01,400,401,399,400,1000\n2026-01-02,400,405,398,404,1100\n",
+  };
+});
 setCapitalAuraChatForTests(async () => "AI: paper-only literacy note. Not a live quote.");
 process.env.AURA_CAPITAL_AI_ANALYSIS = "true";
 const ai = await generateAiMarketCommentary({ trend: "up", realizedVolPct: 12, lastClose: 404, sampleSize: 2 });
@@ -1150,7 +1207,11 @@ assert(intelSnap.liveTrading.enabled === false && intelSnap.liveHardBlock === tr
 assert(intelSnap.strategyLocked === true, "intel snapshot strategy locked");
 assert(intelSnap.activeStrategy === CAPITAL_STRATEGY, "intel snapshot uses locked strategy name");
 assert(intelSnap.performance.outOfSample.status === "insufficient_data", "short history overfitting caution");
-assert(intelSnap.market.label === "observed" || intelSnap.market.label === "unknown", "market labeled observed or unknown");
+assert(csvUrls.every((u) => u === STOOQ_SPY_DAILY_CSV) && csvUrls.length >= 1, "snapshot market fetch is Stooq CSV only");
+assert(intelSnap.market.label === "observed" && intelSnap.market.dashboardLabel === "Observed", "mocked CSV labeled Observed");
+assert(intelSnap.market.liveQuote === false && intelSnap.market.notLiveQuote === true, "observed CSV is still not a live quote");
+assert(intelSnap.market.bodyKind === "csv" && intelSnap.market.connectivityResolved === true, "mocked CSV is resolved Observed");
+assert(intelSnap.market.providerDecision.yahooUnofficial === false, "Yahoo unofficial disabled");
 assert(intelSnap.aiCommentary.via === "@ifcdc/aura-ai", "AI path is @ifcdc/aura-ai");
 assert(intelSnap.notifyFlags.via === "@ifcdc/notifications", "notify via @ifcdc/notifications");
 const snap2 = await getCommandCenterSnapshot("https://ifcdc.org");
