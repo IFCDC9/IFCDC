@@ -231,6 +231,36 @@ export function configureBackupConnection(db: Database.Database): void {
   db.pragma("mmap_size = 0");
 }
 
+/**
+ * Transactionally consistent snapshot of a live (including WAL) sqlite file.
+ * VACUUM INTO copies committed pages into a new standalone database — never
+ * a raw copy of ifcdc.db that omits -wal/-shm.
+ */
+export function snapshotSqliteConsistent(sourcePath: string, destPath: string): void {
+  const source = path.resolve(sourcePath);
+  const dest = path.resolve(destPath);
+  if (source === dest) throw new Error("snapshot_refuses_same_path");
+  if (!fs.existsSync(source)) throw new Error("Database file not found");
+  if (fs.existsSync(dest)) throw new Error("snapshot_refuses_existing_destination");
+  const db = new Database(source, { fileMustExist: true });
+  try {
+    configureBackupConnection(db);
+    db.prepare("VACUUM INTO ?").run(dest);
+  } finally {
+    db.close();
+  }
+}
+
+function unlinkSqliteWalSidecars(dbPath: string): void {
+  for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+    try {
+      if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
+    } catch {
+      /* sidecars may be absent */
+    }
+  }
+}
+
 function assertBackupHeader(header: Buffer): void {
   if (header.length < HEADER_BYTES || !header.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)) {
     throw new Error("Database backup stopped: encrypted payload is not readable");
@@ -1422,7 +1452,18 @@ export async function restoreFromBackup(snapshotId: string, actorEmail?: string)
 
   const dest = getDbPath();
   const preRestore = await createDatabaseBackup(actorEmail ?? "pre-restore");
-  fs.copyFileSync(snap.file_path, dest);
+  const incoming = `${dest}.vacuum-restore-${crypto.randomUUID()}`;
+  try {
+    snapshotSqliteConsistent(snap.file_path, incoming);
+    unlinkSqliteWalSidecars(dest);
+    fs.renameSync(incoming, dest);
+  } finally {
+    try {
+      if (fs.existsSync(incoming)) fs.unlinkSync(incoming);
+    } catch {
+      /* temp snapshot */
+    }
+  }
 
   const { logHqAudit } = await import("./hqAuditLog");
   await logHqAudit({

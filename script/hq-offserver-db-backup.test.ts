@@ -866,6 +866,14 @@ test("decrypt never overwrites getDbPath and tests never restoreFromBackup again
   assert.equal(imports.includes("restoreFromBackup"), false);
   const schedulerTests = readFileSync(new URL("./hq-backup-scheduler-health.test.ts", import.meta.url), "utf8");
   assert.equal(schedulerTests.includes("await restoreFromBackup"), false);
+
+  const restoreFn = service.slice(
+    service.indexOf("export async function restoreFromBackup"),
+    service.indexOf("export function storedEvidenceFromKnownRecord"),
+  );
+  assert.match(service, /export function snapshotSqliteConsistent/);
+  assert.match(restoreFn, /snapshotSqliteConsistent/);
+  assert.equal(restoreFn.includes("copyFileSync"), false);
 });
 
 test("wrong production key fingerprint rejects before any upload", async () => {

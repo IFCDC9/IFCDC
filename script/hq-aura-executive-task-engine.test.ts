@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { open } from "sqlite";
@@ -577,7 +577,8 @@ test("AT-27 backup restore isolated temp DB only", async () => {
   assert.equal(existsSync(src), true);
   const restoreDir = mkdtempSync(path.join(tmpdir(), "ifcdc-aura-restore-"));
   const dest = path.join(restoreDir, "ifcdc.db");
-  copyFileSync(src, dest);
+  const { snapshotSqliteConsistent } = await import("../server/hq/hqBackupService");
+  snapshotSqliteConsistent(src, dest);
   const restored = await open({ filename: dest, driver: sqlite3.Database });
   const row = await restored.get<{ c: number }>("SELECT COUNT(*) as c FROM aura_executive_tasks");
   const ck = await restored.get<{ c: number }>("SELECT COUNT(*) as c FROM aura_task_checkpoints");

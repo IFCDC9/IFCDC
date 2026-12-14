@@ -149,8 +149,7 @@ export async function ensureAuraResolveNodeTables(): Promise<void> {
 
   ensureInFlight = (async () => {
     const db = await getResolveDb();
-    await withTimeout(
-      db.exec(`
+    const schemaWork = db.exec(`
         CREATE TABLE IF NOT EXISTS aura_resolve_production_nodes (
           node_id TEXT PRIMARY KEY,
           label TEXT NOT NULL,
@@ -187,10 +186,14 @@ export async function ensureAuraResolveNodeTables(): Promise<void> {
           path TEXT NOT NULL,
           created_at TEXT NOT NULL
         );
-      `),
-      ENSURE_TIMEOUT_MS,
-      "ensureAuraResolveNodeTables"
-    );
+      `);
+    try {
+      await withTimeout(schemaWork, ENSURE_TIMEOUT_MS, "ensureAuraResolveNodeTables");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes("timed out")) await schemaWork.catch(() => undefined);
+      throw err;
+    }
     tablesReady = true;
   })();
 
@@ -199,7 +202,8 @@ export async function ensureAuraResolveNodeTables(): Promise<void> {
   } catch (err) {
     ensureInFlight = null;
     tablesReady = false;
-    await resetResolveDb("ensure-failed");
+    const message = err instanceof Error ? err.message : String(err);
+    if (!message.includes("timed out")) await resetResolveDb("ensure-failed");
     throw err;
   }
 }
@@ -217,7 +221,14 @@ async function withResolveDb<T>(label: string, fn: (db: Database) => Promise<T>)
   return serializeResolveOp(async () => {
     await ensureAuraResolveNodeTables();
     const db = await getResolveDb();
-    return withTimeout(fn(db), DB_OP_TIMEOUT_MS, label);
+    const work = fn(db);
+    try {
+      return await withTimeout(work, DB_OP_TIMEOUT_MS, label);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes("timed out")) await work.catch(() => undefined);
+      throw err;
+    }
   });
 }
 

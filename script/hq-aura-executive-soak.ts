@@ -7,7 +7,7 @@
  * Failed 72h intervals log and continue. Preliminary 60-minute runs fail closed.
  * Do not mark AT-30 PASSED until 72 real hours complete on isolated infra.
  */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -540,7 +540,8 @@ export async function runIsolatedStabilitySuite(opts?: { label?: "isolated_stabi
   const src = eng.getDbPath();
   const restoreDir = mkdtempSync(path.join(tmpdir(), "ifcdc-aura-soak-restore-"));
   const dest = path.join(restoreDir, "ifcdc.db");
-  copyFileSync(src, dest);
+  const { snapshotSqliteConsistent } = await import("../server/hq/hqBackupService");
+  snapshotSqliteConsistent(src, dest);
   const sqlite3 = (await import("sqlite3")).default;
   const { open } = await import("sqlite");
   const restored = await open({ filename: dest, driver: sqlite3.Database });

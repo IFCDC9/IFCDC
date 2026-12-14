@@ -351,20 +351,13 @@ async function vacuumSqliteAtomicNoOverwrite(db: Database, destFile: string, rol
   }
 }
 
-function copySqliteAtomicNoOverwrite(sourceFile: string, destFile: string, role: string): void {
+async function copySqliteAtomicNoOverwrite(sourceFile: string, destFile: string, role: string): Promise<void> {
   if (fs.existsSync(destFile)) throw new Error(`capital_${role}_refuses_existing_destination`);
-  const tmp = uniqueSiblingTemp(destFile);
+  const connection = await open({ filename: sourceFile, driver: sqlite3.Database });
   try {
-    fs.copyFileSync(sourceFile, tmp);
-    fsyncFile(tmp);
-    atomicCommitNoOverwrite(tmp, destFile, role);
-  } catch (error) {
-    try {
-      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-    } catch {
-      /* ignore */
-    }
-    throw error;
+    await vacuumSqliteAtomicNoOverwrite(connection, destFile, role);
+  } finally {
+    await connection.close();
   }
 }
 
@@ -675,7 +668,7 @@ export async function restoreCapitalPaperSqlite(opts: {
   const destDir = path.dirname(destFile);
   if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
   await closeCapitalDbForTests();
-  copySqliteAtomicNoOverwrite(backupFile, destFile, "restore");
+  await copySqliteAtomicNoOverwrite(backupFile, destFile, "restore");
   const inspected = await inspectCapitalPaperSqlite(destFile);
   if (!inspected.ok) {
     try {
@@ -912,7 +905,7 @@ export async function restoreCapitalShutdownSqlite(opts: {
   const destDir = path.dirname(destFile);
   if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
   await closeCapitalDbForTests();
-  copySqliteAtomicNoOverwrite(backupFile, destFile, "shutdown_restore");
+  await copySqliteAtomicNoOverwrite(backupFile, destFile, "shutdown_restore");
   const inspected = await inspectCapitalShutdownSqlite(destFile);
   if (!inspected.ok) {
     try {

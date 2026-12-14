@@ -17,13 +17,36 @@ test("HQ and Resolve connections enable WAL instead of raising busy_timeout", ()
   const dbSource = readFileSync(DB_SOURCE, "utf8");
   const resolveSource = readFileSync(RESOLVE_SOURCE, "utf8");
   const bootstrapSource = readFileSync(BOOTSTRAP_SOURCE, "utf8");
+  const backupSource = readFileSync(path.join(ROOT, "server/hq/hqBackupService.ts"), "utf8");
+  const hqRoutes = readFileSync(path.join(ROOT, "server/routes/hq.routes.ts"), "utf8");
+  const capitalSource = readFileSync(path.join(ROOT, "server/hq/auraCapitalIntelligence.ts"), "utf8");
   assert.match(dbSource, /PRAGMA journal_mode = WAL/);
   assert.match(dbSource, /configureHqSqliteConnection/);
   assert.match(bootstrapSource, /configureHqSqliteConnection/);
   assert.match(resolveSource, /configureHqSqliteConnection/);
   assert.match(resolveSource, /serializeResolveOp/);
+  assert.match(resolveSource, /if \(message\.includes\("timed out"\)\) await work\.catch/);
+  assert.match(resolveSource, /if \(message\.includes\("timed out"\)\) await schemaWork\.catch/);
   assert.equal(/if \(message\.includes\("timed out"\)\) \{\s*await resetResolveDb/m.test(resolveSource), false);
   assert.match(resolveSource, /SQLITE_BUSY/);
+  assert.match(backupSource, /export function snapshotSqliteConsistent/);
+  assert.match(backupSource, /VACUUM INTO \?/);
+  const restoreFn = backupSource.slice(
+    backupSource.indexOf("export async function restoreFromBackup"),
+    backupSource.indexOf("export function storedEvidenceFromKnownRecord"),
+  );
+  assert.equal(restoreFn.includes("copyFileSync"), false);
+  assert.match(hqRoutes, /res.status\(503\)/);
+  assert.match(
+    hqRoutes.slice(hqRoutes.indexOf('router.post("/aura/resolve/node/heartbeat"')),
+    /res.status\(503\)/,
+  );
+  const copyHelper = capitalSource.slice(
+    capitalSource.indexOf("async function copySqliteAtomicNoOverwrite"),
+    capitalSource.indexOf("export async function backupCapitalPaperSqlite"),
+  );
+  assert.match(copyHelper, /vacuumSqliteAtomicNoOverwrite/);
+  assert.equal(copyHelper.includes("copyFileSync"), false);
 });
 
 test("overlapping Resolve heartbeats and concurrent HQ writes do not SQLITE_BUSY", async () => {
@@ -59,6 +82,46 @@ test("overlapping Resolve heartbeats and concurrent HQ writes do not SQLITE_BUSY
 
   const node = await resolve.authenticateAuraResolveNode(req);
   assert.ok(node);
+
+  await Promise.all([
+    resolve.ensureAuraResolveNodeTables(),
+    resolve.authenticateAuraResolveNode(req),
+    resolve.recordAuraResolveHeartbeat(node.nodeId, { startup: true }),
+    resolve.claimAuraResolveCommands(node.nodeId),
+  ]);
+
+  await db.exec("BEGIN IMMEDIATE");
+  try {
+    await assert.rejects(
+      () => resolve.recordAuraResolveHeartbeat(node.nodeId, { locked: true }),
+      /SQLITE_BUSY|database is locked|timed out/i,
+    );
+  } finally {
+    await db.exec("ROLLBACK");
+  }
+  await resolve.recordAuraResolveHeartbeat(node.nodeId, { recovered: true });
+  const recovered = await resolve.authenticateAuraResolveNode(req);
+  assert.ok(recovered);
+
+  const { snapshotSqliteConsistent } = await import("../server/hq/hqBackupService.ts");
+  const restoreDir = mkdtempSync(path.join(os.tmpdir(), "ifcdc-wal-restore-"));
+  const dest = path.join(restoreDir, "ifcdc.db");
+  snapshotSqliteConsistent(path.join(dataDir, "ifcdc.db"), dest);
+  const { open } = await import("sqlite");
+  const sqlite3 = (await import("sqlite3")).default;
+  const restored = await open({ filename: dest, driver: sqlite3.Database });
+  try {
+    const ic = await restored.get<{ integrity_check: string }>("PRAGMA integrity_check");
+    assert.equal(ic?.integrity_check, "ok");
+    const nodes = await restored.get<{ c: number }>(
+      "SELECT COUNT(*) as c FROM aura_resolve_production_nodes",
+    );
+    assert.ok(Number(nodes?.c) >= 1);
+  } finally {
+    await restored.close();
+    rmSync(restoreDir, { recursive: true, force: true });
+  }
+
   await resolve.closeResolveDbForTests();
   await closeDbForTests();
 });
