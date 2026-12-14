@@ -24,6 +24,19 @@ import { getDb } from "../db";
 import { logHqAudit } from "./hqAuditLog";
 import { getFounderEmail } from "./auraFounderTrustEngine";
 import { sendHqNotification } from "../lib/notifications";
+import {
+  applyPaperFillSimulation,
+  getLiveReadinessSnapshot,
+  CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE,
+  CAPITAL_LIVE_READINESS_FUND_CLASS,
+} from "./auraCapitalLiveReadiness";
+import { probeAlpacaPaperConnectivity, probeAlpacaPaperTlsVerifyOn } from "./auraCapitalBrokerage";
+import {
+  ALPACA_PAPER_VENUE,
+  cancelOutstandingHmacAlpacaPaperOrders,
+  isAlpacaPaperHmacRoutingEnabled,
+  routeHmacSignalToAlpacaPaper,
+} from "./auraCapitalAlpacaPaperRouting";
 
 export const CAPITAL_MODULE = "aura_capital_intelligence";
 export const CAPITAL_STRATEGY = "IFCDC Capital Engine V5 Breakout Trend";
@@ -93,6 +106,7 @@ export interface CapitalSignal {
   deliveryKey: string | null;
   orderIdentityKey: string;
   dedupeKey: string;
+  authMethod?: "hmac" | "passphrase" | "none" | string | null;
 }
 
 export interface WebhookAuthResult {
@@ -145,6 +159,16 @@ export const HQ_NONPROFIT_DB_FILENAME = "ifcdc.db";
 let notifyImpl: CapitalNotify = defaultCapitalNotify;
 /** Single worker: webhook fills and recovery replay share this path. */
 let capitalWorker: Promise<void> = Promise.resolve();
+let paperOrderChain: Promise<unknown> = Promise.resolve();
+
+function serializePaperOrder<T>(fn: () => Promise<T>): Promise<T> {
+  const run = paperOrderChain.then(fn, fn);
+  paperOrderChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 const paperBySignal = new Map<string, Promise<{ filled: boolean; reason: string; orderId?: string; fillPrice?: number }>>();
 let crashHookForTests: string | null = null;
 let capitalEmergencyShutdownLatch = false;
@@ -1047,6 +1071,7 @@ export async function closeCapitalDbForTests(): Promise<void> {
   shutdownDb = null;
   shutdownDbPathOpen = null;
   capitalWorker = Promise.resolve();
+  paperOrderChain = Promise.resolve();
   paperBySignal.clear();
   capitalEmergencyShutdownLatch = false;
   if (connection) await connection.close();
@@ -2087,8 +2112,9 @@ async function replayQueuedSignals(): Promise<number> {
     order_identity_key: string;
     dedupe_key: string;
     exchange: string | null;
-  }>(`SELECT id, action, qty, price, price_source, signal_time, order_id, delivery_key, order_identity_key, dedupe_key, exchange
-      FROM aura_capital_signals WHERE status = 'queued' ORDER BY received_at ASC`);
+    auth_method: string | null;
+  }>(`SELECT id, action, qty, price, price_source, signal_time, order_id, delivery_key, order_identity_key, dedupe_key, exchange, auth_method
+      FROM aura_capital_signals WHERE status IN ('queued', 'alpaca_paper_pending') ORDER BY received_at ASC`);
   const rows = Array.isArray(queued) ? queued : [];
   let n = 0;
   for (const row of rows) {
@@ -2114,6 +2140,7 @@ async function replayQueuedSignals(): Promise<number> {
       deliveryKey: row.delivery_key,
       orderIdentityKey: row.order_identity_key,
       dedupeKey: row.dedupe_key,
+      authMethod: row.auth_method,
     };
     await processQueuedPaper(signal, row.id);
     n += 1;
@@ -2156,6 +2183,13 @@ export async function setEmergencyShutdown(opts: {
     message: opts.reason,
     dedupeKey: `emergency|${opts.shutdown ? "on" : "off"}|${now}`,
   });
+  if (opts.shutdown && isAlpacaPaperHmacRoutingEnabled()) {
+    try {
+      await cancelOutstandingHmacAlpacaPaperOrders();
+    } catch {
+      /* cancel is best-effort; latch already persisted */
+    }
+  }
   return { emergencyShutdown: opts.shutdown };
 }
 
@@ -2241,6 +2275,16 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
   fillPrice?: number;
   executedQty?: number;
 }> {
+  return serializePaperOrder(() => executePaperOrderUnserialized(signal, signalId));
+}
+
+async function executePaperOrderUnserialized(signal: CapitalSignal, signalId: string): Promise<{
+  filled: boolean;
+  reason: string;
+  orderId?: string;
+  fillPrice?: number;
+  executedQty?: number;
+}> {
   const live = liveTradingStatus();
   if (live.enabled || !LIVE_TRADING_HARD_BLOCK) {
     return { filled: false, reason: "live_trading_refused" };
@@ -2273,12 +2317,109 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
   const maxQty = envInt("AURA_CAPITAL_MAX_POSITION_QTY", 100);
   const maxNotional = envInt("AURA_CAPITAL_MAX_NOTIONAL", 50_000);
   const maxDaily = envInt("AURA_CAPITAL_MAX_DAILY_TRADES", 10);
-  const adj = applyPaperFillAdjustments(signal.action === "close" ? "sell" : signal.action, signal.price);
+  let fillSim = applyPaperFillSimulation(signal.qty);
+  let adj = applyPaperFillAdjustments(signal.action === "close" ? "sell" : signal.action, signal.price);
+  let venue: "alpaca_paper" | "sqlite_sim" = "sqlite_sim";
+  if (isAlpacaPaperHmacRoutingEnabled()) {
+    const authRow = await dbPre.get<{ auth_method: string | null }>(
+      `SELECT auth_method FROM aura_capital_signals WHERE id = ?`,
+      signalId,
+    );
+    const authMethod = signal.authMethod || authRow?.auth_method || null;
+    const posRow = await dbPre.get<{ qty: number }>(
+      "SELECT qty FROM aura_capital_paper_positions WHERE ticker = ? AND ledger_namespace = ?",
+      CAPITAL_SYMBOL,
+      CAPITAL_LEDGER_NAMESPACE,
+    );
+    const cashRowPre = await dbPre.get<{ cash_after: number }>(
+      `SELECT cash_after FROM aura_capital_paper_ledger
+       WHERE ledger_namespace = ? AND fund_class = ?
+       ORDER BY created_at DESC LIMIT 1`,
+      CAPITAL_LEDGER_NAMESPACE,
+      CAPITAL_FUND_CLASS,
+    );
+    const sincePre = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const dailyPre = await dbPre.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM aura_capital_paper_orders
+       WHERE created_at >= ? AND status = 'filled' AND ledger_namespace = ?`,
+      sincePre,
+      CAPITAL_LEDGER_NAMESPACE,
+    );
+    const routed = await routeHmacSignalToAlpacaPaper({
+      signalId,
+      action: signal.action,
+      qty: signal.qty,
+      price: signal.price,
+      emergencyShutdown: capitalEmergencyShutdownLatch || (await isEmergencyShutdown()),
+      maxPositionQty: maxQty,
+      maxNotional,
+      maxDailyTrades: maxDaily,
+      dailyFilledTrades: Number(dailyPre?.c ?? 0),
+      ledgerPositionQty: Number(posRow?.qty ?? 0),
+      ledgerCash: Number(cashRowPre?.cash_after ?? 0),
+      authMethod,
+      timeoutMs: envInt("AURA_CAPITAL_ALPACA_FILL_WAIT_MS", 8_000),
+    });
+    if (!routed.filled) {
+      if (routed.reason === "alpaca_paper_pending") {
+        const db = await getCapitalDb();
+        await db.run(
+          `UPDATE aura_capital_signals SET status = 'alpaca_paper_pending', error = ? WHERE id = ?`,
+          routed.reason,
+          signalId,
+        );
+      }
+      return { filled: false, reason: routed.reason };
+    }
+    fillSim = {
+      filled: true,
+      reason: routed.reason,
+      executedQty: routed.executedQty || signal.qty,
+    };
+    adj = { fillPrice: routed.fillPrice || signal.price, cost: 0, slippageBps: 0, costBps: 0 };
+    venue = ALPACA_PAPER_VENUE;
+    const raced = await dbPre.get<{ id: string }>(
+      `SELECT id FROM aura_capital_paper_ledger WHERE signal_id = ? AND entry_type = 'paper_fill'`,
+      signalId,
+    );
+    if (raced) {
+      await dbPre.run(`UPDATE aura_capital_signals SET status = 'paper_filled', error = NULL WHERE id = ?`, signalId);
+      return {
+        filled: true,
+        reason: "paper_fill_idempotent",
+        fillPrice: routed.fillPrice || signal.price,
+        executedQty: routed.executedQty,
+      };
+    }
+  }
+  if (!fillSim.filled) {
+    const db = await getCapitalDb();
+    await db.run(
+      `UPDATE aura_capital_signals SET status = ?, error = ? WHERE id = ?`,
+      `${CAPITAL_TERMINAL_REJECT_PREFIX}${fillSim.reason}`,
+      fillSim.reason,
+      signalId,
+    );
+    return { filled: false, reason: fillSim.reason };
+  }
 
   try {
     const result = await withCapitalTransaction(async (db) => {
       await maybeCrash("after_begin");
       await abortIfShutdown();
+      const racedFill = await db.get<{ id: string }>(
+        `SELECT id FROM aura_capital_paper_ledger WHERE signal_id = ? AND entry_type = 'paper_fill'`,
+        signalId,
+      );
+      if (racedFill) {
+        await db.run(`UPDATE aura_capital_signals SET status = 'paper_filled', error = NULL WHERE id = ?`, signalId);
+        return {
+          filled: true as const,
+          reason: "paper_fill_idempotent",
+          fillPrice: adj.fillPrice,
+          executedQty: fillSim.executedQty,
+        };
+      }
       const pos = await db.get<{ qty: number; avg_price: number; realized_pnl: number; entry_costs: number }>(
         "SELECT qty, avg_price, realized_pnl, entry_costs FROM aura_capital_paper_positions WHERE ticker = ? AND ledger_namespace = ?",
         CAPITAL_SYMBOL,
@@ -2314,7 +2455,7 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
       let notional = 0;
 
       if (signal.action === "buy") {
-        executedQty = signal.qty;
+        executedQty = fillSim.executedQty;
         notional = executedQty * adj.fillPrice;
         txCost = adj.cost * executedQty;
         if (notional > maxNotional) return { filled: false as const, reason: "notional_limit" };
@@ -2326,10 +2467,10 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
         entryCosts += txCost;
         cash -= cost;
         cashDelta = -cost;
-        note = `BUY ${executedQty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} (order ${signal.price}, ${signal.priceSource}; entry cost ${txCost}) ns=${CAPITAL_LEDGER_NAMESPACE}`;
+        note = `BUY ${executedQty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} (order ${signal.price}, ${signal.priceSource}; entry cost ${txCost}) ns=${CAPITAL_LEDGER_NAMESPACE} venue=${venue}`;
       } else {
         if (qty <= 0) return { filled: false as const, reason: "would_open_short" };
-        executedQty = Math.min(signal.qty, qty);
+        executedQty = Math.min(fillSim.executedQty, qty);
         if (executedQty <= 0) return { filled: false as const, reason: "would_open_short" };
         notional = executedQty * adj.fillPrice;
         txCost = adj.cost * executedQty;
@@ -2339,7 +2480,7 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
         realizedPnl += (adj.fillPrice - avg) * executedQty - txCost - allocatedEntryCost;
         cash += proceeds;
         cashDelta = proceeds;
-        note = `CLOSE LONG ${executedQty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} (exit cost ${txCost}; entry cost ${allocatedEntryCost}; no short) ns=${CAPITAL_LEDGER_NAMESPACE}`;
+        note = `CLOSE LONG ${executedQty} ${CAPITAL_SYMBOL} @ ${adj.fillPrice} (exit cost ${txCost}; entry cost ${allocatedEntryCost}; no short) ns=${CAPITAL_LEDGER_NAMESPACE} venue=${venue}`;
         qty -= executedQty;
         entryCosts -= allocatedEntryCost;
         if (qty <= 0) {
@@ -2425,7 +2566,12 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
       await abortIfShutdown();
       return {
         filled: true as const,
-        reason: "paper_fill",
+        reason:
+          fillSim.reason === "paper_partial_fill" || fillSim.reason === "alpaca_paper_partial_fill"
+            ? fillSim.reason
+            : fillSim.reason === "alpaca_paper_fill" || fillSim.reason === "alpaca_paper_idempotent"
+              ? fillSim.reason
+              : "paper_fill",
         orderId,
         fillPrice: adj.fillPrice,
         executedQty,
@@ -2505,6 +2651,12 @@ async function processQueuedPaper(signal: CapitalSignal, signalId: string): Prom
     const db = await getCapitalDb();
     const row = await db.get<{ status: string }>(`SELECT status FROM aura_capital_signals WHERE id = ?`, signalId);
     const status = String(row?.status || "");
+    if (
+      paper.reason === "alpaca_paper_pending" ||
+      status === "alpaca_paper_pending"
+    ) {
+      return paper;
+    }
     if (!status.startsWith(CAPITAL_TERMINAL_REJECT_PREFIX) && status !== "blocked_shutdown" && status !== "paper_filled") {
       await db.run(
         `UPDATE aura_capital_signals SET status = ?, error = ? WHERE id = ?`,
@@ -3284,6 +3436,34 @@ export function buildOperationalConnectivity(opts: {
   worker: WorkerProbeResult;
   market?: { label?: string; status?: string; source?: string; lastBarDate?: string | null; blockReason?: string | null; probedAt?: string | null } | null;
   intelligencePresent: boolean;
+  paperBroker?: {
+    keysPresent?: boolean;
+    skipped?: boolean;
+    authOk?: boolean;
+    reason?: string;
+    probedAt?: string | null;
+    accountStatus?: string | null;
+    cash?: number | null;
+    buyingPower?: number | null;
+    equity?: number | null;
+    positionCount?: number;
+    spyOk?: boolean;
+    spyLast?: number | null;
+    spyAgeMs?: number | null;
+    spyFeed?: string | null;
+    spyLimitation?: string;
+    clockOpen?: boolean | null;
+    productionCalled?: false;
+  } | null;
+  paperTls?: {
+    ok?: boolean;
+    tlsVerified?: boolean;
+    unauthStatus?: number | null;
+    reason?: string;
+    skipped?: boolean;
+  } | null;
+  hmacAlpacaFills?: number;
+  alpacaHmacRoutingEnabled?: boolean;
 }): {
   generatedAt: string;
   gitSha: string | null;
@@ -3428,7 +3608,73 @@ export function buildOperationalConnectivity(opts: {
     id: "live_brokerage",
     label: "Real-money brokerage execution",
     tone: "blocked",
-    detail: "No brokerage adapter. Never green in this build.",
+    detail: "No live brokerage adapter. Never green in this build. LIVE_TRADING_HARD_BLOCK remains.",
+    lane: "brokerage",
+  };
+  const pb = opts.paperBroker || null;
+  const paperAuthCurrent = Boolean(pb?.authOk && pb?.probedAt && pb?.productionCalled === false);
+  const spyFresh =
+    Boolean(pb?.spyOk && pb?.spyLast && pb.spyLast > 0) &&
+    pb?.spyAgeMs != null &&
+    Number.isFinite(pb.spyAgeMs) &&
+    pb.spyAgeMs >= 0 &&
+    pb.spyAgeMs <= 24 * 60 * 60 * 1000;
+  const tls = opts.paperTls || null;
+  const alpacaPaperTls: ConnectivityIndicator = {
+    id: "alpaca_paper_tls",
+    label: "Alpaca paper TLS verify-on (this process)",
+    tone: tls?.ok && tls?.tlsVerified ? "verified" : "pending",
+    detail: tls?.ok && tls?.tlsVerified
+      ? `CURRENT Node fetch TLS verified · unauth HTTP ${tls.unauthStatus} (expect 401) · ${tls.reason}`
+      : tls?.skipped
+        ? "TLS probe skipped this process — not green"
+        : `Node TLS not current (${tls?.reason || "not probed"}). Python 3.9 empty CA store is not used by HQ.`,
+    lane: "brokerage",
+  };
+  const alpacaPaperAuth: ConnectivityIndicator = {
+    id: "alpaca_paper_auth",
+    label: "Alpaca paper auth (this process)",
+    tone: paperAuthCurrent ? "verified" : "pending",
+    detail: paperAuthCurrent
+      ? `CURRENT paper-api.alpaca.markets /v2/account ${pb?.accountStatus || "ok"} at ${pb?.probedAt}`
+      : pb?.skipped
+        ? "Skipped this process (AURA_CAPITAL_SKIP_BROKER_PROBE) — not green"
+        : pb?.keysPresent
+          ? `Keys present but auth not verified this process (${pb?.reason || "unknown"})`
+          : `Sandbox keys unset in this process (${pb?.reason || "sandbox_credentials_unset"}). Render Save Only without restart cannot load keys. Production SHA 13e2644 does not include this client.`,
+    lane: "brokerage",
+  };
+  const alpacaPaperAccount: ConnectivityIndicator = {
+    id: "alpaca_paper_account",
+    label: "Alpaca paper balances (this process)",
+    tone: paperAuthCurrent && pb?.cash != null && pb?.buyingPower != null ? "verified" : "pending",
+    detail:
+      paperAuthCurrent && pb?.cash != null && pb?.buyingPower != null
+        ? `CURRENT cash=${pb.cash} buyingPower=${pb.buyingPower} equity=${pb.equity ?? "n/a"} positions=${pb.positionCount ?? 0}`
+        : "No current paper account snapshot this process",
+    lane: "brokerage",
+  };
+  const alpacaPaperMarket: ConnectivityIndicator = {
+    id: "alpaca_paper_market_data",
+    label: "Alpaca paper IEX SPY (this process)",
+    tone: paperAuthCurrent && spyFresh ? "verified" : "pending",
+    detail:
+      paperAuthCurrent && spyFresh
+        ? `CURRENT SPY last=${pb?.spyLast} ageMs=${pb?.spyAgeMs} feed=${pb?.spyFeed || "iex"} · ${pb?.spyLimitation || "IEX not SIP"}`
+        : `Paper IEX SPY not current (${pb?.spyLimitation || "IEX not SIP; no Yahoo; no paid SIP"})`,
+    lane: "market",
+  };
+  const hmacAlpacaFills = Number(opts.hmacAlpacaFills || 0);
+  const alpacaPaperOrders: ConnectivityIndicator = {
+    id: "alpaca_paper_hmac_routing",
+    label: "TV HMAC → Alpaca PAPER routing (this HQ process)",
+    tone: hmacAlpacaFills > 0 ? "verified" : "pending",
+    detail:
+      hmacAlpacaFills > 0
+        ? `CURRENT ${hmacAlpacaFills} HMAC paper fill(s) persisted from Alpaca PAPER this HQ process. Isolated cert script is a separate row. Founder-verified external is not this process.`
+        : opts.alpacaHmacRoutingEnabled
+          ? "HMAC→Alpaca PAPER routing armed in this SHA (keys present). 0 HMAC Alpaca fills this process — not green. Isolated cert ≠ HMAC. Founder-verified external ≠ this process."
+          : "HMAC→Alpaca PAPER routing idle (sandbox keys unset this process). sqlite_sim remains until keys load after authorized deploy+restart. Isolated cert ≠ HMAC.",
     lane: "brokerage",
   };
   const paperCert: ConnectivityIndicator = {
@@ -3512,6 +3758,11 @@ export function buildOperationalConnectivity(opts: {
       paperExecution,
       tvAccepted,
       brokerage,
+      alpacaPaperTls,
+      alpacaPaperAuth,
+      alpacaPaperAccount,
+      alpacaPaperMarket,
+      alpacaPaperOrders,
       paperCert,
       market,
       intel,
@@ -3553,6 +3804,14 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
          FROM aura_capital_signals s
          JOIN aura_capital_paper_ledger l ON l.signal_id = s.id AND l.entry_type = 'paper_fill'
          WHERE s.auth_method = 'hmac' AND s.status = 'paper_filled'`,
+      )
+    : undefined;
+  const hmacAlpacaFillRow = db
+    ? await db.get<{ c: number }>(
+        `SELECT COUNT(*) as c
+         FROM aura_capital_signals s
+         JOIN aura_capital_paper_ledger l ON l.signal_id = s.id AND l.entry_type = 'paper_fill'
+         WHERE s.auth_method = 'hmac' AND s.status = 'paper_filled' AND l.note LIKE '%venue=alpaca_paper%'`,
       )
     : undefined;
   const analytics = await getCapitalAnalytics();
@@ -3610,6 +3869,9 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     segregation: {
       ledgerNamespace: CAPITAL_LEDGER_NAMESPACE,
       fundClass: CAPITAL_FUND_CLASS,
+      liveReadinessNamespace: CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE,
+      liveReadinessFundClass: CAPITAL_LIVE_READINESS_FUND_CLASS,
+      liveReadinessLedgerWritten: false,
       mixesNonprofitFunds: false,
       neverMixGrantsOperatingDonations: true,
       neverMixPayroll: true,
@@ -3666,6 +3928,8 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     market?: { label?: string; status?: string; source?: string; lastBarDate?: string | null; blockReason?: string | null; probedAt?: string | null };
     strategyLocked?: boolean;
   };
+  const paperBroker = await probeAlpacaPaperConnectivity({ useCache: true });
+  const paperTls = await probeAlpacaPaperTlsVerifyOn();
   snapshot.operationalConnectivity = buildOperationalConnectivity({
     gitSha: capitalGitSha(),
     moduleEnabled: isCapitalModuleEnabled(),
@@ -3687,10 +3951,26 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     worker,
     market: intel?.market || null,
     intelligencePresent: Boolean(intel && (intel.strategyLocked === true || intel.market)),
+    paperBroker,
+    paperTls,
+    hmacAlpacaFills: Number(hmacAlpacaFillRow?.c ?? 0),
+    alpacaHmacRoutingEnabled: isAlpacaPaperHmacRoutingEnabled(),
   });
   snapshot.deployment.dashboardReady = Boolean(snapshot.operationalConnectivity.dashboardReady);
   snapshot.deployment.paperPerformanceCert = snapshot.operationalConnectivity.paperPerformanceCert;
-  return snapshot;
+  const liveReadiness = await getLiveReadinessSnapshot({
+    market: intel?.market
+      ? {
+          status: String(intel.market.status || "unknown"),
+          label: intel.market.label,
+          lastBarDate: intel.market.lastBarDate ?? null,
+          probedAt: intel.market.probedAt ?? null,
+        }
+      : { status: "unknown" },
+    connectivityOk: Boolean(worker.get405 && worker.unauthorizedPost403),
+    emergencyShutdown,
+  });
+  return { ...snapshot, liveReadiness };
 }
 
 let monitorTimer: ReturnType<typeof setInterval> | null = null;
@@ -3719,6 +3999,13 @@ export async function tickCapitalMonitor(): Promise<void> {
       }
       await ensureAuraCapitalTables();
       await replayQueuedSignals();
+      if (await isEmergencyShutdown()) {
+        try {
+          await cancelOutstandingHmacAlpacaPaperOrders();
+        } catch {
+          /* outstanding cancel must not crash the HQ monitor */
+        }
+      }
       const db = await getCapitalDb();
       const since = new Date(Date.now() - CAPITAL_NOTIFY_WINDOW_MS).toISOString();
       const windowId = Math.floor(Date.now() / CAPITAL_NOTIFY_WINDOW_MS);

@@ -188,7 +188,7 @@ Personal P&amp;L, positions, and capital alerts are **Founder-only** (email to F
 - Black-and-gold IFCDC HQ layout
 - KPIs (including realized P&amp;L / Sharpe), webhook proposal, risk/shutdown, paper ledger, audit
 - Operational connectivity panel: green only for verified facts (HQ health, Worker GET 405, HMAC ingest, module+paper flags, monitor running, live hard-block). Paper execution, TV-accepted signals, live brokerage, and paper cert stay pending/blocked until independently verified. Live market data, active paper trading, and real-money brokerage are separate lanes.
-- Same page panels: autonomous paper performance, observed vs AI market intelligence, risk/preservation, SPY B&amp;H analytics, isolated research (no second dashboard). Intelligence data-source labels are `observed` / `ai_generated` / `unknown`; short history is `insufficient_data`.
+- Same page panels: autonomous paper performance, observed vs AI market intelligence, Buffett-sourced verified quotes (Berkshire letters, cited), risk/preservation, SPY B&amp;H analytics, isolated research (no second dashboard). Intelligence data-source labels are `observed` / `ai_generated` / `buffett_sourced_verified` / `unknown`; short history is `insufficient_data`. Stooq JS challenges stay **Unknown**. Isolated **live-readiness** panel (sandbox brokers, fail-closed live path) does not enable live trading. See `AURA-CAPITAL-LIVE-READINESS.md`.
 
 ---
 
@@ -329,7 +329,10 @@ Integrated into **existing** `/hq/aura-capital` Command Center (`server/hq/auraC
 
 ### Market / literacy
 
-- Public Stooq SPY daily CSV only, labeled **observed**, cached 15 minutes. Missing/failing feed = **Unknown**. Never presented as a live quote.
+- Public Stooq SPY daily CSV only (`https://stooq.com/q/d/l/?s=spy.us&i=d`), labeled **observed** when CSV parses, cached 15 minutes (fail cache 5 minutes). Dashboard badge **Observed** or **Unknown**. Never presented as a live quote.
+- If Stooq returns a JavaScript / browser challenge, HTML, Access denied, or non-200: **fail-closed Unknown** (`stooq_javascript_challenge` or `stooq_http_*`). **Do not** scrape, solve, or circumvent the challenge. **Do not** fetch Yahoo unofficial endpoints (TOS-hostile). **Do not** use undocumented Cboe CDN / Nasdaq website JSON. **Do not** add paid or new vendor API keys (Alpha Vantage, Finnhub, Twelve Data, FRED) — Founder authorized this provider with **no additional expenses**.
+- If no TOS-clean free official delayed API is available without new spend or keys, the Command Center stays **Unknown**. TradingView strategy is unchanged. Live brokerage remains hard-blocked.
+- **2026-12-14 Tessa probe (datacenter-like / Render-similar egress, no JS bypass):** `https://stooq.com/q/d/l/?s=spy.us&i=d` HTTP 200 `text/html` JS challenge (CSV URL returned HTML, not CSV). `stooq.pl` same. FRED SP500 CSV timeout; FRED API 400 without `api_key` (and is not SPY). NASDAQ Trader `nasdaqlisted.txt` 200 symbols only (no prices). Cboe delayed JSON undocumented + HTML challenge (not used). SSGA product page HTML (not scraped). **Connectivity remains Unknown.** No invented quotes. Founder TV log “No alerts triggered yet!” is **not** a webhook failure.
 - Economic calendar: **Unknown** (no public econ feed wired).
 - `@ifcdc/aura-ai` commentary labeled **ai_generated**, default **off** (`AURA_CAPITAL_AI_ANALYSIS=false`) so this PR does not add OpenAI spend. Direct OpenAI is forbidden.
 

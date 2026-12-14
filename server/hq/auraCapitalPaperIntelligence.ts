@@ -15,6 +15,7 @@ import {
   CAPITAL_SYMBOL,
   CAPITAL_TIMEFRAME,
   LIVE_TRADING_HARD_BLOCK,
+  FOUNDER_TV_JSON_COMPLETE_AT,
   ensureAuraCapitalTables,
   getCapitalAnalytics,
   getCapitalDb,
@@ -24,6 +25,20 @@ import {
   liveTradingStatus,
   setEmergencyShutdown,
 } from "./auraCapitalIntelligence";
+import { probeAlpacaPaperConnectivity } from "./auraCapitalBrokerage";
+import {
+  MARKET_DATA_ALTERNATIVES_TRIED,
+  MARKET_DATA_PROVIDER_DECISION,
+  classifyMarketBody,
+  isAuthorizedStooqCsvUrl,
+} from "./auraCapitalMarketData";
+
+export {
+  MARKET_DATA_ALTERNATIVES_TRIED,
+  MARKET_DATA_PROVIDER_DECISION,
+  classifyMarketBody,
+  isAuthorizedStooqCsvUrl,
+};
 
 export const CAPITAL_STRATEGY_LOCKED = true;
 export const CAPITAL_RESEARCH_ISOLATED = true;
@@ -31,7 +46,25 @@ export const CAPITAL_AI_ANALYSIS_DEFAULT = false;
 export const MIN_FILLS_FOR_TRACK_RECORD = 20;
 export const MIN_DAYS_FOR_TRACK_RECORD = 30;
 
-export type CapitalDataLabel = "observed" | "ai_generated" | "unknown";
+export type CapitalDataLabel = "observed" | "ai_generated" | "unknown" | "buffett_sourced_verified";
+
+/** Public, well-known Buffett quotes with Berkshire Hathaway letter citations. Not fabricated. */
+export const BUFFETT_SOURCED_VERIFIED_QUOTES = [
+  {
+    text: "Be fearful when others are greedy and greedy when others are fearful.",
+    attribution: "Warren Buffett",
+    citation: "1986 Berkshire Hathaway Letter to Shareholders",
+    url: "https://www.berkshirehathaway.com/letters/1986.html",
+    label: "buffett_sourced_verified" as const,
+  },
+  {
+    text: "Price is what you pay. Value is what you get.",
+    attribution: "Warren Buffett",
+    citation: "2008 Berkshire Hathaway Letter to Shareholders",
+    url: "https://www.berkshirehathaway.com/letters/2008ltr.pdf",
+    label: "buffett_sourced_verified" as const,
+  },
+] as const;
 
 export interface SpyBar {
   date: string;
@@ -62,11 +95,19 @@ type ObservedSpyFeed = {
   source: string;
   label: CapitalDataLabel;
   status: "ok" | "unknown";
+  dashboardLabel: "Observed" | "Unknown";
   probedAt: string;
   httpStatus: number | null;
   contentType: string | null;
   blockReason: string | null;
   lastBarDate: string | null;
+  notLiveQuote: true;
+  failClosed: boolean;
+  liveQuote: false;
+  bodyKind: "csv" | "html" | "empty" | "other";
+  connectivityResolved: boolean;
+  connectivityEvidence: string;
+  alternativesTried: typeof MARKET_DATA_ALTERNATIVES_TRIED;
 };
 
 let marketCache: { at: number; value: ObservedSpyFeed } | null = null;
@@ -77,6 +118,10 @@ export const STOOQ_SPY_DAILY_CSV = "https://stooq.com/q/d/l/?s=spy.us&i=d";
 
 export function setCapitalMarketFetchForTests(fn: MarketFetch | null): void {
   marketFetchImpl = fn;
+}
+
+export function clearCapitalMarketCacheForTests(): void {
+  marketCache = null;
 }
 
 export function setCapitalAuraChatForTests(fn: AuraChat | null): void {
@@ -283,7 +328,14 @@ export function stooqBlockReason(text: string, contentType?: string | null, http
   const body = String(text || "");
   const type = String(contentType || "").toLowerCase();
   if (httpStatus && httpStatus !== 200) return `stooq_http_${httpStatus}`;
-  if (type.includes("text/html") || /<!DOCTYPE html/i.test(body) || /verify your browser/i.test(body)) {
+  if (
+    type.includes("text/html") ||
+    /<!DOCTYPE html/i.test(body) ||
+    /<html[\s>]/i.test(body) ||
+    /verify your browser/i.test(body) ||
+    /just a moment/i.test(body) ||
+    /cf-challenge|challenge-platform|js challenge/i.test(body)
+  ) {
     return "stooq_javascript_challenge";
   }
   return null;
@@ -295,6 +347,8 @@ export function parseStooqCsv(text: string): SpyBar[] {
     .split(/\r?\n/)
     .filter(Boolean);
   if (lines.length < 2) return [];
+  const header = lines[0] || "";
+  if (!/^Date,/i.test(header)) return [];
   const bars: SpyBar[] = [];
   for (const line of lines.slice(1)) {
     const [date, open, high, low, close, volume] = line.split(",");
@@ -377,19 +431,36 @@ async function defaultMarketFetch(url: string): Promise<{ ok: boolean; text: str
   }
 }
 
-function unknownFeed(partial: Partial<ObservedSpyFeed> & { source: string }): ObservedSpyFeed {
+function unknownFeed(partial: Partial<ObservedSpyFeed> & { source: string; bodyText?: string }): ObservedSpyFeed {
+  const { bodyText, ...rest } = partial;
+  const bodyKind = rest.bodyKind ?? classifyMarketBody(bodyText || "", rest.contentType);
   return {
-    bars: [],
+    bars: rest.bars ?? [],
+    source: rest.source,
     label: "unknown",
     status: "unknown",
-    probedAt: new Date().toISOString(),
-    httpStatus: null,
-    contentType: null,
-    blockReason: null,
-    lastBarDate: null,
-    ...partial,
+    dashboardLabel: "Unknown",
+    probedAt: rest.probedAt ?? new Date().toISOString(),
+    httpStatus: rest.httpStatus ?? null,
+    contentType: rest.contentType ?? null,
+    blockReason: rest.blockReason ?? null,
+    lastBarDate: rest.lastBarDate ?? null,
+    notLiveQuote: true,
+    failClosed: true,
+    liveQuote: false,
+    bodyKind,
+    connectivityResolved: false,
+    connectivityEvidence:
+      rest.connectivityEvidence ??
+      (bodyKind === "html"
+        ? "HTML challenge or non-CSV body — fail-closed Unknown"
+        : `Unknown feed (${rest.blockReason || rest.source})`),
+    alternativesTried: rest.alternativesTried ?? MARKET_DATA_ALTERNATIVES_TRIED,
   };
 }
+
+const ALPACA_IEX_OPEN_STALE_MS = 15 * 60 * 1000;
+const ALPACA_IEX_CLOSED_STALE_MS = 4 * 24 * 60 * 60 * 1000;
 
 export async function fetchObservedSpyDaily(fetchImpl?: MarketFetch | null): Promise<ObservedSpyFeed> {
   const probedAt = new Date().toISOString();
@@ -399,6 +470,51 @@ export async function fetchObservedSpyDaily(fetchImpl?: MarketFetch | null): Pro
   if (!fetchImpl && !marketFetchImpl && marketCache) {
     const ttl = marketCache.value.status === "ok" ? MARKET_TTL_MS : MARKET_FAIL_TTL_MS;
     if (Date.now() - marketCache.at < ttl) return marketCache.value;
+  }
+  if (!fetchImpl && !marketFetchImpl) {
+    const alpaca = await probeAlpacaPaperConnectivity({ useCache: true });
+    const maxAge = alpaca.clockOpen ? ALPACA_IEX_OPEN_STALE_MS : ALPACA_IEX_CLOSED_STALE_MS;
+    const fresh = Boolean(alpaca.spyOk && alpaca.spyLast && alpaca.spyAgeMs != null && alpaca.spyAgeMs <= maxAge);
+    if (fresh && alpaca.authOk) {
+      const tradeDay = alpaca.spyTimestamp ? alpaca.spyTimestamp.slice(0, 10) : probedAt.slice(0, 10);
+      const px = alpaca.spyLast as number;
+      const value: ObservedSpyFeed = {
+        bars: [{ date: tradeDay, open: px, high: px, low: px, close: px, volume: 0 }],
+        source: "alpaca_iex",
+        label: "observed",
+        status: "ok",
+        dashboardLabel: "Observed",
+        probedAt,
+        httpStatus: alpaca.httpStatus,
+        contentType: "application/json",
+        blockReason: null,
+        lastBarDate: tradeDay,
+        notLiveQuote: true,
+        failClosed: false,
+        liveQuote: false,
+        bodyKind: "other",
+        connectivityResolved: true,
+        connectivityEvidence: `Alpaca IEX SPY last=${px} ageMs=${alpaca.spyAgeMs}`,
+        alternativesTried: MARKET_DATA_ALTERNATIVES_TRIED,
+      };
+      marketCache = { at: Date.now(), value };
+      return value;
+    }
+    const value = unknownFeed({
+      source: "alpaca_iex",
+      probedAt,
+      httpStatus: alpaca.httpStatus,
+      contentType: "application/json",
+      blockReason: alpaca.authOk
+        ? alpaca.spyOk
+          ? "alpaca_iex_stale_fail_closed"
+          : "alpaca_iex_unavailable_fail_closed"
+        : alpaca.keysPresent
+          ? `alpaca_auth_fail_closed:${alpaca.reason}`
+          : "alpaca_keys_unset_no_stooq_fallback",
+    });
+    marketCache = { at: Date.now(), value };
+    return value;
   }
   const fetchFn = fetchImpl || marketFetchImpl || defaultMarketFetch;
   const res = await fetchFn(STOOQ_SPY_DAILY_CSV);
@@ -411,6 +527,9 @@ export async function fetchObservedSpyDaily(fetchImpl?: MarketFetch | null): Pro
       httpStatus: res.status,
       contentType,
       blockReason: challenge || `stooq_http_${res.status || 0}`,
+      bodyText: res.text,
+      bodyKind: classifyMarketBody(res.text, contentType),
+      connectivityEvidence: classifyMarketBody(res.text, contentType) === "html" ? "HTML body, not CSV" : `Stooq blocked (${challenge || res.status})`,
     });
     if (!fetchImpl) marketCache = { at: Date.now(), value };
     return value;
@@ -433,11 +552,19 @@ export async function fetchObservedSpyDaily(fetchImpl?: MarketFetch | null): Pro
     source: "stooq_public_csv",
     label: "observed",
     status: "ok",
+    dashboardLabel: "Observed",
     probedAt,
     httpStatus: res.status,
     contentType,
     blockReason: null,
     lastBarDate,
+    notLiveQuote: true,
+    failClosed: false,
+    liveQuote: false,
+    bodyKind: "csv",
+    connectivityResolved: true,
+    connectivityEvidence: `Stooq CSV parsed (${bars.length} bars) — injected/test path, not runtime default`,
+    alternativesTried: MARKET_DATA_ALTERNATIVES_TRIED,
   };
   if (!fetchImpl) marketCache = { at: Date.now(), value };
   return value;
@@ -729,8 +856,10 @@ export async function getPaperIntelligenceSnapshot(opts?: { includeMarket?: bool
 
   let market: Record<string, unknown> = {
     label: "unknown",
+    dashboardLabel: "Unknown",
     status: "unknown",
     note: "Public feed not loaded",
+    failClosed: true,
   };
   let buyHold = spyBuyAndHold({
     startingCash: Number((await db.get<{ paper_starting_cash: number }>("SELECT paper_starting_cash FROM aura_capital_control WHERE id = 'default'"))?.paper_starting_cash ?? 100000),
@@ -753,10 +882,13 @@ export async function getPaperIntelligenceSnapshot(opts?: { includeMarket?: bool
       "Volume is observed share count from the public CSV when present.",
       "Economic calendar is not ingested here; macro is Unknown unless a public feed is added later.",
     ];
+    const marketStatus = feed.status === "ok" ? stats.status : "unknown";
+    const marketLabel = marketStatus === "ok" ? feed.label : "unknown";
     market = {
       source: feed.source,
-      label: feed.label,
-      status: feed.status === "ok" ? stats.status : "unknown",
+      label: marketLabel,
+      dashboardLabel: marketLabel === "observed" ? "Observed" : "Unknown",
+      status: marketStatus,
       lastClose: stats.lastClose,
       lastBarDate: feed.lastBarDate,
       probedAt: feed.probedAt,
@@ -767,8 +899,26 @@ export async function getPaperIntelligenceSnapshot(opts?: { includeMarket?: bool
       avgVolume: stats.avgVolume,
       sampleSize: stats.sampleSize,
       notLiveQuote: true,
+      liveQuote: false,
+      failClosed: marketLabel !== "observed",
+      bodyKind: feed.bodyKind,
+      connectivityResolved: feed.connectivityResolved,
+      connectivityEvidence: feed.connectivityEvidence,
+      alternativesTried: feed.alternativesTried,
+      providerDecision: {
+        authorizedProvider: MARKET_DATA_PROVIDER_DECISION.authorizedProvider,
+        paidKeys: false,
+        whenBlocked: "Unknown",
+        yahooUnofficial: false,
+        unofficialExchangeCdn: false,
+      },
       literacy,
       economicCalendar: { status: "unknown", label: "unknown", note: "No public econ calendar wired" },
+      lanes: {
+        verifiedMarketFacts: marketLabel === "observed" ? (feed.source === "alpaca_iex" ? "observed_alpaca_iex" : "observed_injected_stooq_csv") : "unknown",
+        warrenBuffett: "buffett_sourced_verified",
+        aiAnalysis: "ai_generated_or_disabled",
+      },
     };
     const startClose = feed.bars[0]?.close ?? null;
     const lastClose = feed.bars[feed.bars.length - 1]?.close ?? null;
@@ -842,6 +992,12 @@ export async function getPaperIntelligenceSnapshot(opts?: { includeMarket?: bool
         : "insufficient_data",
     },
     market,
+    buffettLiteracy: {
+      label: "buffett_sourced_verified",
+      notAi: true,
+      notLiveQuote: true,
+      quotes: BUFFETT_SOURCED_VERIFIED_QUOTES,
+    },
     aiCommentary: {
       ...ai,
       via: "@ifcdc/aura-ai",
@@ -931,16 +1087,249 @@ function summarizePeriod(
   };
 }
 
-export async function dailySummaryMessage(): Promise<string> {
-  const snap = await getPaperIntelligenceSnapshot({ includeMarket: false });
-  const perf = snap.performance as { fills: number; netProfit: number; roundTrips: number; outOfSample: { status: string } };
-  const auto = snap.autonomous as { tvSignalDelivery: { totalSignals: number; paperFills: number; rejected: number } };
+export type DailyPaperReport = {
+  asOf: string;
+  audience: "founder_only";
+  mode: "paper";
+  liveTrading: "disabled";
+  mixesNonprofitFunds: false;
+  capital: {
+    startingCapital: number;
+    currentPortfolioValue: number;
+    availableCash: number;
+    openPositionQty: number;
+    openPositionNotional: number;
+  };
+  pnl: {
+    daily: number;
+    cumulative: number;
+    realized: number;
+    unrealized: number | null;
+    fills: number;
+    dailyStatus: "ok" | "insufficient_data";
+    cumulativeStatus: "ok" | "insufficient_data";
+    trackRecordStatus: "ok" | "insufficient_data";
+  };
+  signals: {
+    accepted: number;
+    rejected: number;
+    total: number;
+    hmac: number;
+    historical?: { count: number; lastAt: string | null; lastStatus: string | null };
+    current?: { count: number; lastAt: string | null; lastStatus: string | null };
+  };
+  risk: {
+    exposureQty: number;
+    exposureNotional: number;
+    preservationStatus: "intact" | "shutdown";
+    maxDrawdownPctObserved: number | null;
+    maxDrawdownStatus: string;
+  };
+  connectivity: {
+    marketData: { status: string; label: string; note: string; source?: string | null };
+    tradingView?: {
+      historicalHmac: boolean;
+      currentHmac: boolean;
+      postCorrectionDelivery: boolean;
+      note: string;
+    };
+  };
+};
+
+function usd(n: number): string {
+  const sign = n < 0 ? "-" : "";
+  return `${sign}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+export function formatDailyPaperReport(report: DailyPaperReport): string {
+  const open =
+    report.capital.openPositionQty === 0
+      ? "none"
+      : `${report.capital.openPositionQty} share(s), notional ${usd(report.capital.openPositionNotional)}`;
+  const dailyNote =
+    report.pnl.fills === 0
+      ? "insufficient data — 0 paper fills; not a track record"
+      : report.pnl.dailyStatus === "insufficient_data"
+        ? "insufficient data — no closed paper activity today"
+        : "from closed paper round-trips dated today (UTC)";
+  const cumNote =
+    report.pnl.fills === 0
+      ? "insufficient data — 0 paper fills; not a track record"
+      : report.pnl.trackRecordStatus === "insufficient_data"
+        ? "ledger P&L only; track record still insufficient (needs 20 fills and 30 days)"
+        : "from the paper ledger";
   return [
-    "AURA Capital daily paper summary (live trading DISABLED).",
-    `Signals=${auto.tvSignalDelivery.totalSignals} fills=${auto.tvSignalDelivery.paperFills} rejected=${auto.tvSignalDelivery.rejected}.`,
-    `Round-trips=${perf.roundTrips} netProfit=${perf.netProfit} track=${perf.outOfSample.status}.`,
-    `Namespace ${CAPITAL_LEDGER_NAMESPACE}. Founder-only.`,
-  ].join(" ");
+    "AURA Capital — daily paper summary",
+    "",
+    "This notice is Founder-only. Live brokerage remains disabled. This is simulated paper trading on a personal paper ledger, segregated from nonprofit grants, donations, payroll, and operating funds. It is not a certified performance track record. Live-readiness uses the same notification path with live flags off.",
+    "",
+    "Account",
+    `- Starting capital: ${usd(report.capital.startingCapital)}`,
+    `- Current portfolio value: ${usd(report.capital.currentPortfolioValue)}`,
+    `- Available cash: ${usd(report.capital.availableCash)}`,
+    `- Open positions: ${open}`,
+    "",
+    "Performance",
+    `- Daily P&L: ${report.pnl.fills === 0 ? `${usd(0)} (${dailyNote})` : usd(report.pnl.daily)}`,
+    `- Cumulative P&L: ${report.pnl.fills === 0 ? `${usd(0)} (${cumNote})` : usd(report.pnl.cumulative)}`,
+    `- Realized gains/losses: ${usd(report.pnl.realized)}`,
+    `- Unrealized gains/losses: ${report.pnl.unrealized == null ? "insufficient data" : usd(report.pnl.unrealized)}`,
+    `- Paper fills: ${report.pnl.fills}`,
+    "",
+    "Signals",
+    `- Accepted (paper filled): ${report.signals.accepted}`,
+    `- Rejected: ${report.signals.rejected}`,
+    `- Historical HMAC activity: ${report.signals.historical?.count ?? 0} recorded` +
+      (report.signals.historical?.lastAt
+        ? ` (last ${report.signals.historical.lastAt}, ${report.signals.historical.lastStatus || "status unknown"})`
+        : " (none)"),
+    `- Current signal activity (after Founder JSON correction): ${report.signals.current?.count ?? 0}` +
+      (report.signals.current?.lastAt
+        ? ` (last ${report.signals.current.lastAt}, ${report.signals.current.lastStatus || "status unknown"})`
+        : " (none)"),
+    "",
+    "Risk and capital preservation",
+    `- Exposure: ${report.risk.exposureQty} share(s), notional ${usd(report.risk.exposureNotional)}`,
+    `- Capital preservation: ${report.risk.preservationStatus === "shutdown" ? "paper engine halted" : "intact"}`,
+    `- Drawdown: ${report.risk.maxDrawdownPctObserved == null ? "insufficient data" : `${report.risk.maxDrawdownPctObserved.toFixed(2)}% observed`}`,
+    "",
+    "Connectivity",
+    `- Market data: ${report.connectivity.marketData.status} (${report.connectivity.marketData.note})`,
+    `- TradingView: ${report.connectivity.tradingView?.note || "unknown"}`,
+    "",
+    "Delivery uses the existing Headquarters notification path (@ifcdc/notifications). Founder-only. Live trading: DISABLED.",
+  ].join("\n");
+}
+
+export async function buildDailyPaperReport(opts?: { includeMarket?: boolean }): Promise<DailyPaperReport> {
+  const snap = await getPaperIntelligenceSnapshot({ includeMarket: opts?.includeMarket !== false });
+  const analytics = await getCapitalAnalytics();
+  const db = await getCapitalDb();
+  const starting = Number(
+    (await db.get<{ paper_starting_cash: number }>(
+      "SELECT paper_starting_cash FROM aura_capital_control WHERE id = 'default'",
+    ))?.paper_starting_cash ?? 100000,
+  );
+  const auto = snap.autonomous as {
+    tvSignalDelivery: { totalSignals: number; paperFills: number; rejected: number; hmacSignals: number };
+  };
+  const perf = snap.performance as {
+    fills: number;
+    netProfit: number;
+    outOfSample: { status: string };
+    reports: { daily: { status: string; rows: Array<{ period: string; net: number; fills: number }> } };
+  };
+  const risk = snap.risk as {
+    exposureQty: number;
+    exposureNotional: number;
+    cash: number;
+    equity: number;
+    maxDrawdownPctObserved: number | null;
+    maxDrawdownStatus: string;
+  };
+  const market = (snap.market || {}) as { status?: string; label?: string; blockReason?: string | null; source?: string };
+  const last = await db.get<{ received_at: string; status: string; auth_method: string }>(
+    `SELECT received_at, status, auth_method FROM aura_capital_signals ORDER BY received_at DESC LIMIT 1`,
+  );
+  const correctionMs = Date.parse(FOUNDER_TV_JSON_COMPLETE_AT);
+  const lastAt = last?.received_at || null;
+  const lastMs = lastAt ? Date.parse(lastAt) : NaN;
+  const lastIsPreFix = Number.isFinite(lastMs) && Number.isFinite(correctionMs) && lastMs < correctionMs;
+  const currentCount = Number(
+    (await db.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM aura_capital_signals WHERE received_at >= ?`,
+      FOUNDER_TV_JSON_COMPLETE_AT,
+    ))?.c ?? 0,
+  );
+  const historicalCount = Number(
+    (await db.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM aura_capital_signals WHERE received_at < ?`,
+      FOUNDER_TV_JSON_COMPLETE_AT,
+    ))?.c ?? 0,
+  );
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const todayRow = (perf.reports?.daily?.rows || []).find((r) => r.period === todayKey);
+  const fills = Number(analytics.fills ?? perf.fills ?? 0);
+  const daily = fills === 0 ? 0 : Number(todayRow?.net ?? 0);
+  const dailyStatus: "ok" | "insufficient_data" =
+    fills === 0 || !todayRow || todayRow.fills === 0 ? "insufficient_data" : "ok";
+  const cumulative = fills === 0 ? 0 : Number(analytics.realizedPnl ?? perf.netProfit ?? 0);
+  const qty = Number(analytics.positionQty ?? risk.exposureQty ?? 0);
+  const lastPx = analytics.lastPrice;
+  const notional = qty * (typeof lastPx === "number" && lastPx > 0 ? lastPx : Number(analytics.avgPrice || 0));
+  const shutdown = await isEmergencyShutdown();
+  const marketStatus = String(market.status || "unknown");
+  const marketLabel = String(market.label || "unknown");
+  const marketNote =
+    marketStatus === "ok" && marketLabel === "observed"
+      ? "observed public daily sample — not a live brokerage quote"
+      : `unknown this cycle${market.blockReason ? ` (${market.blockReason})` : ""} — not a live brokerage quote`;
+  return {
+    asOf: new Date().toISOString(),
+    audience: "founder_only",
+    mode: "paper",
+    liveTrading: "disabled",
+    mixesNonprofitFunds: false,
+    capital: {
+      startingCapital: starting,
+      currentPortfolioValue: Number(analytics.equity ?? risk.equity ?? starting),
+      availableCash: Number(analytics.cash ?? risk.cash ?? starting),
+      openPositionQty: qty,
+      openPositionNotional: notional,
+    },
+    pnl: {
+      daily,
+      cumulative,
+      realized: Number(analytics.realizedPnl ?? 0),
+      unrealized: analytics.unrealized,
+      fills,
+      dailyStatus,
+      cumulativeStatus: fills === 0 ? "insufficient_data" : "ok",
+      trackRecordStatus: perf.outOfSample?.status === "ok" ? "ok" : "insufficient_data",
+    },
+    signals: {
+      accepted: Number(auto.tvSignalDelivery.paperFills ?? 0),
+      rejected: Number(auto.tvSignalDelivery.rejected ?? 0),
+      total: Number(auto.tvSignalDelivery.totalSignals ?? 0),
+      hmac: Number(auto.tvSignalDelivery.hmacSignals ?? 0),
+      historical: {
+        count: historicalCount,
+        lastAt: lastIsPreFix ? lastAt : null,
+        lastStatus: lastIsPreFix ? last?.status || null : null,
+      },
+      current: {
+        count: currentCount,
+        lastAt: !lastIsPreFix ? lastAt : null,
+        lastStatus: !lastIsPreFix ? last?.status || null : null,
+      },
+    },
+    risk: {
+      exposureQty: qty,
+      exposureNotional: notional,
+      preservationStatus: shutdown ? "shutdown" : "intact",
+      maxDrawdownPctObserved: risk.maxDrawdownPctObserved ?? null,
+      maxDrawdownStatus: String(risk.maxDrawdownStatus || "insufficient_data"),
+    },
+    connectivity: {
+      marketData: { status: marketStatus, label: marketLabel, note: marketNote, source: market.source || null },
+      tradingView: {
+        historicalHmac: historicalCount > 0 || (Boolean(last?.auth_method === "hmac") && lastIsPreFix),
+        currentHmac: Boolean(currentCount > 0 && !lastIsPreFix && last?.auth_method === "hmac"),
+        postCorrectionDelivery: Boolean(currentCount > 0 && !lastIsPreFix),
+        note:
+          currentCount > 0 && !lastIsPreFix && last?.auth_method === "hmac"
+            ? `current HMAC delivery observed after the Founder JSON correction (${lastAt})`
+            : historicalCount > 0 || (Boolean(last?.auth_method === "hmac") && lastIsPreFix)
+              ? "historical HMAC is recorded; current TradingView delivery after the Founder JSON correction is pending"
+              : "no HMAC-authenticated TradingView delivery observed",
+      },
+    },
+  };
+}
+
+export async function dailySummaryMessage(): Promise<string> {
+  const report = await buildDailyPaperReport({ includeMarket: true });
+  return formatDailyPaperReport(report);
 }
 
 export async function tickPaperIntelligence(): Promise<{

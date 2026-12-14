@@ -38,6 +38,7 @@
 | In-process monitor (not a new microservice) | PASS |
 | Architecture freeze | PASS — HQ-only files |
 | Merge / deploy / autoDeploy / live flags | **NOT authorized** |
+| Live-readiness isolated (2026-12-14) | PASS — sandbox client fail-closed without env keys; production broker base refused; live path throws; `LIVE_TRADING_HARD_BLOCK` retained; live-readiness ledger unwritten |
 | Rejected signals excluded from valuation | PASS — lastPrice ignores `rejected_*` / `blocked_shutdown` |
 | Isolated capital sqlite backup/restore | PASS — complete validated paper + shutdown recovery set from `IFCDC_DATA_DIR` (Render disk compatible); atomic no-overwrite; refuses paper-only/partial restore; incomplete dest is not operational (no init/trade); latch survives incomplete restore; refuses `ifcdc.db`, production dests, existing dest files, symlink aliases, AT-30 v2 HQ paths; never PUT to AT-30 R2 (`CAPITAL_BACKUP_RENDER_UPLOAD_ENABLED` frozen false); restored paper opened for integrity_check + P&amp;L; restored latch identity + flag |
 | Fail-closed incomplete recovery (no marker) | PASS — paper-only or shutdown-only without a recovery marker is not first-run; boot/webhook/queued execution/monitor return **503** `incomplete_recovery_set`; missing shutdown sqlite is not silently recreated; first-run initializes and validates both sqlite files before accepting signals; interrupted first-run stays blocked |
@@ -46,6 +47,8 @@
 | Founder HQ API flags-off | PASS — authenticated GET command-center/signals/ledger/audit **200** read-only; unauthenticated **401**; shutdown/webhook **503** `module_disabled` |
 | Paper intelligence on existing Command Center | PASS — no second dashboard; snapshot.intelligence |
 | Observed vs AI labels | PASS — Stooq public CSV observed/Unknown; `@ifcdc/aura-ai` ai_generated; AI default off (no extra spend) |
+| Market-data provider (isolated integrate #127+#128+#129) | PASS — Alpaca IEX is the authorized runtime feed; Stooq is fail-closed / injected-test only (not default); JS/HTML fail-closed Unknown; no Yahoo scrape; no paid SIP; TV strategy unchanged; live hard-block true |
+| HMAC → Alpaca PAPER routing (isolated PR #130, not live SHA 13e2644) | PASS — flag **defaults false** if keys exist; explicit `AURA_CAPITAL_ALPACA_PAPER_ROUTING=true` required; HMAC provenance required including queued/recovered; IEX freshness + connectivity probed (not hardcoded healthy); capital/daily/cash/position/shutdown **before** submit; sell qty never exceeds Alpaca available; concurrent same signal_id one POST; outstanding HMAC paper orders canceled on emergency shutdown; client_order_id `tv-{signalId}` idempotent; partial-fill + restart recon; cloud HQ notify/intelligence; live brokerage throw remains |
 | Econ calendar | Unknown — no public feed |
 | Round-trip analytics + SPY B&amp;H | PASS — insufficient_data when short history; never invents live prices |
 | Loss / preservation halt | PASS — unit + paper emergency shutdown path; live hard-block unchanged |

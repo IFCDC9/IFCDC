@@ -126,6 +126,7 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
           label={data?.segregation.ledgerNamespace || "AURA_CAPITAL_PAPER"}
           variant="muted"
         />
+        <StatusBadge label="LIVE READINESS · FLAGS OFF" variant="warning" />
       </div>
 
       <HqQueryBoundary query={center} hasRenderableData={Boolean(data)} loadingMessage="Loading Trading Command Center…">
@@ -171,7 +172,7 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
             {data.operationalConnectivity ? (
               <HqPanel
                 title="Operational connectivity (real-time)"
-                subtitle="Green only when this HQ process has verified the fact. Pending is not green. Live market data, paper trading, and real-money brokerage are separate lanes."
+                subtitle="Green only when THIS HQ process has verified the fact now. Historical HMAC or Render Save-without-restart is not green. Live market ≠ paper engine ≠ Alpaca paper API ≠ real-money brokerage."
                 className="hq-fade-in"
               >
                 <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
@@ -187,6 +188,33 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                     label={`REAL-MONEY BROKERAGE · ${data.operationalConnectivity.lanes.realMoneyBrokerage.tone}`}
                     variant={toneVariant(data.operationalConnectivity.lanes.realMoneyBrokerage.tone)}
                   />
+                  {(() => {
+                    const rows = data.operationalConnectivity.indicators;
+                    const tls = rows.find((r) => r.id === "alpaca_paper_tls");
+                    const auth = rows.find((r) => r.id === "alpaca_paper_auth");
+                    const acct = rows.find((r) => r.id === "alpaca_paper_account");
+                    const mkt = rows.find((r) => r.id === "alpaca_paper_market_data");
+                    return (
+                      <>
+                        <StatusBadge
+                          label={`ALPACA PAPER TLS · ${tls?.tone || "pending"}`}
+                          variant={toneVariant(tls?.tone)}
+                        />
+                        <StatusBadge
+                          label={`ALPACA PAPER AUTH · ${auth?.tone || "pending"}`}
+                          variant={toneVariant(auth?.tone)}
+                        />
+                        <StatusBadge
+                          label={`ALPACA PAPER ACCOUNT · ${acct?.tone || "pending"}`}
+                          variant={toneVariant(acct?.tone)}
+                        />
+                        <StatusBadge
+                          label={`ALPACA PAPER IEX SPY · ${mkt?.tone || "pending"}`}
+                          variant={toneVariant(mkt?.tone)}
+                        />
+                      </>
+                    );
+                  })()}
                   <StatusBadge
                     label={`DASHBOARD READY · ${data.operationalConnectivity.dashboardReady ? "yes (not paper cert)" : "pending"}`}
                     variant={data.operationalConnectivity.dashboardReady ? "success" : "warning"}
@@ -212,6 +240,149 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                 </dl>
               </HqPanel>
             ) : null}
+
+            {(() => {
+              const rows = data.operationalConnectivity?.indicators || [];
+              const hmacRoute = rows.find((r) => r.id === "alpaca_paper_hmac_routing");
+              const hmacHist = rows.find((r) => r.id === "hmac_ingest_historical" || r.id === "hmac_ingest");
+              const liveBrok = rows.find((r) => r.id === "live_brokerage");
+              return (
+                <HqPanel
+                  title="Paper venues (do not mix greens)"
+                  subtitle="Alpaca PAPER HMAC routing vs TradingView HMAC ingress vs Founder-verified external. live_brokerage stays blocked. Only CURRENT this-process facts may be green."
+                  className="hq-fade-in"
+                >
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
+                    <StatusBadge
+                      label={`HMAC→ALPACA PAPER · ${hmacRoute?.tone || "pending"}`}
+                      variant={toneVariant(hmacRoute?.tone)}
+                    />
+                    <StatusBadge
+                      label={`TV HMAC INGRESS · ${hmacHist?.tone || "pending"}`}
+                      variant={toneVariant(hmacHist?.tone)}
+                    />
+                    <StatusBadge label="FOUNDER-VERIFIED EXTERNAL · not this process" variant="muted" />
+                    <StatusBadge label={`LIVE BROKERAGE · ${liveBrok?.tone || "blocked"}`} variant="danger" />
+                  </div>
+                  <p style={{ fontSize: "0.8rem", color: "var(--hq-text-muted)" }}>
+                    {hmacRoute?.detail || "HMAC→Alpaca PAPER routing not in this snapshot."} Founder-verified cash/SPY/round-trip
+                    numbers are historical external evidence and must not green this-process badges.
+                  </p>
+                </HqPanel>
+              );
+            })()}
+
+            {(() => {
+              const lr = asRecord(data.liveReadiness);
+              const fv = asRecord(lr.founderVerifiedPaper);
+              if (!fv.source) return null;
+              return (
+                <HqPanel
+                  title="Founder-verified Alpaca paper (external)"
+                  subtitle="Labeled Founder-verified. Not a current HQ-process probe. Does not green live_brokerage. Production SHA 13e2644."
+                  className="hq-fade-in"
+                >
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
+                    <StatusBadge label="FOUNDER-VERIFIED · not this process" variant="muted" />
+                    <StatusBadge label={`ACCOUNT · ${asText(fv.accountStatus)}`} variant="warning" />
+                    <StatusBadge label={`CASH · ${asText(fv.cash)}`} variant="warning" />
+                    <StatusBadge label={`BP · ${asText(fv.buyingPower)}`} variant="warning" />
+                    <StatusBadge label={`SPY · ${asText(fv.spyLast)} IEX`} variant="warning" />
+                    <StatusBadge label="LIVE BROKERAGE · blocked" variant="danger" />
+                    <StatusBadge label="TV HMAC FILLS · not this row" variant="warning" />
+                  </div>
+                  <p style={{ fontSize: "0.8rem", color: "var(--hq-text-muted)" }}>
+                    HTTP {asText(fv.httpStatus)} ACTIVE cash {asText(fv.cash)} buyingPower {asText(fv.buyingPower)} equity{" "}
+                    {asText(fv.equity)} positions {asText(fv.positionCount)} clockOpen {asText(fv.clockOpen)} SPY{" "}
+                    {asText(fv.spyLast)} ageMs~{asText(fv.spyAgeMsApprox)} feed {asText(fv.spyFeed)}. Source{" "}
+                    {asText(fv.source)}. Current-process probes are the Operational connectivity greens above.
+                    Round-trip (Founder-verified, not TV HMAC): {asText(asRecord(fv.roundTrip).reason, "n/a")} cash{" "}
+                    {asText(asRecord(fv.roundTrip).cashStart)} → buy {asText(asRecord(fv.roundTrip).cashAfterBuy)} → sell{" "}
+                    {asText(asRecord(fv.roundTrip).cashAfterSell)} net {asText(asRecord(fv.roundTrip).netSimulatedCash)} positions{" "}
+                    {asText(asRecord(fv.roundTrip).positionCountFinal)} duplicateRejected{" "}
+                    {asText(asRecord(fv.roundTrip).duplicateRejected)} leftoverCanceled {asText(asRecord(fv.roundTrip).leftoverCanceled)}.
+                  </p>
+                </HqPanel>
+              );
+            })()}
+
+            {(() => {
+              const lr = asRecord(data.liveReadiness);
+              const brokers = asRecord(lr.brokers);
+              const rows = Array.isArray(brokers.brokers) ? brokers.brokers : [];
+              const sandbox = asRecord(lr.sandbox);
+              const paperBroker = asRecord(lr.paperBroker);
+              const ledger = asRecord(lr.ledger);
+              const limits = asRecord(lr.limits);
+              const livePath = asRecord(lr.livePath);
+              const reasons = Array.isArray(livePath.reasons) ? livePath.reasons.map((r) => asText(r)) : [];
+              return (
+                <HqPanel
+                  title="Real-money trading readiness (isolated)"
+                  subtitle="Sandbox connectivity only. Production SHA stays live. LIVE_TRADING_HARD_BLOCK remains. No real orders."
+                  className="hq-fade-in"
+                >
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
+                    <StatusBadge label="LIVE PATH FAIL-CLOSED" variant="danger" />
+                    <StatusBadge
+                      label={`SANDBOX KEYS · ${asText(sandbox.reason, "unset")}`}
+                      variant={sandbox.ok ? "success" : "warning"}
+                    />
+                    <StatusBadge
+                      label={`ALPACA PAPER THIS PROCESS · ${paperBroker.authOk ? "current" : "not current"}`}
+                      variant={paperBroker.authOk ? "success" : "warning"}
+                    />
+                    <StatusBadge label={`PAPER NS · ${asText(ledger.paperNamespace, "AURA_CAPITAL_PAPER")}`} variant="muted" />
+                    <StatusBadge
+                      label={`LIVE-READINESS NS · ${asText(ledger.liveReadinessNamespace)} · unwritten`}
+                      variant="muted"
+                    />
+                  </div>
+                  <p style={{ fontSize: "0.8rem", color: "var(--hq-text-muted)", marginBottom: "0.75rem" }}>
+                    Live gate: {reasons.join(", ") || "LIVE_TRADING_HARD_BLOCK"}. Limits: max investment {asText(limits.maxInvestment)} ·
+                    max position {asText(limits.maxPositionQty)} · max daily loss {asText(limits.maxDailyLoss)} (0 = fail-closed on live path).
+                    Duplicate prevention: order_identity_key + Alpaca client_order_id. Emergency shutdown is HQ + API (this page works on mobile web).
+                    This process paper account: cash {asText(paperBroker.cash, "n/a")} · buying power {asText(paperBroker.buyingPower, "n/a")} ·
+                    SPY {asText(paperBroker.spyLast, "n/a")} ageMs {asText(paperBroker.spyAgeMs, "n/a")} feed {asText(paperBroker.spyFeed, "iex")}.
+                    Production SHA 13e2644 does not run this client until Founder-authorized deploy+restart.
+                  </p>
+                  <div className="hq-table-wrap">
+                    <table className="hq-table">
+                      <thead>
+                        <tr>
+                          <th>Broker</th>
+                          <th>Sandbox</th>
+                          <th>Account</th>
+                          <th>Fees</th>
+                          <th>API</th>
+                          <th>This build</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((row) => {
+                          const b = asRecord(row);
+                          return (
+                            <tr key={asText(b.id)}>
+                              <td>{asText(b.name)}</td>
+                              <td>{asText(b.sandboxAvailability)}</td>
+                              <td>{asText(b.accountRequirements)}</td>
+                              <td>{asText(b.fees)}</td>
+                              <td>{asText(b.apiPermissions)}</td>
+                              <td>{b.compatibleThisBuild ? "sandbox client only" : "not wired"}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <p style={{ fontSize: "0.78rem", color: "var(--hq-text-muted)", marginTop: "0.75rem" }}>
+                    Founder action: keys already Save Only on Render are NOT in this process until restart of a SHA that includes this
+                    client. Isolated cert: `npm run aura:capital-alpaca-paper-cert` with hidden env entry. No live host, no Yahoo scrape,
+                    no paid SIP. TV HMAC paper fills remain a separate withheld gate.
+                  </p>
+                </HqPanel>
+              );
+            })()}
 
             <div className="hq-grid-2 hq-fade-in" style={{ marginBottom: "1.25rem", marginTop: "1.25rem" }}>
               <HqPanel
@@ -328,6 +499,8 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
               const delivery = asRecord(auto.tvSignalDelivery);
               const market = asRecord(intel.market);
               const ai = asRecord(intel.aiCommentary);
+              const buffett = asRecord(intel.buffettLiteracy);
+              const buffettQuotes = Array.isArray(buffett.quotes) ? buffett.quotes : [];
               const risk = asRecord(intel.risk);
               const perf = asRecord(intel.performance);
               const oos = asRecord(perf.outOfSample);
@@ -357,20 +530,57 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                         <dd>{asText(auto.lastRejectedRationale)}</dd>
                       </dl>
                     </HqPanel>
-                    <HqPanel title="Market intelligence" subtitle="Observed public data vs AI — never invented as live quotes">
+                    <HqPanel
+                      title="Market intelligence"
+                      subtitle="Alpaca IEX is the authorized runtime feed (paper keys). Stooq is fail-closed / injected-test only — never the default. Never a live brokerage quote. No Yahoo. No paid SIP."
+                    >
+                      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
+                        <StatusBadge
+                          label={`DASHBOARD · ${asText(market.dashboardLabel, "Unknown")}`}
+                          variant={asText(market.dashboardLabel, "Unknown") === "Observed" ? "success" : "warning"}
+                        />
+                        <StatusBadge label="NOT A LIVE QUOTE" variant="muted" />
+                        <StatusBadge label="LIVE BROKERAGE HARD-BLOCK" variant="danger" />
+                        <StatusBadge
+                          label={`SOURCE · ${asText(market.source, "unknown")}`}
+                          variant={asText(market.source) === "alpaca_iex" ? "success" : "warning"}
+                        />
+                      </div>
                       <p style={{ fontSize: "0.8rem", color: "var(--hq-gold)" }}>
-                        Observed label: {asText(market.label)} · status {asText(market.status)} · source {asText(market.source)}
+                        Dashboard: {asText(market.dashboardLabel, "Unknown")} · label {asText(market.label)} · status {asText(market.status)} · source {asText(market.source)}
+                        {market.blockReason ? ` · block ${asText(market.blockReason)}` : ""}
+                        {market.bodyKind ? ` · body ${asText(market.bodyKind)}` : ""}
+                        {` · resolved ${asText(market.connectivityResolved, "false")}`}
                       </p>
                       <dl className="hq-dl">
                         <dt>SPY last close (observed)</dt>
-                        <dd>{market.lastClose == null ? "Unknown" : asText(market.lastClose)}</dd>
+                        <dd>{market.lastClose == null || asText(market.dashboardLabel, "Unknown") === "Unknown" ? "Unknown" : asText(market.lastClose)}</dd>
                         <dt>Trend / vol / volume</dt>
                         <dd>
-                          {asText(market.trend)} · vol {market.realizedVolPct == null ? "Unknown" : asText(market.realizedVolPct)}% ·
+                          {asText(market.trend, "unknown")} · vol {market.realizedVolPct == null ? "Unknown" : asText(market.realizedVolPct)}% ·
                           avg vol {market.avgVolume == null ? "Unknown" : asText(market.avgVolume)}
+                        </dd>
+                        <dt>Connectivity evidence</dt>
+                        <dd>{asText(market.connectivityEvidence, "Unknown — no public SPY CSV observed this process")}</dd>
+                        <dt>Provider decision</dt>
+                        <dd>
+                          Alpaca IEX is the authorized runtime market-data source (paper keys, not SIP). Stooq JS challenges stay fail-closed Unknown and are not the default. Yahoo unofficial, Cboe/Nasdaq website JSON, and vendor API keys are not used.
                         </dd>
                         <dt>Econ calendar</dt>
                         <dd>Unknown — no public econ feed wired</dd>
+                        <dt>Buffett (cited public)</dt>
+                        <dd>
+                          {buffettQuotes.length === 0
+                            ? "none"
+                            : buffettQuotes.slice(0, 2).map((q) => {
+                                const quote = asRecord(q);
+                                return (
+                                  <span key={asText(quote.url)} style={{ display: "block", marginBottom: "0.35rem" }}>
+                                    “{asText(quote.text)}” — {asText(quote.attribution)}, {asText(quote.citation)} ({asText(quote.label)})
+                                  </span>
+                                );
+                              })}
+                        </dd>
                         <dt>AI commentary ({asText(ai.label)})</dt>
                         <dd>{asText(ai.text)}</dd>
                       </dl>
