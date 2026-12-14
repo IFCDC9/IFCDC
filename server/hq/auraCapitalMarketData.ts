@@ -1,7 +1,8 @@
 /**
  * AURA Capital public market-data (Command Center literacy only).
  *
- * Authorized provider: Stooq public SPY daily CSV. No paid keys. No extra spend.
+ * Runtime Command Center feed: Alpaca IEX (paper keys). This module keeps Stooq
+ * helpers for fail-closed classification and injected tests only — Stooq is not the default.
  * Stooq JavaScript / browser challenges are fail-closed Unknown — never scraped or solved.
  * Yahoo unofficial endpoints, undocumented exchange CDNs, and vendor free-tier keys are not used.
  * Never presented as a live quote. Live brokerage remains hard-blocked elsewhere.
@@ -63,7 +64,8 @@ export type ObservedSpyFeed = {
 export const STOOQ_SPY_DAILY_CSV = "https://stooq.com/q/d/l/?s=spy.us&i=d";
 
 export const MARKET_DATA_PROVIDER_DECISION = {
-  authorizedProvider: "stooq_public_csv" as const,
+  authorizedProvider: "alpaca_iex" as const,
+  stooqRole: "injected_tests_and_fail_closed_only" as const,
   paidKeys: false,
   additionalExpenses: false,
   liveQuote: false,

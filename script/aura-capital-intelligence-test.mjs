@@ -5,7 +5,7 @@
  *
  *   ./node_modules/.bin/tsx script/aura-capital-intelligence-test.mjs
  */
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -28,6 +28,8 @@ process.env.AURA_CAPITAL_PAPER_COST_BPS = "2";
 process.env.AURA_CAPITAL_MAX_DRAWDOWN_PCT = "50";
 process.env.AURA_CAPITAL_SKIP_MARKET = "1";
 process.env.AURA_CAPITAL_SKIP_WORKER_PROBE = "1";
+process.env.AURA_CAPITAL_SKIP_BROKER_PROBE = "1";
+process.env.AURA_CAPITAL_ALPACA_PAPER_ROUTING = "false";
 process.env.AURA_CAPITAL_AI_ANALYSIS = "false";
 fs.mkdirSync(process.env.IFCDC_DATA_DIR, { recursive: true });
 
@@ -357,6 +359,11 @@ const connById = Object.fromEntries(snap.operationalConnectivity.indicators.map(
 assert(connById.hq_health.tone === "verified", "HQ health green when snapshot serves");
 assert(connById.live_hard_block.tone === "verified", "hard-block is verified green");
 assert(connById.live_brokerage.tone === "blocked", "live brokerage never green");
+assert(connById.alpaca_paper_tls.tone === "pending", "Alpaca paper TLS pending when broker probe skipped");
+assert(connById.alpaca_paper_auth.tone === "pending", "Alpaca paper auth pending without current probe");
+assert(connById.alpaca_paper_account.tone === "pending", "Alpaca paper balances pending without current probe");
+assert(connById.alpaca_paper_market_data.tone === "pending", "Alpaca paper IEX pending without current probe");
+assert(connById.alpaca_paper_hmac_routing.tone === "pending", "HMAC→Alpaca PAPER routing pending without fills");
 assert(connById.worker_get_405.tone === "pending", "skipped worker probe is pending not green");
 assert(connById.financial_intelligence.tone === "verified", "financial intelligence greens only when engine snapshot is present");
 assert(connById.paper_cert.tone === "pending", "paper cert withheld pending");
@@ -1093,6 +1100,7 @@ const {
   buildDailyPaperReport,
   formatDailyPaperReport,
   dailySummaryMessage,
+  BUFFETT_SOURCED_VERIFIED_QUOTES,
   CAPITAL_STRATEGY_LOCKED,
   CAPITAL_RESEARCH_ISOLATED,
   isCapitalAiAnalysisEnabled,
@@ -1339,6 +1347,451 @@ setCapitalWorkerProbeForTests(null);
 process.env.AURA_CAPITAL_SKIP_WORKER_PROBE = "1";
 setCapitalMarketFetchForTests(null);
 setCapitalAuraChatForTests(null);
+
+const {
+  REGULATED_BROKER_TABLE,
+  readSandboxBrokerCredentials,
+  probeBrokerSandbox,
+  probeAlpacaPaperTlsVerifyOn,
+  tlsVerificationDisabled,
+  probeAlpacaPaperConnectivity,
+  runAlpacaPaperLongOnlyRoundTrip,
+  FOUNDER_VERIFIED_ALPACA_PAPER,
+  placeAlpacaPaperOrder,
+  evaluatePaperSandboxOrderGate,
+  setPaperBrokerFetchForTests,
+  clearPaperBrokerProbeCache,
+  executeLiveBrokerOrder,
+  isForbiddenLiveBrokerBase,
+  ALPACA_LIVE_API_BASE,
+  ALPACA_DATA_API_BASE,
+} = await import("../server/hq/auraCapitalBrokerage.ts");
+const {
+  evaluateLiveExecutionGate,
+  executeLivePathOrThrow,
+  applyPaperFillSimulation,
+  setPaperFillSimulationForTests,
+  setSandboxFetchForTests,
+  founderInvestmentLimits,
+  evaluateDailyLossLimit,
+  evaluateMaxInvestment,
+  marketDataIsStale,
+  getLiveReadinessSnapshot,
+  CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE,
+} = await import("../server/hq/auraCapitalLiveReadiness.ts");
+
+assert(tlsVerificationDisabled() === false, "tests must not disable TLS verification");
+const tlsMock = await probeAlpacaPaperTlsVerifyOn({
+  fetchImpl: async (url) => {
+    assert(String(url).startsWith("https://paper-api.alpaca.markets"), "tls probe paper-api only");
+    return { ok: false, status: 401, json: { message: "unauthorized." } };
+  },
+});
+assert(tlsMock.ok && tlsMock.tlsVerified && tlsMock.unauthStatus === 401, "unauth 401 proves TLS verify-on");
+assert(REGULATED_BROKER_TABLE.some((b) => b.id === "alpaca" && b.sandboxAvailability === "official_paper_api"), "Alpaca official paper API listed");
+assert(REGULATED_BROKER_TABLE.every((b) => b.productionOrdersAllowedInThisBuild === false), "no broker allows production orders in this build");
+assert(REGULATED_BROKER_TABLE.find((b) => b.id === "schwab")?.sandboxAvailability === "platform_only_no_order_api", "Schwab paperMoney is not an order API");
+assert(isForbiddenLiveBrokerBase(ALPACA_LIVE_API_BASE) === true, "Alpaca live API base is forbidden");
+assert(readSandboxBrokerCredentials().reason === "sandbox_credentials_unset", "sandbox keys unset fail-closed");
+const unsetProbe = await probeBrokerSandbox();
+assert(unsetProbe.ok === false && unsetProbe.calledNetwork === false && unsetProbe.productionCalled === false, "no sandbox keys → no network, no production");
+setSandboxFetchForTests(async (url) => {
+  assert(!isForbiddenLiveBrokerBase(url), "mock sandbox fetch must not target live Alpaca");
+  return { ok: true, status: 200, json: { status: "ACTIVE" } };
+});
+process.env.AURA_CAPITAL_BROKER_SANDBOX_KEY = "paper-key";
+process.env.AURA_CAPITAL_BROKER_SANDBOX_SECRET = "paper-secret";
+const mocked = await probeBrokerSandbox({
+  fetchImpl: async (url) => {
+    assert(String(url).startsWith("https://paper-api.alpaca.markets"), `sandbox URL ${url}`);
+    return { ok: true, status: 200, json: { status: "ACTIVE" } };
+  },
+});
+assert(mocked.ok && mocked.calledNetwork && mocked.accountStatus === "ACTIVE", "injected sandbox fetch can probe paper account");
+clearPaperBrokerProbeCache();
+const mockFetch = async (url, init) => {
+  assert(!isForbiddenLiveBrokerBase(url), "mock must not target live Alpaca");
+  const u = String(url);
+  if (u.includes("/v2/account") && !u.includes("orders")) {
+    return { ok: true, status: 200, json: { status: "ACTIVE", cash: "100000", buying_power: "200000", equity: "100000", last_equity: "100000", account_number: "PA12345678", pattern_day_trader: false, trading_blocked: false, shorting_enabled: false } };
+  }
+  if (u.includes("/v2/positions")) return { ok: true, status: 200, json: [] };
+  if (u.includes("/v2/clock")) return { ok: true, status: 200, json: { is_open: true, timestamp: new Date().toISOString() } };
+  if (u.startsWith(ALPACA_DATA_API_BASE) && u.includes("/SPY/snapshot")) {
+    return { ok: true, status: 200, json: { latestTrade: { p: 601.25, t: new Date().toISOString() } } };
+  }
+  if (u.includes("/v2/orders") && init?.method === "POST") {
+    const body = JSON.parse(init.body || "{}");
+    if (body.client_order_id === "dup-1") return { ok: false, status: 422, json: { message: "duplicate client_order_id" } };
+    return { ok: true, status: 200, json: { id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", status: "filled", filled_qty: "1", client_order_id: body.client_order_id } };
+  }
+  if (u.includes("/v2/orders") && init?.method === "DELETE") return { ok: true, status: 204, json: {} };
+  if (u.includes("/v2/orders")) return { ok: true, status: 200, json: [] };
+  return { ok: false, status: 404, json: { error: "unexpected mock url" } };
+};
+setPaperBrokerFetchForTests(mockFetch);
+const prevSkip = process.env.AURA_CAPITAL_SKIP_BROKER_PROBE;
+process.env.AURA_CAPITAL_SKIP_BROKER_PROBE = "";
+clearPaperBrokerProbeCache();
+const paperConn = await probeAlpacaPaperConnectivity({ fetchImpl: mockFetch, useCache: false });
+assert(paperConn.authOk && paperConn.cash === 100000 && paperConn.buyingPower === 200000, `paper account numbers cash=${paperConn.cash} bp=${paperConn.buyingPower}`);
+assert(paperConn.spyOk && paperConn.spyLast === 601.25 && paperConn.spyFeed === "iex", "paper IEX SPY last");
+assert(paperConn.accountNumberLast4 === "…5678", "account number last4 only");
+assert(paperConn.productionCalled === false, "paper probe never sets productionCalled");
+const buyMock = await placeAlpacaPaperOrder({ fetchImpl: mockFetch, side: "buy", qty: 1, clientOrderId: "buy-1" });
+assert(buyMock.ok && buyMock.orderIdLast4 === "…eeee", "paper buy last4 only");
+const dupMock = await placeAlpacaPaperOrder({ fetchImpl: mockFetch, side: "buy", qty: 1, clientOrderId: "dup-1" });
+assert(dupMock.ok === false, "duplicate client_order_id rejected");
+assert(evaluatePaperSandboxOrderGate({ qty: 1, estimatedPrice: 601.25, maxPositionQty: 2, maxNotional: 50000 }).ok === true, "paper order gate allows 1 SPY");
+assert(evaluatePaperSandboxOrderGate({ qty: 1, estimatedPrice: 601.25, maxPositionQty: 2, maxNotional: 50000, emergencyShutdown: true }).ok === false, "emergency shutdown blocks paper sandbox orders");
+assert(evaluatePaperSandboxOrderGate({ qty: 1, estimatedPrice: null, maxPositionQty: 2, maxNotional: 50000 }).ok === false, "stale price blocks paper sandbox orders");
+const snapPaper = await getCommandCenterSnapshot("https://ifcdc.org");
+const paperInd = Object.fromEntries(snapPaper.operationalConnectivity.indicators.map((i) => [i.id, i]));
+assert(paperInd.alpaca_paper_auth.tone === "verified", "CC Alpaca paper auth greens only on current mock probe");
+assert(paperInd.alpaca_paper_account.tone === "verified", "CC Alpaca paper balances green on current numbers");
+assert(
+  paperInd.alpaca_paper_market_data.tone === "verified",
+  `CC Alpaca paper IEX green on current SPY (${paperInd.alpaca_paper_market_data.detail})`,
+);
+assert(paperInd.alpaca_paper_hmac_routing.tone === "pending", "CC HMAC→Alpaca routing stays pending without HMAC Alpaca fills");
+assert(paperInd.live_brokerage.tone === "blocked", "live brokerage stays blocked while paper Alpaca is verified");
+assert(snapPaper.liveReadiness.paperBroker.authOk === true, "liveReadiness paperBroker current");
+assert(snapPaper.liveReadiness.founderVerifiedPaper.thisAgentObserved === false, "Founder-verified is not this-process");
+assert(FOUNDER_VERIFIED_ALPACA_PAPER.cash === 100000 && FOUNDER_VERIFIED_ALPACA_PAPER.spyLast === 703.03, "Founder-verified numbers recorded");
+assert(FOUNDER_VERIFIED_ALPACA_PAPER.roundTrip.reason === "paper_round_trip_filled", "Founder-verified round-trip recorded");
+assert(FOUNDER_VERIFIED_ALPACA_PAPER.roundTrip.autonomousTvStrategy === false, "round-trip is not TV HMAC");
+assert(snapPaper.liveReadiness.paperRouting.liveBrokerage === "blocked", "paperRouting live_brokerage blocked");
+assert(snapPaper.liveReadiness.paperRouting.founderVerifiedExternalIsNotThisProcess === true, "Founder-verified not this process");
+
+{
+  const { isAlpacaPaperHmacRoutingEnabled, alpacaPaperClientOrderId } = await import("../server/hq/auraCapitalAlpacaPaperRouting.ts");
+  process.env.AURA_CAPITAL_ALPACA_PAPER_ROUTING = "true";
+  await setEmergencyShutdown({ shutdown: false, reason: "resume isolated hmac-alpaca routing test" });
+  const prevMaxQty = process.env.AURA_CAPITAL_MAX_POSITION_QTY;
+  const prevDaily = process.env.AURA_CAPITAL_MAX_DAILY_TRADES;
+  process.env.AURA_CAPITAL_MAX_POSITION_QTY = "100";
+  process.env.AURA_CAPITAL_MAX_DAILY_TRADES = "100";
+  assert(isAlpacaPaperHmacRoutingEnabled() === true, "HMAC→Alpaca routing on when keys + flag");
+  const hmacOrders = new Map();
+  let hmacPos = 0;
+  const hmacFetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes("/v2/account") && !u.includes("orders")) {
+      return { ok: true, status: 200, json: { status: "ACTIVE", cash: "100000", buying_power: "200000", equity: "100000", account_number: "PA12345678" } };
+    }
+    if (u.includes("/v2/positions/SPY")) {
+      return hmacPos > 0 ? { ok: true, status: 200, json: { qty: String(hmacPos) } } : { ok: false, status: 404, json: {} };
+    }
+    if (u.includes("/v2/positions")) return { ok: true, status: 200, json: hmacPos ? [{ symbol: "SPY", qty: String(hmacPos) }] : [] };
+    if (u.includes("/v2/clock")) return { ok: true, status: 200, json: { is_open: true, timestamp: new Date().toISOString() } };
+    if (u.startsWith(ALPACA_DATA_API_BASE)) {
+      return { ok: true, status: 200, json: { latestTrade: { p: 601.25, t: new Date().toISOString() } } };
+    }
+    if (u.includes("/v2/orders") && init?.method === "POST") {
+      const body = JSON.parse(init.body || "{}");
+      if (hmacOrders.has(body.client_order_id)) return { ok: false, status: 409, json: { message: "duplicate client_order_id" } };
+      hmacOrders.set(body.client_order_id, {
+        id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        status: "filled",
+        filled_qty: String(body.qty),
+        filled_avg_price: "601.25",
+        side: body.side,
+        client_order_id: body.client_order_id,
+      });
+      if (body.side === "buy") hmacPos += Number(body.qty);
+      if (body.side === "sell") hmacPos = Math.max(0, hmacPos - Number(body.qty));
+      return { ok: true, status: 200, json: hmacOrders.get(body.client_order_id) };
+    }
+    if (u.includes("orders:by_client_order_id")) {
+      const id = new URL(u).searchParams.get("client_order_id");
+      const row = hmacOrders.get(id);
+      return row ? { ok: true, status: 200, json: row } : { ok: false, status: 404, json: {} };
+    }
+    return { ok: false, status: 404, json: {} };
+  };
+  setPaperBrokerFetchForTests(hmacFetch);
+  const hmacBuyId = randomUUID();
+  const hmacBuy = await executePaperOrder(
+    {
+      strategy: CAPITAL_STRATEGY,
+      ticker: CAPITAL_SYMBOL,
+      exchange: "NYSE",
+      interval: CAPITAL_TIMEFRAME,
+      action: "buy",
+      qty: 1,
+      price: 601.25,
+      priceSource: "order_price",
+      timeIso: new Date().toISOString(),
+      orderId: "hmac-alpaca-1",
+      deliveryKey: "hmac-alpaca-1",
+      orderIdentityKey: "hmac-alpaca-1",
+      dedupeKey: "hmac-alpaca-1",
+    },
+    hmacBuyId,
+  );
+  assert(hmacBuy.filled === true && hmacBuy.reason === "alpaca_paper_fill", `HMAC→Alpaca buy filled (${hmacBuy.reason})`);
+  const hmacDup = await executePaperOrder(
+    {
+      strategy: CAPITAL_STRATEGY,
+      ticker: CAPITAL_SYMBOL,
+      exchange: "NYSE",
+      interval: CAPITAL_TIMEFRAME,
+      action: "buy",
+      qty: 1,
+      price: 601.25,
+      priceSource: "order_price",
+      timeIso: new Date().toISOString(),
+      orderId: "hmac-alpaca-1",
+      deliveryKey: "hmac-alpaca-1",
+      orderIdentityKey: "hmac-alpaca-1",
+      dedupeKey: "hmac-alpaca-1",
+    },
+    hmacBuyId,
+  );
+  assert(hmacDup.filled === true && hmacDup.reason === "paper_fill_idempotent", "HMAC→Alpaca duplicate signal_id is sqlite+client idempotent");
+  await setEmergencyShutdown({ shutdown: true, reason: "hmac routing shutdown drill" });
+  const hmacShut = await executePaperOrder(
+    {
+      strategy: CAPITAL_STRATEGY,
+      ticker: CAPITAL_SYMBOL,
+      exchange: "NYSE",
+      interval: CAPITAL_TIMEFRAME,
+      action: "buy",
+      qty: 1,
+      price: 601.25,
+      priceSource: "order_price",
+      timeIso: new Date().toISOString(),
+      orderId: "hmac-alpaca-shut",
+      deliveryKey: "hmac-alpaca-shut",
+      orderIdentityKey: "hmac-alpaca-shut",
+      dedupeKey: "hmac-alpaca-shut",
+    },
+    randomUUID(),
+  );
+  assert(hmacShut.filled === false && hmacShut.reason === "emergency_shutdown", "emergency shutdown blocks HMAC→Alpaca");
+  await setEmergencyShutdown({ shutdown: false, reason: "resume after hmac routing shutdown drill" });
+  process.env.AURA_CAPITAL_ALPACA_PAPER_ROUTING = "false";
+  process.env.AURA_CAPITAL_MAX_POSITION_QTY = prevMaxQty;
+  process.env.AURA_CAPITAL_MAX_DAILY_TRADES = prevDaily;
+  assert(alpacaPaperClientOrderId(hmacBuyId).startsWith("tv-"), "Alpaca client_order_id is tv-prefixed");
+  setPaperBrokerFetchForTests(mockFetch);
+}
+
+const seenClients = new Set();
+let spyQty = 0;
+const roundFetch = async (url, init) => {
+  assert(!isForbiddenLiveBrokerBase(url), "roundtrip mock not live");
+  const u = String(url);
+  if (u.includes("/v2/account") && !u.includes("orders")) {
+    return { ok: true, status: 200, json: { status: "ACTIVE", cash: spyQty ? "99296.97" : "100000", buying_power: spyQty ? "198593.94" : "200000", equity: "100000", account_number: "PA12345678" } };
+  }
+  if (u.includes("/v2/positions/SPY")) {
+    return spyQty > 0
+      ? { ok: true, status: 200, json: { symbol: "SPY", qty: String(spyQty) } }
+      : { ok: false, status: 404, json: { message: "position does not exist" } };
+  }
+  if (u.includes("/v2/positions")) return { ok: true, status: 200, json: spyQty ? [{ symbol: "SPY", qty: String(spyQty) }] : [] };
+  if (u.includes("/v2/clock")) return { ok: true, status: 200, json: { is_open: true, timestamp: new Date().toISOString() } };
+  if (u.startsWith(ALPACA_DATA_API_BASE)) {
+    return { ok: true, status: 200, json: { latestTrade: { p: 703.03, t: new Date().toISOString() } } };
+  }
+  if (u.includes("/v2/orders") && init?.method === "POST") {
+    const body = JSON.parse(init.body || "{}");
+    if (seenClients.has(body.client_order_id)) return { ok: false, status: 422, json: { message: "duplicate client_order_id" } };
+    seenClients.add(body.client_order_id);
+    if (body.side === "buy") spyQty += Number(body.qty);
+    if (body.side === "sell") spyQty = Math.max(0, spyQty - Number(body.qty));
+    return { ok: true, status: 200, json: { id: "11111111-2222-3333-4444-555555555555", status: "filled", filled_qty: body.qty, filled_avg_price: "703.03", client_order_id: body.client_order_id, side: body.side } };
+  }
+  if (u.includes("by_client_order_id")) {
+    return { ok: true, status: 200, json: { id: "11111111-2222-3333-4444-555555555555", status: "filled", filled_qty: "1", filled_avg_price: "703.03" } };
+  }
+  if (u.includes("/v2/orders") && init?.method === "DELETE") return { ok: true, status: 204, json: {} };
+  if (u.includes("/v2/orders")) return { ok: true, status: 200, json: [] };
+  return { ok: false, status: 404, json: {} };
+};
+const rt = await runAlpacaPaperLongOnlyRoundTrip({
+  fetchImpl: roundFetch,
+  timeoutMs: 50,
+  pollMs: 1,
+  sleep: async () => {},
+});
+assert(rt.ok && rt.buy.fill.filled && rt.sell.fill.filled, `fill-then-sell ${rt.reason}`);
+assert(rt.duplicate.ok === false, "duplicate client_order_id rejected in roundtrip");
+assert(rt.sellBlockedShort === false, "sell after confirmed long");
+assert(rt.reconAfterBuy.positionCount === 1, "recon after buy has SPY");
+assert(rt.reconAfterSell.positionCount === 0, "recon after sell flat");
+
+const noLongFetch = async (url, init) => {
+  const u = String(url);
+  if (u.includes("/v2/account") && !u.includes("orders")) {
+    return { ok: true, status: 200, json: { status: "ACTIVE", cash: "100000", buying_power: "200000", equity: "100000" } };
+  }
+  if (u.includes("/v2/positions")) return { ok: false, status: 404, json: {} };
+  if (u.includes("/v2/clock")) return { ok: true, status: 200, json: { is_open: true } };
+  if (u.startsWith(ALPACA_DATA_API_BASE)) return { ok: true, status: 200, json: { latestTrade: { p: 703.03, t: new Date().toISOString() } } };
+  if (u.includes("/v2/orders") && init?.method === "POST") {
+    const body = JSON.parse(init.body || "{}");
+    if (body.side === "sell") throw new Error("sell submitted without long");
+    if (String(body.client_order_id).includes("sell")) throw new Error("sell client posted");
+    return { ok: true, status: 200, json: { id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee1", status: "filled", filled_qty: "1", filled_avg_price: "703.03", client_order_id: body.client_order_id } };
+  }
+  if (u.includes("by_client_order_id")) {
+    return { ok: true, status: 200, json: { status: "filled", filled_qty: "1", filled_avg_price: "703.03", id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee1" } };
+  }
+  if (u.includes("/v2/orders")) return { ok: true, status: 200, json: [] };
+  return { ok: false, status: 404, json: {} };
+};
+const shortBlocked = await runAlpacaPaperLongOnlyRoundTrip({ fetchImpl: noLongFetch, timeoutMs: 20, pollMs: 1, sleep: async () => {} });
+assert(shortBlocked.sellBlockedShort && shortBlocked.sell == null, "sell not submitted without long position");
+assert(snapPaper.liveTrading.hardBlock === true, "hard-block remains during paper Alpaca probe");
+process.env.AURA_CAPITAL_SKIP_BROKER_PROBE = prevSkip || "1";
+delete process.env.AURA_CAPITAL_BROKER_SANDBOX_KEY;
+delete process.env.AURA_CAPITAL_BROKER_SANDBOX_SECRET;
+setSandboxFetchForTests(null);
+setPaperBrokerFetchForTests(null);
+clearPaperBrokerProbeCache();
+process.env.APCA_API_BASE_URL = ALPACA_LIVE_API_BASE;
+process.env.APCA_API_KEY_ID = "live-looking";
+process.env.APCA_API_SECRET_KEY = "live-looking-secret";
+assert(readSandboxBrokerCredentials().reason === "production_broker_base_refused", "production Alpaca base refused even with keys");
+delete process.env.APCA_API_BASE_URL;
+delete process.env.APCA_API_KEY_ID;
+delete process.env.APCA_API_SECRET_KEY;
+
+let liveThrew = false;
+try {
+  executeLiveBrokerOrder({ symbol: "SPY", qty: 1 });
+} catch (e) {
+  liveThrew = String(e?.message || e) === "live_brokerage_hard_blocked";
+}
+assert(liveThrew, "LIVE brokerage execute throws hard-block");
+let livePathThrew = false;
+try {
+  executeLivePathOrThrow();
+} catch (e) {
+  livePathThrew = String(e?.message || e) === "live_brokerage_hard_blocked";
+}
+assert(livePathThrew, "LIVE readiness path throws hard-block");
+const gate = evaluateLiveExecutionGate({
+  marketStatus: "ok",
+  marketLastBarDate: "2026-12-13",
+  marketProbedAt: new Date().toISOString(),
+  connectivityOk: true,
+  dailyRealizedPnl: 0,
+  deployedNotional: 0,
+});
+assert(gate.allowed === false && gate.hardBlock === true && gate.reasons.includes("LIVE_TRADING_HARD_BLOCK"), "live gate never allows");
+assert(evaluateDailyLossLimit({ dailyRealizedPnl: 0, maxDailyLoss: 0 }).reason === "daily_loss_limit_fail_closed", "live daily loss default 0 fail-closed");
+assert(evaluateMaxInvestment({ deployedNotional: 1, maxInvestment: 0 }).reason === "max_investment_fail_closed", "live max investment default 0 fail-closed");
+assert(marketDataIsStale({ lastBarDate: null, probedAt: null, status: "unknown" }) === true, "unknown market is stale/fail-closed");
+assert(founderInvestmentLimits().livePathFailClosed === true, "live path limits fail-closed");
+
+process.env.AURA_CAPITAL_MAX_DAILY_TRADES = "100";
+process.env.AURA_CAPITAL_MAX_POSITION_QTY = "20";
+process.env.AURA_CAPITAL_WEBHOOK_RATE_LIMIT = "500";
+assert(applyPaperFillSimulation(2).filled === true, "default paper sim is full");
+setPaperFillSimulationForTests("reject");
+assert(applyPaperFillSimulation(2).filled === false && applyPaperFillSimulation(2).reason === "simulated_reject", "paper sim reject");
+await closeTestDbs();
+const fillSimDir = path.join(tmp, "fill-sim");
+fs.mkdirSync(fillSimDir, { recursive: true });
+copySqliteWithSidecars(completePaper, path.join(fillSimDir, CAPITAL_DB_FILENAME));
+copySqliteWithSidecars(completeShutdown, path.join(fillSimDir, CAPITAL_SHUTDOWN_FILENAME));
+process.env.IFCDC_DATA_DIR = fillSimDir;
+await recoverCapitalEngineOnBoot();
+await setEmergencyShutdown({ shutdown: false, reason: "resume isolated fill-sim fixture" });
+const simReject = await executePaperOrder(
+  {
+    strategy: CAPITAL_STRATEGY,
+    ticker: CAPITAL_SYMBOL,
+    exchange: "NYSE",
+    interval: CAPITAL_TIMEFRAME,
+    action: "buy",
+    qty: 1,
+    price: 430,
+    priceSource: "order_price",
+    timeIso: new Date().toISOString(),
+    orderId: "sim-reject-1",
+    deliveryKey: "sim-reject-1",
+    orderIdentityKey: "sim-reject-1",
+    dedupeKey: "sim-reject-1",
+  },
+  randomUUID(),
+);
+assert(simReject.filled === false && simReject.reason === "simulated_reject", `paper simulated reject (${simReject.reason})`);
+setPaperFillSimulationForTests("partial");
+const simPartial = await executePaperOrder(
+  {
+    strategy: CAPITAL_STRATEGY,
+    ticker: CAPITAL_SYMBOL,
+    exchange: "NYSE",
+    interval: CAPITAL_TIMEFRAME,
+    action: "buy",
+    qty: 2,
+    price: 431,
+    priceSource: "order_price",
+    timeIso: new Date().toISOString(),
+    orderId: "sim-partial-1",
+    deliveryKey: "sim-partial-1",
+    orderIdentityKey: "sim-partial-1",
+    dedupeKey: "sim-partial-1",
+  },
+  randomUUID(),
+);
+assert(
+  simPartial.filled === true && simPartial.reason === "paper_partial_fill" && simPartial.executedQty === 1,
+  `paper partial fill executedQty=${simPartial.executedQty} reason=${simPartial.reason}`,
+);
+setPaperFillSimulationForTests(null);
+process.env.IFCDC_DATA_DIR = path.join(tmp, "data");
+await closeTestDbs();
+
+const emptyDaily = formatDailyPaperReport({
+  asOf: "2026-12-14T00:00:00.000Z",
+  audience: "founder_only",
+  mode: "paper",
+  liveTrading: "disabled",
+  mixesNonprofitFunds: false,
+  capital: { startingCapital: 100000, currentPortfolioValue: 100000, availableCash: 100000, openPositionQty: 0, openPositionNotional: 0 },
+  pnl: {
+    daily: 0,
+    cumulative: 0,
+    realized: 0,
+    unrealized: null,
+    fills: 0,
+    dailyStatus: "insufficient_data",
+    cumulativeStatus: "insufficient_data",
+    trackRecordStatus: "insufficient_data",
+  },
+  signals: { accepted: 0, rejected: 0, total: 0, hmac: 0 },
+  risk: {
+    exposureQty: 0,
+    exposureNotional: 0,
+    preservationStatus: "intact",
+    maxDrawdownPctObserved: null,
+    maxDrawdownStatus: "insufficient_data",
+  },
+  connectivity: { marketData: { status: "unknown", label: "unknown", note: "unknown this cycle" } },
+});
+assert(emptyDaily.includes("$0.00") && emptyDaily.includes("insufficient data — 0 paper fills"), "daily report $0 insufficient_data with no fills");
+const builtDaily = await buildDailyPaperReport({ includeMarket: false });
+assert(builtDaily.liveTrading === "disabled" && builtDaily.mixesNonprofitFunds === false, "built daily report live disabled, personal ledger");
+assert(BUFFETT_SOURCED_VERIFIED_QUOTES.every((q) => q.label === "buffett_sourced_verified" && q.url.includes("berkshirehathaway.com")), "Buffett quotes cited public Berkshire letters");
+assert(stooqBlockReason("<html>Just a moment", "text/html", 200) === "stooq_javascript_challenge", "Just a moment JS challenge fail-closed");
+
+const snapLr = await getCommandCenterSnapshot("https://ifcdc.org");
+assert(snapLr.liveTrading.enabled === false && snapLr.liveTrading.hardBlock === true, "command center live still disabled after readiness");
+assert(LIVE_TRADING_HARD_BLOCK === true, "LIVE_TRADING_HARD_BLOCK not removed");
+assert(snapLr.liveReadiness.liveEnabled === false && snapLr.liveReadiness.liveHardBlock === true, "liveReadiness flags off");
+assert(snapLr.liveReadiness.livePath.allowed === false, "live path not allowed");
+assert(snapLr.segregation.liveReadinessNamespace === CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE, "live-readiness namespace distinct");
+assert(snapLr.segregation.liveReadinessLedgerWritten === false, "live-readiness ledger unwritten");
+assert(snapLr.intelligence.buffettLiteracy.label === "buffett_sourced_verified", "Buffett lane labeled");
+assert(snapLr.intelligence.market.dashboardLabel === "Observed" || snapLr.intelligence.market.dashboardLabel === "Unknown", "market dashboard Observed or Unknown");
+const lr = await getLiveReadinessSnapshot({ market: { status: "unknown" }, connectivityOk: false });
+assert(lr.sandbox.calledNetwork === false, "readiness snapshot does not hit production brokerage");
+assert(lr.notify.via === "@ifcdc/notifications" && lr.notify.liveFlagsOff === true, "live-readiness notify path flags off");
 
 const crashDir = path.join(tmp, "crash-data");
 fs.mkdirSync(crashDir, { recursive: true });
