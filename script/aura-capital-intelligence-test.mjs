@@ -1306,6 +1306,8 @@ assert(paperInd.live_brokerage.tone === "blocked", "live brokerage stays blocked
 assert(snapPaper.liveReadiness.paperBroker.authOk === true, "liveReadiness paperBroker current");
 assert(snapPaper.liveReadiness.founderVerifiedPaper.thisAgentObserved === false, "Founder-verified is not this-process");
 assert(FOUNDER_VERIFIED_ALPACA_PAPER.cash === 100000 && FOUNDER_VERIFIED_ALPACA_PAPER.spyLast === 703.03, "Founder-verified numbers recorded");
+assert(FOUNDER_VERIFIED_ALPACA_PAPER.roundTrip.reason === "paper_round_trip_filled", "Founder-verified round-trip recorded");
+assert(FOUNDER_VERIFIED_ALPACA_PAPER.roundTrip.autonomousTvStrategy === false, "round-trip is not TV HMAC");
 
 const seenClients = new Set();
 let spyQty = 0;

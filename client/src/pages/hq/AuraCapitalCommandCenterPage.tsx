@@ -258,12 +258,18 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                     <StatusBadge label={`BP · ${asText(fv.buyingPower)}`} variant="warning" />
                     <StatusBadge label={`SPY · ${asText(fv.spyLast)} IEX`} variant="warning" />
                     <StatusBadge label="LIVE BROKERAGE · blocked" variant="danger" />
+                    <StatusBadge label="TV HMAC FILLS · not this row" variant="warning" />
                   </div>
                   <p style={{ fontSize: "0.8rem", color: "var(--hq-text-muted)" }}>
                     HTTP {asText(fv.httpStatus)} ACTIVE cash {asText(fv.cash)} buyingPower {asText(fv.buyingPower)} equity{" "}
                     {asText(fv.equity)} positions {asText(fv.positionCount)} clockOpen {asText(fv.clockOpen)} SPY{" "}
                     {asText(fv.spyLast)} ageMs~{asText(fv.spyAgeMsApprox)} feed {asText(fv.spyFeed)}. Source{" "}
                     {asText(fv.source)}. Current-process probes are the Operational connectivity greens above.
+                    Round-trip (Founder-verified, not TV HMAC): {asText(asRecord(fv.roundTrip).reason, "n/a")} cash{" "}
+                    {asText(asRecord(fv.roundTrip).cashStart)} → buy {asText(asRecord(fv.roundTrip).cashAfterBuy)} → sell{" "}
+                    {asText(asRecord(fv.roundTrip).cashAfterSell)} net {asText(asRecord(fv.roundTrip).netSimulatedCash)} positions{" "}
+                    {asText(asRecord(fv.roundTrip).positionCountFinal)} duplicateRejected{" "}
+                    {asText(asRecord(fv.roundTrip).duplicateRejected)} leftoverCanceled {asText(asRecord(fv.roundTrip).leftoverCanceled)}.
                   </p>
                 </HqPanel>
               );

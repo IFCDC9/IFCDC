@@ -32,20 +32,24 @@ Render Auto-Deploy is **Unknown** → **STOP before any merge.**
 
 ## Founder-verified external (not this-agent-observed)
 
-Recorded from Founder 2026-12-14. Source label: **`founder_verified_external`**. Command Center must **not** green these as current-process.
+Recorded from Founder 2026-12-14. Source label: **`founder_verified_external`**. **Not** autonomous TV strategy. Command Center must **not** green these as current-process.
 
 | Field | Founder-verified |
 |-------|------------------|
 | HTTP | **200** |
 | Account | **ACTIVE** |
-| Cash | **$100,000** |
-| Buying power | **$200,000** |
-| Equity | **$100,000** |
-| Positions | **0** |
+| Cash (start) | **$100,000.00** |
+| Buying power (start) | **$200,000** |
+| Equity (start) | **$100,000** |
+| Positions (start) | **0** |
 | Clock | **open true** |
 | SPY | **$703.03** · age **~3s** · feed **IEX** (not SIP) |
+| Round-trip | **`paper_round_trip_filled`** · duplicateRejected **true** · sellBlockedShort **false** · leftoverCanceled **true** |
+| Cash after buy / after sell | **$99,298.70** / **$100,000.04** |
+| Final equity / BP / positions | **$100,000.04** / **$200,000.08** / **0** |
+| Net simulated cash | **+$0.04** |
 
-This agent did **not** re-measure those balances (keys unset here). Isolated fill-then-sell requires the bash command below.
+This agent did **not** re-measure those orders. Live HQ TV HMAC `paper_filled` remains **0** (`d6249847` 01:11:34Z).
 
 ## Items 1–8
 

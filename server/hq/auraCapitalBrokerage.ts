@@ -27,6 +27,22 @@ export const FOUNDER_VERIFIED_ALPACA_PAPER = {
   spyAgeMsApprox: 3000,
   spyFeed: ALPACA_PAPER_IEX_FEED,
   note: "Founder-verified isolated paper auth + IEX SPY. Do not treat as this HQ process probe.",
+  roundTrip: {
+    source: "founder_verified_external",
+    thisAgentObserved: false as const,
+    autonomousTvStrategy: false as const,
+    reason: "paper_round_trip_filled",
+    duplicateRejected: true,
+    sellBlockedShort: false,
+    leftoverCanceled: true,
+    cashStart: 100_000,
+    cashAfterBuy: 99_298.7,
+    cashAfterSell: 100_000.04,
+    equityFinal: 100_000.04,
+    buyingPowerFinal: 200_000.08,
+    positionCountFinal: 0,
+    netSimulatedCash: 0.04,
+  },
 } as const;
 const PAPER_BROKER_PROBE_TTL_MS = 20_000;
 const PAPER_BROKER_PROBE_TIMEOUT_MS = 4_000;
