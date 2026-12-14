@@ -51,6 +51,7 @@
 | Loss / preservation halt | PASS — unit + paper emergency shutdown path; live hard-block unchanged |
 | Isolated research | PASS — Founder approve cannot mutate `CAPITAL_STRATEGY` |
 | Notify flags | PASS — conservative defaults; `@ifcdc/notifications`; deduped |
+| Command Center operational connectivity | PASS — green only if verified; live market ≠ paper ≠ brokerage; paper cert withheld |
 
 ## HMAC vs passphrase decision
 

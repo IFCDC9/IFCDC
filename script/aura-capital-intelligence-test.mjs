@@ -27,6 +27,7 @@ process.env.AURA_CAPITAL_PAPER_SLIPPAGE_BPS = "10";
 process.env.AURA_CAPITAL_PAPER_COST_BPS = "2";
 process.env.AURA_CAPITAL_MAX_DRAWDOWN_PCT = "50";
 process.env.AURA_CAPITAL_SKIP_MARKET = "1";
+process.env.AURA_CAPITAL_SKIP_WORKER_PROBE = "1";
 process.env.AURA_CAPITAL_AI_ANALYSIS = "false";
 fs.mkdirSync(process.env.IFCDC_DATA_DIR, { recursive: true });
 
@@ -50,6 +51,8 @@ const {
   setCapitalNotifyForTests,
   setCapitalCrashHookForTests,
   stopCapitalSignalMonitor,
+  startCapitalSignalMonitor,
+  setCapitalWorkerProbeForTests,
   tickCapitalMonitor,
   reconcileCapitalAccounting,
   isCapitalModuleEnabled,
@@ -87,6 +90,7 @@ const {
   CAPITAL_FUND_CLASS,
   CAPITAL_WEBHOOK_PATH,
   LIVE_TRADING_HARD_BLOCK,
+  buildOperationalConnectivity,
   CAPITAL_PAPER_PILOT,
   CAPITAL_NOTIFY_FOUNDER_ONLY,
   CAPITAL_WEBHOOK_MAX_BYTES,
@@ -344,6 +348,58 @@ assert(snap.webhook.proposedUrl === `https://ifcdc.org${CAPITAL_WEBHOOK_PATH}`, 
 assert(snap.webhook.hmacRequired === true && snap.webhook.passphraseEquivalentToHmac === false, "snapshot HMAC required");
 assert(snap.deployment.readyForProduction === false, "not production ready");
 assert(snap.deployment.autoDeploy === false, "autoDeploy false");
+assert(snap.operationalConnectivity.autoDeploy === false && snap.operationalConnectivity.merge === false, "connectivity merge/deploy stay false");
+assert(snap.operationalConnectivity.liveTradingHardBlock === true, "connectivity hard-block true");
+const connById = Object.fromEntries(snap.operationalConnectivity.indicators.map((i) => [i.id, i]));
+assert(connById.hq_health.tone === "verified", "HQ health green when snapshot serves");
+assert(connById.live_hard_block.tone === "verified", "hard-block is verified green");
+assert(connById.live_brokerage.tone === "blocked", "live brokerage never green");
+assert(connById.worker_get_405.tone === "pending", "skipped worker probe is pending not green");
+assert(connById.financial_intelligence.tone === "verified", "financial intelligence greens only when engine snapshot is present");
+assert(connById.paper_cert.tone === "pending", "paper cert withheld pending");
+assert(connById.paper_execution.tone === "pending" || connById.paper_execution.tone === "verified", "paper execution is explicit");
+assert(connById.last_signal_freshness.tone === "verified" || connById.last_signal_freshness.tone === "pending", "signal freshness is not fake blocked");
+assert(connById.module_paper_flags.tone === "verified", "module+paper flags green when env true");
+assert(connById.hmac_ingest.tone === "verified", "HMAC ingest green after hmac signal");
+assert(snap.operationalConnectivity.lanes.realMoneyBrokerage.tone === "blocked", "brokerage lane blocked");
+{
+  const liveLike = buildOperationalConnectivity({
+    gitSha: "4d1ae6f",
+    moduleEnabled: true,
+    paperFlag: true,
+    secretConfigured: true,
+    hmacSignals: 1,
+    lastSignalStatus: "rejected_strategy_mismatch",
+    lastSignalAuthMethod: "hmac",
+    lastSignalAgeMs: 4 * 60 * 60 * 1000,
+    fills: 0,
+    monitorRunning: true,
+    monitorTicks: 259,
+    monitorStale: true,
+    live: { enabled: false, hardBlock: true, brokerageConfigured: false },
+    worker: {
+      urlHost: "aura-capital-webhook.813786b.workers.dev",
+      getStatus: 405,
+      postStatus: 403,
+      get405: true,
+      unauthorizedPost403: true,
+      probed: true,
+      detail: "GET 405 (method_not_allowed verified) · unauthorized POST 403 (fail-closed)",
+    },
+    market: { label: "unknown", status: "unknown" },
+    intelligencePresent: false,
+  });
+  const byId = Object.fromEntries(liveLike.indicators.map((i) => [i.id, i]));
+  assert(byId.hmac_ingest.tone === "verified", "live-like HMAC ingest green");
+  assert(byId.monitor_running.tone === "verified", "live-like monitor green even if last signal stale");
+  assert(byId.last_signal_freshness.tone === "pending", "live-like stale last signal is pending not green");
+  assert(byId.paper_execution.tone === "pending", "live-like 0 fills paper execution pending");
+  assert(byId.tv_accepted_signals.tone === "pending", "live-like rejected strategy is not TV-accepted green");
+  assert(byId.financial_intelligence.tone === "pending", "live-like missing intelligence engine is pending");
+  assert(byId.live_brokerage.tone === "blocked", "live-like brokerage blocked");
+  assert(liveLike.lanes.liveMarketConnectivity.tone === "pending", "live-like market pending unless observed");
+  assert(liveLike.lanes.activePaperTrading.tone === "pending", "live-like paper lane pending without fills");
+}
 assert(snap.segregation.ledgerNamespace === CAPITAL_LEDGER_NAMESPACE, "paper namespace");
 assert(snap.segregation.fundClass === CAPITAL_FUND_CLASS, "founder paper fund class");
 assert(snap.segregation.mixesNonprofitFunds === false, "does not mix nonprofit funds");
@@ -475,6 +531,9 @@ assert(rejectValIngest.accepted === false, "rejected short is not accepted");
 const snapRejectVal = await getCommandCenterSnapshot("https://ifcdc.org");
 assert(Number(snapRejectVal.analytics.lastPrice) === 400, "rejected 999 price is excluded from portfolio valuation");
 assert(Number(snapRejectVal.analytics.lastPrice) !== 999, "valuation lastPrice is not the rejected signal");
+const rejectConn = Object.fromEntries(snapRejectVal.operationalConnectivity.indicators.map((i) => [i.id, i]));
+assert(rejectConn.tv_accepted_signals.tone === "pending", "last reject does not green TV accepted signals");
+assert(rejectConn.paper_execution.tone === "verified", "prior genuine fills stay verified when last signal is a reject");
 const sellSimBody = payload({
   action: "sell",
   contracts: 1,
@@ -1049,6 +1108,34 @@ assert(intelSnap.notifyFlags.via === "@ifcdc/notifications", "notify via @ifcdc/
 const snap2 = await getCommandCenterSnapshot("https://ifcdc.org");
 assert(snap2.intelligence && snap2.intelligence.strategyLocked === true, "Command Center includes intelligence (no second dashboard)");
 assert(snap2.liveTrading.enabled === false, "command center live still disabled");
+assert(snap2.intelligence.market.label === "observed" || snap2.intelligence.market.label === "unknown", "intel market data-source labeled");
+assert(snap2.intelligence.aiCommentary.label === "ai_generated" || snap2.intelligence.aiCommentary.status === "disabled" || snap2.intelligence.aiCommentary.label === "unknown", "AI commentary labeled not invented as live");
+setCapitalWorkerProbeForTests({
+  skip: false,
+  fetch: async (_url, init) => ({ status: init?.method === "POST" ? 403 : 405 }),
+});
+startCapitalSignalMonitor();
+const snapConn = await getCommandCenterSnapshot("https://ifcdc.org");
+const liveConn = Object.fromEntries(snapConn.operationalConnectivity.indicators.map((i) => [i.id, i]));
+assert(liveConn.worker_get_405.tone === "verified" && liveConn.worker_get_405.detail.includes("405"), "Worker GET 405 greens only on 405");
+assert(liveConn.worker_unauthorized_post_403.tone === "verified", "unauthorized POST 403 greens only on 403");
+assert(liveConn.monitor_running.tone === "verified", "monitor running greens when in-process timer is active");
+assert(liveConn.live_brokerage.tone !== "verified", "brokerage stays blocked");
+assert(liveConn.financial_intelligence.tone === "verified", "intelligence greens when snapshot engine is present");
+assert(liveConn.paper_cert.tone === "pending", "paper cert stays withheld");
+assert(snapConn.operationalConnectivity.lanes.liveMarketConnectivity.lane === "market", "market lane is not paper");
+assert(snapConn.operationalConnectivity.lanes.activePaperTrading.lane === "paper", "paper lane is not brokerage");
+assert(snapConn.operationalConnectivity.lanes.realMoneyBrokerage.tone === "blocked", "brokerage lane blocked after worker probe");
+setCapitalWorkerProbeForTests({
+  skip: false,
+  fetch: async () => ({ status: 200 }),
+});
+const snapBadWorker = await getCommandCenterSnapshot("https://ifcdc.org");
+const badWorker = snapBadWorker.operationalConnectivity.indicators.find((i) => i.id === "worker_get_405");
+assert(badWorker.tone === "pending", "Worker GET 200 is not green");
+stopCapitalSignalMonitor();
+setCapitalWorkerProbeForTests(null);
+process.env.AURA_CAPITAL_SKIP_WORKER_PROBE = "1";
 setCapitalMarketFetchForTests(null);
 setCapitalAuraChatForTests(null);
 

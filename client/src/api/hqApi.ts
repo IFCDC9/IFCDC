@@ -434,6 +434,43 @@ export interface AuraCapitalCommandCenter {
     fundClass: string;
   };
   intelligence?: Record<string, unknown>;
+  operationalConnectivity?: {
+    generatedAt: string;
+    gitSha: string | null;
+    liveTradingHardBlock: true;
+    autoDeploy: false;
+    merge: false;
+    lanes: {
+      liveMarketConnectivity: {
+        id: string;
+        label: string;
+        tone: "verified" | "pending" | "blocked";
+        detail: string;
+        lane: string;
+      };
+      activePaperTrading: {
+        id: string;
+        label: string;
+        tone: "verified" | "pending" | "blocked";
+        detail: string;
+        lane: string;
+      };
+      realMoneyBrokerage: {
+        id: string;
+        label: string;
+        tone: "verified" | "pending" | "blocked";
+        detail: string;
+        lane: string;
+      };
+    };
+    indicators: Array<{
+      id: string;
+      label: string;
+      tone: "verified" | "pending" | "blocked";
+      detail: string;
+      lane: string;
+    }>;
+  };
   deployment: {
     readyForProduction: boolean;
     merge: boolean;
