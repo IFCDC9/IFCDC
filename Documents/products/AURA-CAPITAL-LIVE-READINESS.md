@@ -31,7 +31,7 @@ See Command Center table and `server/hq/auraCapitalBrokerage.ts`. Summary:
 | Schwab | paperMoney in thinkorswim — **no documented order API** | Schwab account + approved app | $0 online stock/ETF (public); API fee not documented | Trader API is live orders | Not wired |
 | Fidelity | **Unknown** retail order sandbox | Unknown | Unknown | Unknown | Not wired |
 
-Sandbox credentials: `AURA_CAPITAL_BROKER_SANDBOX_KEY` / `AURA_CAPITAL_BROKER_SANDBOX_SECRET` (env, never git). If unset, client fail-closes with mocks in tests. Production `https://api.alpaca.markets` is refused even if keys exist. **Founder action:** create a paper-only Alpaca account if you want a real sandbox probe. This agent will not sign up.
+Sandbox credentials: `AURA_CAPITAL_BROKER_SANDBOX_KEY` / `AURA_CAPITAL_BROKER_SANDBOX_SECRET` (env, never git). If unset, client fail-closes with mocks in tests. Production `https://api.alpaca.markets` is refused even if keys exist. Founder confirmed a **paper** Alpaca account ($100,000 simulated) and Render **Save Only** of sandbox keys — **not** Restart; production **`13e2644` does not load those keys or this client**. Isolated live probe: `npm run aura:capital-alpaca-paper-cert` via hidden TTY entry (`Documents/products/AURA-CAPITAL-ALPACA-PAPER-CERT.md`). Command Center greens for Alpaca paper auth/account/IEX are **CURRENT this process only**. `live_brokerage` never greens. HQ never places Alpaca orders.
 
 ## Intelligence
 

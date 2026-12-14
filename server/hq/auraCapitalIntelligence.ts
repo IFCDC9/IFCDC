@@ -30,6 +30,7 @@ import {
   CAPITAL_LIVE_READINESS_LEDGER_NAMESPACE,
   CAPITAL_LIVE_READINESS_FUND_CLASS,
 } from "./auraCapitalLiveReadiness";
+import { probeAlpacaPaperConnectivity } from "./auraCapitalBrokerage";
 
 export const CAPITAL_MODULE = "aura_capital_intelligence";
 export const CAPITAL_STRATEGY = "IFCDC Capital Engine V5 Breakout Trend";
@@ -3301,6 +3302,25 @@ export function buildOperationalConnectivity(opts: {
   worker: WorkerProbeResult;
   market?: { label?: string; status?: string; source?: string; lastBarDate?: string | null; blockReason?: string | null; probedAt?: string | null } | null;
   intelligencePresent: boolean;
+  paperBroker?: {
+    keysPresent?: boolean;
+    skipped?: boolean;
+    authOk?: boolean;
+    reason?: string;
+    probedAt?: string | null;
+    accountStatus?: string | null;
+    cash?: number | null;
+    buyingPower?: number | null;
+    equity?: number | null;
+    positionCount?: number;
+    spyOk?: boolean;
+    spyLast?: number | null;
+    spyAgeMs?: number | null;
+    spyFeed?: string | null;
+    spyLimitation?: string;
+    clockOpen?: boolean | null;
+    productionCalled?: false;
+  } | null;
 }): {
   generatedAt: string;
   gitSha: string | null;
@@ -3445,7 +3465,56 @@ export function buildOperationalConnectivity(opts: {
     id: "live_brokerage",
     label: "Real-money brokerage execution",
     tone: "blocked",
-    detail: "No brokerage adapter. Never green in this build.",
+    detail: "No live brokerage adapter. Never green in this build. LIVE_TRADING_HARD_BLOCK remains.",
+    lane: "brokerage",
+  };
+  const pb = opts.paperBroker || null;
+  const paperAuthCurrent = Boolean(pb?.authOk && pb?.probedAt && pb?.productionCalled === false);
+  const spyFresh =
+    Boolean(pb?.spyOk && pb?.spyLast && pb.spyLast > 0) &&
+    pb?.spyAgeMs != null &&
+    Number.isFinite(pb.spyAgeMs) &&
+    pb.spyAgeMs >= 0 &&
+    pb.spyAgeMs <= 24 * 60 * 60 * 1000;
+  const alpacaPaperAuth: ConnectivityIndicator = {
+    id: "alpaca_paper_auth",
+    label: "Alpaca paper auth (this process)",
+    tone: paperAuthCurrent ? "verified" : "pending",
+    detail: paperAuthCurrent
+      ? `CURRENT paper-api.alpaca.markets /v2/account ${pb?.accountStatus || "ok"} at ${pb?.probedAt}`
+      : pb?.skipped
+        ? "Skipped this process (AURA_CAPITAL_SKIP_BROKER_PROBE) — not green"
+        : pb?.keysPresent
+          ? `Keys present but auth not verified this process (${pb?.reason || "unknown"})`
+          : `Sandbox keys unset in this process (${pb?.reason || "sandbox_credentials_unset"}). Render Save Only without restart cannot load keys. Production SHA 13e2644 does not include this client.`,
+    lane: "brokerage",
+  };
+  const alpacaPaperAccount: ConnectivityIndicator = {
+    id: "alpaca_paper_account",
+    label: "Alpaca paper balances (this process)",
+    tone: paperAuthCurrent && pb?.cash != null && pb?.buyingPower != null ? "verified" : "pending",
+    detail:
+      paperAuthCurrent && pb?.cash != null && pb?.buyingPower != null
+        ? `CURRENT cash=${pb.cash} buyingPower=${pb.buyingPower} equity=${pb.equity ?? "n/a"} positions=${pb.positionCount ?? 0}`
+        : "No current paper account snapshot this process",
+    lane: "brokerage",
+  };
+  const alpacaPaperMarket: ConnectivityIndicator = {
+    id: "alpaca_paper_market_data",
+    label: "Alpaca paper IEX SPY (this process)",
+    tone: paperAuthCurrent && spyFresh ? "verified" : "pending",
+    detail:
+      paperAuthCurrent && spyFresh
+        ? `CURRENT SPY last=${pb?.spyLast} ageMs=${pb?.spyAgeMs} feed=${pb?.spyFeed || "iex"} · ${pb?.spyLimitation || "IEX not SIP"}`
+        : `Paper IEX SPY not current (${pb?.spyLimitation || "IEX not SIP; no Yahoo; no paid SIP"})`,
+    lane: "market",
+  };
+  const alpacaPaperOrders: ConnectivityIndicator = {
+    id: "alpaca_paper_order_cert",
+    label: "Alpaca paper buy/sell cert",
+    tone: "pending",
+    detail:
+      "HQ Command Center never places Alpaca orders. Isolated `npm run aura:capital-alpaca-paper-cert` only. Not TV HMAC certification.",
     lane: "brokerage",
   };
   const paperCert: ConnectivityIndicator = {
@@ -3529,6 +3598,10 @@ export function buildOperationalConnectivity(opts: {
       paperExecution,
       tvAccepted,
       brokerage,
+      alpacaPaperAuth,
+      alpacaPaperAccount,
+      alpacaPaperMarket,
+      alpacaPaperOrders,
       paperCert,
       market,
       intel,
@@ -3686,6 +3759,7 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     market?: { label?: string; status?: string; source?: string; lastBarDate?: string | null; blockReason?: string | null; probedAt?: string | null };
     strategyLocked?: boolean;
   };
+  const paperBroker = await probeAlpacaPaperConnectivity({ useCache: true });
   snapshot.operationalConnectivity = buildOperationalConnectivity({
     gitSha: capitalGitSha(),
     moduleEnabled: isCapitalModuleEnabled(),
@@ -3707,6 +3781,7 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     worker,
     market: intel?.market || null,
     intelligencePresent: Boolean(intel && (intel.strategyLocked === true || intel.market)),
+    paperBroker,
   });
   snapshot.deployment.dashboardReady = Boolean(snapshot.operationalConnectivity.dashboardReady);
   snapshot.deployment.paperPerformanceCert = snapshot.operationalConnectivity.paperPerformanceCert;

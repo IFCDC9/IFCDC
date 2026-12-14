@@ -28,6 +28,7 @@ process.env.AURA_CAPITAL_PAPER_COST_BPS = "2";
 process.env.AURA_CAPITAL_MAX_DRAWDOWN_PCT = "50";
 process.env.AURA_CAPITAL_SKIP_MARKET = "1";
 process.env.AURA_CAPITAL_SKIP_WORKER_PROBE = "1";
+process.env.AURA_CAPITAL_SKIP_BROKER_PROBE = "1";
 process.env.AURA_CAPITAL_AI_ANALYSIS = "false";
 fs.mkdirSync(process.env.IFCDC_DATA_DIR, { recursive: true });
 
@@ -356,6 +357,10 @@ const connById = Object.fromEntries(snap.operationalConnectivity.indicators.map(
 assert(connById.hq_health.tone === "verified", "HQ health green when snapshot serves");
 assert(connById.live_hard_block.tone === "verified", "hard-block is verified green");
 assert(connById.live_brokerage.tone === "blocked", "live brokerage never green");
+assert(connById.alpaca_paper_auth.tone === "pending", "Alpaca paper auth pending without current probe");
+assert(connById.alpaca_paper_account.tone === "pending", "Alpaca paper balances pending without current probe");
+assert(connById.alpaca_paper_market_data.tone === "pending", "Alpaca paper IEX pending without current probe");
+assert(connById.alpaca_paper_order_cert.tone === "pending", "Alpaca paper orders never auto-green from CC");
 assert(connById.worker_get_405.tone === "pending", "skipped worker probe is pending not green");
 assert(connById.financial_intelligence.tone === "verified", "financial intelligence greens only when engine snapshot is present");
 assert(connById.paper_cert.tone === "pending", "paper cert withheld pending");
@@ -1191,9 +1196,15 @@ const {
   REGULATED_BROKER_TABLE,
   readSandboxBrokerCredentials,
   probeBrokerSandbox,
+  probeAlpacaPaperConnectivity,
+  placeAlpacaPaperOrder,
+  evaluatePaperSandboxOrderGate,
+  setPaperBrokerFetchForTests,
+  clearPaperBrokerProbeCache,
   executeLiveBrokerOrder,
   isForbiddenLiveBrokerBase,
   ALPACA_LIVE_API_BASE,
+  ALPACA_DATA_API_BASE,
 } = await import("../server/hq/auraCapitalBrokerage.ts");
 const {
   evaluateLiveExecutionGate,
@@ -1232,9 +1243,61 @@ const mocked = await probeBrokerSandbox({
   },
 });
 assert(mocked.ok && mocked.calledNetwork && mocked.accountStatus === "ACTIVE", "injected sandbox fetch can probe paper account");
+clearPaperBrokerProbeCache();
+const mockFetch = async (url, init) => {
+  assert(!isForbiddenLiveBrokerBase(url), "mock must not target live Alpaca");
+  const u = String(url);
+  if (u.includes("/v2/account") && !u.includes("orders")) {
+    return { ok: true, status: 200, json: { status: "ACTIVE", cash: "100000", buying_power: "200000", equity: "100000", last_equity: "100000", account_number: "PA12345678", pattern_day_trader: false, trading_blocked: false, shorting_enabled: false } };
+  }
+  if (u.includes("/v2/positions")) return { ok: true, status: 200, json: [] };
+  if (u.includes("/v2/clock")) return { ok: true, status: 200, json: { is_open: true, timestamp: new Date().toISOString() } };
+  if (u.startsWith(ALPACA_DATA_API_BASE) && u.includes("/SPY/snapshot")) {
+    return { ok: true, status: 200, json: { latestTrade: { p: 601.25, t: new Date().toISOString() } } };
+  }
+  if (u.includes("/v2/orders") && init?.method === "POST") {
+    const body = JSON.parse(init.body || "{}");
+    if (body.client_order_id === "dup-1") return { ok: false, status: 422, json: { message: "duplicate client_order_id" } };
+    return { ok: true, status: 200, json: { id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", status: "filled", filled_qty: "1", client_order_id: body.client_order_id } };
+  }
+  if (u.includes("/v2/orders") && init?.method === "DELETE") return { ok: true, status: 204, json: {} };
+  if (u.includes("/v2/orders")) return { ok: true, status: 200, json: [] };
+  return { ok: false, status: 404, json: { error: "unexpected mock url" } };
+};
+setPaperBrokerFetchForTests(mockFetch);
+const prevSkip = process.env.AURA_CAPITAL_SKIP_BROKER_PROBE;
+process.env.AURA_CAPITAL_SKIP_BROKER_PROBE = "";
+clearPaperBrokerProbeCache();
+const paperConn = await probeAlpacaPaperConnectivity({ fetchImpl: mockFetch, useCache: false });
+assert(paperConn.authOk && paperConn.cash === 100000 && paperConn.buyingPower === 200000, `paper account numbers cash=${paperConn.cash} bp=${paperConn.buyingPower}`);
+assert(paperConn.spyOk && paperConn.spyLast === 601.25 && paperConn.spyFeed === "iex", "paper IEX SPY last");
+assert(paperConn.accountNumberLast4 === "…5678", "account number last4 only");
+assert(paperConn.productionCalled === false, "paper probe never sets productionCalled");
+const buyMock = await placeAlpacaPaperOrder({ fetchImpl: mockFetch, side: "buy", qty: 1, clientOrderId: "buy-1" });
+assert(buyMock.ok && buyMock.orderIdLast4 === "…eeee", "paper buy last4 only");
+const dupMock = await placeAlpacaPaperOrder({ fetchImpl: mockFetch, side: "buy", qty: 1, clientOrderId: "dup-1" });
+assert(dupMock.ok === false, "duplicate client_order_id rejected");
+assert(evaluatePaperSandboxOrderGate({ qty: 1, estimatedPrice: 601.25, maxPositionQty: 2, maxNotional: 50000 }).ok === true, "paper order gate allows 1 SPY");
+assert(evaluatePaperSandboxOrderGate({ qty: 1, estimatedPrice: 601.25, maxPositionQty: 2, maxNotional: 50000, emergencyShutdown: true }).ok === false, "emergency shutdown blocks paper sandbox orders");
+assert(evaluatePaperSandboxOrderGate({ qty: 1, estimatedPrice: null, maxPositionQty: 2, maxNotional: 50000 }).ok === false, "stale price blocks paper sandbox orders");
+const snapPaper = await getCommandCenterSnapshot("https://ifcdc.org");
+const paperInd = Object.fromEntries(snapPaper.operationalConnectivity.indicators.map((i) => [i.id, i]));
+assert(paperInd.alpaca_paper_auth.tone === "verified", "CC Alpaca paper auth greens only on current mock probe");
+assert(paperInd.alpaca_paper_account.tone === "verified", "CC Alpaca paper balances green on current numbers");
+assert(
+  paperInd.alpaca_paper_market_data.tone === "verified",
+  `CC Alpaca paper IEX green on current SPY (${paperInd.alpaca_paper_market_data.detail})`,
+);
+assert(paperInd.alpaca_paper_order_cert.tone === "pending", "CC never greens order cert from snapshot");
+assert(paperInd.live_brokerage.tone === "blocked", "live brokerage stays blocked while paper Alpaca is verified");
+assert(snapPaper.liveReadiness.paperBroker.authOk === true, "liveReadiness paperBroker current");
+assert(snapPaper.liveTrading.hardBlock === true, "hard-block remains during paper Alpaca probe");
+process.env.AURA_CAPITAL_SKIP_BROKER_PROBE = prevSkip || "1";
 delete process.env.AURA_CAPITAL_BROKER_SANDBOX_KEY;
 delete process.env.AURA_CAPITAL_BROKER_SANDBOX_SECRET;
 setSandboxFetchForTests(null);
+setPaperBrokerFetchForTests(null);
+clearPaperBrokerProbeCache();
 process.env.APCA_API_BASE_URL = ALPACA_LIVE_API_BASE;
 process.env.APCA_API_KEY_ID = "live-looking";
 process.env.APCA_API_SECRET_KEY = "live-looking-secret";

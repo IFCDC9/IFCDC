@@ -6,6 +6,7 @@
 import {
   executeLiveBrokerOrder,
   getBrokerRegistrySnapshot,
+  probeAlpacaPaperConnectivity,
   probeBrokerSandbox,
   type BrokerHttpFetch,
 } from "./auraCapitalBrokerage";
@@ -201,6 +202,7 @@ export async function getLiveReadinessSnapshot(opts?: {
   emergencyShutdown?: boolean;
 }) {
   const sandbox = await probeBrokerSandbox({ fetchImpl: sandboxFetchForTests });
+  const paperBroker = await probeAlpacaPaperConnectivity({ useCache: true });
   const gate = evaluateLiveExecutionGate({
     marketStatus: opts?.market?.status,
     marketLastBarDate: opts?.market?.lastBarDate ?? null,
@@ -224,6 +226,7 @@ export async function getLiveReadinessSnapshot(opts?: {
       note: "FOUNDER_PERSONAL paper vs live-readiness namespaces are distinct from nonprofit grants/donations/payroll/operating. Live-readiness ledger is never written while hard-blocked.",
     },
     sandbox,
+    paperBroker,
     brokers: getBrokerRegistrySnapshot(),
     notify: {
       samePathAsPaper: true,

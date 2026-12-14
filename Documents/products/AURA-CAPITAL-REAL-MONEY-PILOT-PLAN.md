@@ -22,10 +22,10 @@ This is **Founder-personal** capital only. Nonprofit, grants, donations, payroll
 
 ## Gate 2 — Sandbox brokerage (Founder account action)
 
-- [ ] Founder creates **paper-only** Alpaca (or later IBKR paper) — **not** this agent
-- [ ] Keys in host env only (`AURA_CAPITAL_BROKER_SANDBOX_*`); never git; never live host URL
-- [ ] Sandbox `/v2/account` probe OK in isolated environment
-- [ ] No live `api.alpaca.markets` keys on the host
+- [x] Founder confirmed paper-only Alpaca with $100,000 simulated capital (2026-12-14)
+- [x] Keys Save Only on Render `ifcdc-hq` (`AURA_CAPITAL_BROKER_SANDBOX_*`); never git; never live host URL
+- [ ] Isolated `/v2/account` probe OK **with Founder hidden TTY entry** (agent env unset this session)
+- [x] No live `api.alpaca.markets` keys used by this build (host refused)
 
 ## Gate 3 — Written live authorization (future build)
 

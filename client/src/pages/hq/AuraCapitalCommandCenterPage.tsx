@@ -172,7 +172,7 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
             {data.operationalConnectivity ? (
               <HqPanel
                 title="Operational connectivity (real-time)"
-                subtitle="Green only when this HQ process has verified the fact. Pending is not green. Live market data, paper trading, and real-money brokerage are separate lanes."
+                subtitle="Green only when THIS HQ process has verified the fact now. Historical HMAC or Render Save-without-restart is not green. Live market ≠ paper engine ≠ Alpaca paper API ≠ real-money brokerage."
                 className="hq-fade-in"
               >
                 <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
@@ -188,6 +188,28 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                     label={`REAL-MONEY BROKERAGE · ${data.operationalConnectivity.lanes.realMoneyBrokerage.tone}`}
                     variant={toneVariant(data.operationalConnectivity.lanes.realMoneyBrokerage.tone)}
                   />
+                  {(() => {
+                    const rows = data.operationalConnectivity.indicators;
+                    const auth = rows.find((r) => r.id === "alpaca_paper_auth");
+                    const acct = rows.find((r) => r.id === "alpaca_paper_account");
+                    const mkt = rows.find((r) => r.id === "alpaca_paper_market_data");
+                    return (
+                      <>
+                        <StatusBadge
+                          label={`ALPACA PAPER AUTH · ${auth?.tone || "pending"}`}
+                          variant={toneVariant(auth?.tone)}
+                        />
+                        <StatusBadge
+                          label={`ALPACA PAPER ACCOUNT · ${acct?.tone || "pending"}`}
+                          variant={toneVariant(acct?.tone)}
+                        />
+                        <StatusBadge
+                          label={`ALPACA PAPER IEX SPY · ${mkt?.tone || "pending"}`}
+                          variant={toneVariant(mkt?.tone)}
+                        />
+                      </>
+                    );
+                  })()}
                   <StatusBadge
                     label={`DASHBOARD READY · ${data.operationalConnectivity.dashboardReady ? "yes (not paper cert)" : "pending"}`}
                     variant={data.operationalConnectivity.dashboardReady ? "success" : "warning"}
@@ -219,6 +241,7 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
               const brokers = asRecord(lr.brokers);
               const rows = Array.isArray(brokers.brokers) ? brokers.brokers : [];
               const sandbox = asRecord(lr.sandbox);
+              const paperBroker = asRecord(lr.paperBroker);
               const ledger = asRecord(lr.ledger);
               const limits = asRecord(lr.limits);
               const livePath = asRecord(lr.livePath);
@@ -235,6 +258,10 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                       label={`SANDBOX KEYS · ${asText(sandbox.reason, "unset")}`}
                       variant={sandbox.ok ? "success" : "warning"}
                     />
+                    <StatusBadge
+                      label={`ALPACA PAPER THIS PROCESS · ${paperBroker.authOk ? "current" : "not current"}`}
+                      variant={paperBroker.authOk ? "success" : "warning"}
+                    />
                     <StatusBadge label={`PAPER NS · ${asText(ledger.paperNamespace, "AURA_CAPITAL_PAPER")}`} variant="muted" />
                     <StatusBadge
                       label={`LIVE-READINESS NS · ${asText(ledger.liveReadinessNamespace)} · unwritten`}
@@ -244,7 +271,10 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                   <p style={{ fontSize: "0.8rem", color: "var(--hq-text-muted)", marginBottom: "0.75rem" }}>
                     Live gate: {reasons.join(", ") || "LIVE_TRADING_HARD_BLOCK"}. Limits: max investment {asText(limits.maxInvestment)} ·
                     max position {asText(limits.maxPositionQty)} · max daily loss {asText(limits.maxDailyLoss)} (0 = fail-closed on live path).
-                    Duplicate prevention: order_identity_key. Emergency shutdown is HQ + API (this page works on mobile web).
+                    Duplicate prevention: order_identity_key + Alpaca client_order_id. Emergency shutdown is HQ + API (this page works on mobile web).
+                    This process paper account: cash {asText(paperBroker.cash, "n/a")} · buying power {asText(paperBroker.buyingPower, "n/a")} ·
+                    SPY {asText(paperBroker.spyLast, "n/a")} ageMs {asText(paperBroker.spyAgeMs, "n/a")} feed {asText(paperBroker.spyFeed, "iex")}.
+                    Production SHA 13e2644 does not run this client until Founder-authorized deploy+restart.
                   </p>
                   <div className="hq-table-wrap">
                     <table className="hq-table">
@@ -276,8 +306,9 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                     </table>
                   </div>
                   <p style={{ fontSize: "0.78rem", color: "var(--hq-text-muted)", marginTop: "0.75rem" }}>
-                    Founder action: Alpaca paper-only signup if you want real sandbox keys in env. Agent will not create accounts, buy
-                    subscriptions, transfer money, or call production brokerage.
+                    Founder action: keys already Save Only on Render are NOT in this process until restart of a SHA that includes this
+                    client. Isolated cert: `npm run aura:capital-alpaca-paper-cert` with hidden env entry. No live host, no Yahoo scrape,
+                    no paid SIP. TV HMAC paper fills remain a separate withheld gate.
                   </p>
                 </HqPanel>
               );

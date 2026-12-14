@@ -7,6 +7,10 @@
  */
 export const ALPACA_PAPER_API_BASE = "https://paper-api.alpaca.markets";
 export const ALPACA_LIVE_API_BASE = "https://api.alpaca.markets";
+export const ALPACA_DATA_API_BASE = "https://data.alpaca.markets";
+export const ALPACA_PAPER_IEX_FEED = "iex";
+const PAPER_BROKER_PROBE_TTL_MS = 20_000;
+const PAPER_BROKER_PROBE_TIMEOUT_MS = 4_000;
 
 export type BrokerSandboxAvailability = "official_paper_api" | "paper_after_funded_live" | "platform_only_no_order_api" | "unknown";
 
@@ -87,7 +91,7 @@ export const REGULATED_BROKER_TABLE: readonly RegulatedBrokerRow[] = [
 
 export type BrokerHttpFetch = (
   url: string,
-  init: { method: string; headers: Record<string, string> },
+  init: { method: string; headers: Record<string, string>; body?: string },
 ) => Promise<{ ok: boolean; status: number; json: unknown }>;
 
 export interface SandboxCredentials {
@@ -107,7 +111,16 @@ export function isForbiddenLiveBrokerBase(url: string): boolean {
 
 export function isAllowedPaperBrokerBase(url: string): boolean {
   const u = String(url || "").trim().replace(/\/+$/, "");
-  return u === ALPACA_PAPER_API_BASE;
+  return u === ALPACA_PAPER_API_BASE || u.startsWith(`${ALPACA_PAPER_API_BASE}/`);
+}
+
+export function isAllowedAlpacaDataBase(url: string): boolean {
+  const u = String(url || "").trim().replace(/\/+$/, "");
+  return u === ALPACA_DATA_API_BASE || u.startsWith(`${ALPACA_DATA_API_BASE}/`);
+}
+
+function urlAllowedForPaper(url: string): boolean {
+  return isAllowedPaperBrokerBase(url) || isAllowedAlpacaDataBase(url);
 }
 
 /**
@@ -156,6 +169,50 @@ export function sandboxAuthHeaders(creds: SandboxCredentials): Record<string, st
   };
 }
 
+export function skipBrokerNetworkProbe(): boolean {
+  const v = (process.env.AURA_CAPITAL_SKIP_BROKER_PROBE || "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
+
+export function redactId(id: string | null | undefined): string | null {
+  const s = String(id || "").trim();
+  if (!s) return null;
+  if (s.length <= 4) return `****${s}`;
+  return `…${s.slice(-4)}`;
+}
+
+function numOrNull(v: unknown): number | null {
+  const n = typeof v === "number" ? v : Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+async function defaultPaperBrokerFetch(
+  url: string,
+  init: { method: string; headers: Record<string, string>; body?: string },
+): Promise<{ ok: boolean; status: number; json: unknown }> {
+  if (isForbiddenLiveBrokerBase(url) || !urlAllowedForPaper(url)) {
+    return { ok: false, status: 0, json: { error: "broker_url_not_allowlisted" } };
+  }
+  const res = await fetch(url, {
+    method: init.method,
+    headers: init.headers,
+    body: init.body,
+    signal: AbortSignal.timeout(PAPER_BROKER_PROBE_TIMEOUT_MS),
+  });
+  let json: unknown = null;
+  try {
+    json = await res.json();
+  } catch {
+    json = null;
+  }
+  return { ok: res.ok, status: res.status, json };
+}
+
+export function sandboxNetworkFetchOrNull(): BrokerHttpFetch | null {
+  if (skipBrokerNetworkProbe()) return null;
+  return defaultPaperBrokerFetch;
+}
+
 export async function probeBrokerSandbox(opts?: {
   fetchImpl?: BrokerHttpFetch | null;
 }): Promise<{
@@ -179,7 +236,7 @@ export async function probeBrokerSandbox(opts?: {
       accountStatus: null,
     };
   }
-  const fetchImpl = opts?.fetchImpl;
+  const fetchImpl = opts?.fetchImpl ?? sandboxNetworkFetchOrNull();
   if (!fetchImpl) {
     return {
       ok: false,
@@ -187,7 +244,7 @@ export async function probeBrokerSandbox(opts?: {
       calledNetwork: false,
       productionCalled: false,
       status: null,
-      reason: "sandbox_fetch_not_injected_fail_closed",
+      reason: skipBrokerNetworkProbe() ? "sandbox_probe_skipped" : "sandbox_fetch_not_injected_fail_closed",
       accountStatus: null,
     };
   }
@@ -244,5 +301,346 @@ export function getBrokerRegistrySnapshot() {
       founderActionToObtainSandbox: row.founderActionToObtainSandbox,
       productionOrdersAllowedInThisBuild: row.productionOrdersAllowedInThisBuild,
     })),
+  };
+}
+
+export interface AlpacaPaperConnectivity {
+  generatedAt: string;
+  productionCalled: false;
+  keysPresent: boolean;
+  skipped: boolean;
+  calledNetwork: boolean;
+  reason: string;
+  probedAt: string | null;
+  authOk: boolean;
+  httpStatus: number | null;
+  accountStatus: string | null;
+  accountNumberLast4: string | null;
+  cash: number | null;
+  buyingPower: number | null;
+  equity: number | null;
+  lastEquity: number | null;
+  patternDayTrader: boolean | null;
+  tradingBlocked: boolean | null;
+  shortingEnabled: boolean | null;
+  positionCount: number;
+  positionSymbols: string[];
+  clockOpen: boolean | null;
+  clockTimestamp: string | null;
+  spyOk: boolean;
+  spyLast: number | null;
+  spyTimestamp: string | null;
+  spyAgeMs: number | null;
+  spyFeed: typeof ALPACA_PAPER_IEX_FEED;
+  spyLimitation: string;
+}
+
+export interface PaperSandboxOrderGate {
+  ok: boolean;
+  reasons: string[];
+}
+
+export function evaluatePaperSandboxOrderGate(opts: {
+  emergencyShutdown?: boolean;
+  qty: number;
+  estimatedPrice: number | null;
+  maxPositionQty: number;
+  maxNotional: number;
+  staleMarket?: boolean;
+  connectivityOk?: boolean;
+  duplicateClientOrderId?: boolean;
+}): PaperSandboxOrderGate {
+  const reasons: string[] = [];
+  if (opts.emergencyShutdown) reasons.push("emergency_shutdown");
+  if (opts.duplicateClientOrderId) reasons.push("duplicate_client_order_id");
+  if (opts.staleMarket) reasons.push("stale_or_unknown_market_data");
+  if (opts.connectivityOk === false) reasons.push("connectivity_failure");
+  if (!Number.isFinite(opts.qty) || opts.qty <= 0) reasons.push("qty_invalid");
+  if (opts.qty > opts.maxPositionQty) reasons.push("max_position_qty");
+  const px = opts.estimatedPrice;
+  if (px == null || !(px > 0)) reasons.push("stale_or_unknown_market_data");
+  else if (opts.qty * px > opts.maxNotional) reasons.push("max_notional");
+  if (opts.maxNotional <= 0) reasons.push("max_notional_fail_closed");
+  return { ok: reasons.length === 0, reasons };
+}
+
+let paperProbeCache: { at: number; value: AlpacaPaperConnectivity } | null = null;
+let injectedPaperFetch: BrokerHttpFetch | null = null;
+
+export function setPaperBrokerFetchForTests(fn: BrokerHttpFetch | null): void {
+  injectedPaperFetch = fn;
+  paperProbeCache = null;
+}
+
+export function clearPaperBrokerProbeCache(): void {
+  paperProbeCache = null;
+}
+
+function asObj(v: unknown): Record<string, unknown> {
+  return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+}
+
+async function callPaper(
+  fetchImpl: BrokerHttpFetch,
+  creds: SandboxCredentials,
+  url: string,
+  method = "GET",
+  body?: unknown,
+): Promise<{ ok: boolean; status: number; json: unknown }> {
+  if (isForbiddenLiveBrokerBase(url) || !urlAllowedForPaper(url)) {
+    return { ok: false, status: 0, json: { error: "broker_url_not_allowlisted" } };
+  }
+  return fetchImpl(url, {
+    method,
+    headers: {
+      ...sandboxAuthHeaders(creds),
+      ...(body ? { "content-type": "application/json" } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+}
+
+function emptyConnectivity(partial: Partial<AlpacaPaperConnectivity>): AlpacaPaperConnectivity {
+  return {
+    generatedAt: new Date().toISOString(),
+    productionCalled: false,
+    keysPresent: false,
+    skipped: false,
+    calledNetwork: false,
+    reason: "sandbox_credentials_unset",
+    probedAt: null,
+    authOk: false,
+    httpStatus: null,
+    accountStatus: null,
+    accountNumberLast4: null,
+    cash: null,
+    buyingPower: null,
+    equity: null,
+    lastEquity: null,
+    patternDayTrader: null,
+    tradingBlocked: null,
+    shortingEnabled: null,
+    positionCount: 0,
+    positionSymbols: [],
+    clockOpen: null,
+    clockTimestamp: null,
+    spyOk: false,
+    spyLast: null,
+    spyTimestamp: null,
+    spyAgeMs: null,
+    spyFeed: ALPACA_PAPER_IEX_FEED,
+    spyLimitation: "Paper keys use Alpaca IEX (not SIP). No Yahoo scrape. No paid feed.",
+    ...partial,
+  };
+}
+
+export async function probeAlpacaPaperConnectivity(opts?: {
+  fetchImpl?: BrokerHttpFetch | null;
+  nowMs?: number;
+  useCache?: boolean;
+}): Promise<AlpacaPaperConnectivity> {
+  const now = opts?.nowMs ?? Date.now();
+  if (opts?.useCache !== false && paperProbeCache && now - paperProbeCache.at < PAPER_BROKER_PROBE_TTL_MS) {
+    return paperProbeCache.value;
+  }
+  const creds = readSandboxBrokerCredentials();
+  if (!creds.present || !creds.credentials) {
+    const value = emptyConnectivity({ reason: creds.reason, keysPresent: false });
+    paperProbeCache = { at: now, value };
+    return value;
+  }
+  const fetchImpl = opts?.fetchImpl ?? injectedPaperFetch ?? sandboxNetworkFetchOrNull();
+  if (!fetchImpl) {
+    const value = emptyConnectivity({
+      keysPresent: true,
+      skipped: skipBrokerNetworkProbe(),
+      reason: skipBrokerNetworkProbe() ? "sandbox_probe_skipped" : "sandbox_fetch_not_injected_fail_closed",
+    });
+    paperProbeCache = { at: now, value };
+    return value;
+  }
+  const base = creds.credentials.baseUrl;
+  const accountRes = await callPaper(fetchImpl, creds.credentials, `${base}/v2/account`);
+  const account = asObj(accountRes.json);
+  const authOk = Boolean(accountRes.ok && accountRes.status === 200);
+  const positionsRes = authOk
+    ? await callPaper(fetchImpl, creds.credentials, `${base}/v2/positions`)
+    : { ok: false, status: 0, json: [] };
+  const clockRes = authOk
+    ? await callPaper(fetchImpl, creds.credentials, `${base}/v2/clock`)
+    : { ok: false, status: 0, json: {} };
+  const spyRes = authOk
+    ? await callPaper(
+        fetchImpl,
+        creds.credentials,
+        `${ALPACA_DATA_API_BASE}/v2/stocks/SPY/snapshot?feed=${ALPACA_PAPER_IEX_FEED}`,
+      )
+    : { ok: false, status: 0, json: {} };
+  const positions = Array.isArray(positionsRes.json) ? positionsRes.json : [];
+  const symbols = positions
+    .map((p) => String(asObj(p).symbol || ""))
+    .filter(Boolean);
+  const clock = asObj(clockRes.json);
+  const snap = asObj(spyRes.json);
+  const latestTrade = asObj(snap.latestTrade || snap.latest_trade);
+  const spyLast = numOrNull(latestTrade.p ?? latestTrade.price);
+  const spyTs = typeof latestTrade.t === "string" ? latestTrade.t : typeof latestTrade.timestamp === "string" ? latestTrade.timestamp : null;
+  const spyAgeMs = spyTs && Number.isFinite(Date.parse(spyTs)) ? Math.max(0, now - Date.parse(spyTs)) : null;
+  const value: AlpacaPaperConnectivity = emptyConnectivity({
+    keysPresent: true,
+    skipped: false,
+    calledNetwork: true,
+    reason: authOk ? "sandbox_account_ok" : "sandbox_account_http_fail_closed",
+    probedAt: new Date(now).toISOString(),
+    authOk,
+    httpStatus: accountRes.status,
+    accountStatus: typeof account.status === "string" ? account.status : null,
+    accountNumberLast4: redactId(typeof account.account_number === "string" ? account.account_number : null),
+    cash: numOrNull(account.cash),
+    buyingPower: numOrNull(account.buying_power),
+    equity: numOrNull(account.equity),
+    lastEquity: numOrNull(account.last_equity),
+    patternDayTrader: typeof account.pattern_day_trader === "boolean" ? account.pattern_day_trader : null,
+    tradingBlocked: typeof account.trading_blocked === "boolean" ? account.trading_blocked : null,
+    shortingEnabled: typeof account.shorting_enabled === "boolean" ? account.shorting_enabled : null,
+    positionCount: positions.length,
+    positionSymbols: symbols,
+    clockOpen: typeof clock.is_open === "boolean" ? clock.is_open : null,
+    clockTimestamp: typeof clock.timestamp === "string" ? clock.timestamp : null,
+    spyOk: Boolean(spyRes.ok && spyLast != null && spyLast > 0),
+    spyLast,
+    spyTimestamp: spyTs,
+    spyAgeMs,
+  });
+  paperProbeCache = { at: now, value };
+  return value;
+}
+
+export async function placeAlpacaPaperOrder(opts: {
+  fetchImpl?: BrokerHttpFetch | null;
+  side: "buy" | "sell";
+  qty: number;
+  symbol?: string;
+  type?: "market" | "limit";
+  limitPrice?: number;
+  clientOrderId: string;
+  timeInForce?: "day" | "ioc" | "gtc";
+}): Promise<{
+  ok: boolean;
+  productionCalled: false;
+  reason: string;
+  status: number | null;
+  orderIdLast4: string | null;
+  clientOrderId: string;
+  alpacaStatus: string | null;
+  filledQty: number | null;
+}> {
+  const creds = readSandboxBrokerCredentials();
+  if (!creds.present || !creds.credentials) {
+    return {
+      ok: false,
+      productionCalled: false,
+      reason: creds.reason,
+      status: null,
+      orderIdLast4: null,
+      clientOrderId: opts.clientOrderId,
+      alpacaStatus: null,
+      filledQty: null,
+    };
+  }
+  const fetchImpl = opts.fetchImpl ?? injectedPaperFetch ?? sandboxNetworkFetchOrNull();
+  if (!fetchImpl) {
+    return {
+      ok: false,
+      productionCalled: false,
+      reason: skipBrokerNetworkProbe() ? "sandbox_probe_skipped" : "sandbox_fetch_not_injected_fail_closed",
+      status: null,
+      orderIdLast4: null,
+      clientOrderId: opts.clientOrderId,
+      alpacaStatus: null,
+      filledQty: null,
+    };
+  }
+  const body: Record<string, unknown> = {
+    symbol: opts.symbol || "SPY",
+    qty: String(opts.qty),
+    side: opts.side,
+    type: opts.type || "market",
+    time_in_force: opts.timeInForce || "day",
+    client_order_id: opts.clientOrderId,
+  };
+  if (opts.type === "limit" && opts.limitPrice != null) body.limit_price = String(opts.limitPrice);
+  const res = await callPaper(fetchImpl, creds.credentials, `${creds.credentials.baseUrl}/v2/orders`, "POST", body);
+  const json = asObj(res.json);
+  const alpacaStatus = typeof json.status === "string" ? json.status : null;
+  const err = typeof json.message === "string" ? json.message : typeof json.error === "string" ? json.error : null;
+  return {
+    ok: Boolean(res.ok && res.status >= 200 && res.status < 300),
+    productionCalled: false,
+    reason: res.ok ? "paper_order_accepted" : err || "paper_order_http_fail_closed",
+    status: res.status,
+    orderIdLast4: redactId(typeof json.id === "string" ? json.id : null),
+    clientOrderId: opts.clientOrderId,
+    alpacaStatus,
+    filledQty: numOrNull(json.filled_qty),
+  };
+}
+
+export async function cancelAlpacaPaperOrder(opts: {
+  fetchImpl?: BrokerHttpFetch | null;
+  orderId?: string;
+  clientOrderId?: string;
+}): Promise<{ ok: boolean; productionCalled: false; reason: string; status: number | null }> {
+  const creds = readSandboxBrokerCredentials();
+  if (!creds.present || !creds.credentials) {
+    return { ok: false, productionCalled: false, reason: creds.reason, status: null };
+  }
+  const fetchImpl = opts.fetchImpl ?? injectedPaperFetch ?? sandboxNetworkFetchOrNull();
+  if (!fetchImpl) {
+    return {
+      ok: false,
+      productionCalled: false,
+      reason: skipBrokerNetworkProbe() ? "sandbox_probe_skipped" : "sandbox_fetch_not_injected_fail_closed",
+      status: null,
+    };
+  }
+  const idPath = opts.orderId
+    ? `/v2/orders/${encodeURIComponent(opts.orderId)}`
+    : opts.clientOrderId
+      ? `/v2/orders:by_client_order_id?client_order_id=${encodeURIComponent(opts.clientOrderId)}`
+      : "";
+  if (!idPath) return { ok: false, productionCalled: false, reason: "order_id_required", status: null };
+  const res = await callPaper(fetchImpl, creds.credentials, `${creds.credentials.baseUrl}${idPath}`, "DELETE");
+  return {
+    ok: res.ok || res.status === 404 || res.status === 422,
+    productionCalled: false,
+    reason: res.ok || res.status === 404 ? "paper_order_canceled_or_gone" : "paper_order_cancel_fail",
+    status: res.status,
+  };
+}
+
+export async function listOpenAlpacaPaperOrders(opts?: {
+  fetchImpl?: BrokerHttpFetch | null;
+}): Promise<{ ok: boolean; productionCalled: false; orders: Array<{ idLast4: string | null; clientOrderId: string | null; status: string | null; side: string | null }> }> {
+  const creds = readSandboxBrokerCredentials();
+  if (!creds.present || !creds.credentials) {
+    return { ok: false, productionCalled: false, orders: [] };
+  }
+  const fetchImpl = opts?.fetchImpl ?? injectedPaperFetch ?? sandboxNetworkFetchOrNull();
+  if (!fetchImpl) return { ok: false, productionCalled: false, orders: [] };
+  const res = await callPaper(fetchImpl, creds.credentials, `${creds.credentials.baseUrl}/v2/orders?status=open`);
+  const rows = Array.isArray(res.json) ? res.json : [];
+  return {
+    ok: res.ok,
+    productionCalled: false,
+    orders: rows.map((row) => {
+      const o = asObj(row);
+      return {
+        idLast4: redactId(typeof o.id === "string" ? o.id : null),
+        clientOrderId: typeof o.client_order_id === "string" ? o.client_order_id : null,
+        status: typeof o.status === "string" ? o.status : null,
+        side: typeof o.side === "string" ? o.side : null,
+      };
+    }),
   };
 }
