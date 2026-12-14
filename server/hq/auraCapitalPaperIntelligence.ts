@@ -15,6 +15,7 @@ import {
   CAPITAL_STRATEGY,
   CAPITAL_SYMBOL,
   CAPITAL_TIMEFRAME,
+  FOUNDER_TV_JSON_COMPLETE_AT,
   LIVE_TRADING_HARD_BLOCK,
   ensureAuraCapitalTables,
   getCapitalAnalytics,
@@ -774,16 +775,290 @@ function summarizePeriod(
   };
 }
 
-export async function dailySummaryMessage(): Promise<string> {
-  const snap = await getPaperIntelligenceSnapshot({ includeMarket: false });
-  const perf = snap.performance as { fills: number; netProfit: number; roundTrips: number; outOfSample: { status: string } };
-  const auto = snap.autonomous as { tvSignalDelivery: { totalSignals: number; paperFills: number; rejected: number } };
+export type DailyPaperReport = {
+  asOf: string;
+  audience: "founder_only";
+  mode: "paper";
+  liveTrading: "disabled";
+  mixesNonprofitFunds: false;
+  capital: {
+    startingCapital: number;
+    currentPortfolioValue: number;
+    availableCash: number;
+    openPositionQty: number;
+    openPositionNotional: number;
+  };
+  pnl: {
+    daily: number;
+    cumulative: number;
+    realized: number;
+    unrealized: number | null;
+    fills: number;
+    dailyStatus: "ok" | "insufficient_data";
+    cumulativeStatus: "ok" | "insufficient_data";
+    trackRecordStatus: "ok" | "insufficient_data";
+  };
+  signals: {
+    accepted: number;
+    rejected: number;
+    total: number;
+    hmac: number;
+    historical: { count: number; lastAt: string | null; lastStatus: string | null };
+    current: { count: number; lastAt: string | null; lastStatus: string | null };
+  };
+  risk: {
+    exposureQty: number;
+    exposureNotional: number;
+    preservationStatus: "intact" | "shutdown";
+    maxDrawdownPctObserved: number | null;
+    maxDrawdownStatus: string;
+  };
+  connectivity: {
+    marketData: { status: string; label: string; source: string | null; note: string };
+    tradingView: {
+      historicalHmac: boolean;
+      currentHmac: boolean;
+      postCorrectionDelivery: boolean;
+      note: string;
+    };
+  };
+};
+
+function usd(n: number): string {
+  const sign = n < 0 ? "-" : "";
+  return `${sign}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function moneyStatus(amount: number, status: "ok" | "insufficient_data", emptyNote: string): string {
+  if (status === "insufficient_data") {
+    return `${usd(amount)} (${emptyNote})`;
+  }
+  return usd(amount);
+}
+
+/** Pure formatter for Founder email. No environment-variable names. */
+export function formatDailyPaperReport(report: DailyPaperReport): string {
+  const open =
+    report.capital.openPositionQty === 0
+      ? "none"
+      : `${report.capital.openPositionQty} share(s), notional ${usd(report.capital.openPositionNotional)}`;
+  const unrealized =
+    report.pnl.unrealized == null
+      ? "insufficient data — no accepted-signal mark for an open position"
+      : usd(report.pnl.unrealized);
+  const preservation =
+    report.risk.preservationStatus === "shutdown"
+      ? "paper engine halted (loss-limit or preservation rule)"
+      : "intact — no loss-limit or preservation-cash breach";
+  const drawdown =
+    report.risk.maxDrawdownStatus === "insufficient_data" || report.risk.maxDrawdownPctObserved == null
+      ? "insufficient data"
+      : `${report.risk.maxDrawdownPctObserved.toFixed(2)}% observed (paper equity marks)`;
+  const dailyNote =
+    report.pnl.fills === 0
+      ? "insufficient data — 0 paper fills; not a track record"
+      : report.pnl.dailyStatus === "insufficient_data"
+        ? "insufficient data — no closed paper activity today"
+        : "from closed paper round-trips dated today (UTC)";
+  const cumNote =
+    report.pnl.fills === 0
+      ? "insufficient data — 0 paper fills; not a track record"
+      : report.pnl.trackRecordStatus === "insufficient_data"
+        ? "ledger P&L only; track record still insufficient (needs 20 fills and 30 days)"
+        : "from the paper ledger";
+
   return [
-    "AURA Capital daily paper summary (live trading DISABLED).",
-    `Signals=${auto.tvSignalDelivery.totalSignals} fills=${auto.tvSignalDelivery.paperFills} rejected=${auto.tvSignalDelivery.rejected}.`,
-    `Round-trips=${perf.roundTrips} netProfit=${perf.netProfit} track=${perf.outOfSample.status}.`,
-    `Namespace ${CAPITAL_LEDGER_NAMESPACE}. Founder-only.`,
-  ].join(" ");
+    "AURA Capital — daily paper summary",
+    "",
+    "This notice is Founder-only. Live brokerage remains disabled. This is simulated paper trading on a personal paper ledger, segregated from nonprofit grants, donations, payroll, and operating funds. It is not a certified performance track record.",
+    "",
+    "Account",
+    `- Starting capital: ${usd(report.capital.startingCapital)}`,
+    `- Current portfolio value: ${usd(report.capital.currentPortfolioValue)}`,
+    `- Available cash: ${usd(report.capital.availableCash)}`,
+    `- Open positions: ${open}`,
+    "",
+    "Performance",
+    `- Daily P&L: ${moneyStatus(report.pnl.daily, report.pnl.dailyStatus, dailyNote)}`,
+    `- Cumulative P&L: ${moneyStatus(report.pnl.cumulative, report.pnl.cumulativeStatus, cumNote)}`,
+    `- Realized gains/losses: ${usd(report.pnl.realized)}`,
+    `- Unrealized gains/losses: ${unrealized}`,
+    `- Paper fills: ${report.pnl.fills}`,
+    "",
+    "Signals",
+    `- Accepted (paper filled): ${report.signals.accepted}`,
+    `- Rejected: ${report.signals.rejected}`,
+    `- Historical HMAC activity: ${report.signals.historical.count} recorded` +
+      (report.signals.historical.lastAt
+        ? ` (last ${report.signals.historical.lastAt}, ${report.signals.historical.lastStatus || "status unknown"})`
+        : " (none)"),
+    `- Current signal activity (after Founder JSON correction): ${report.signals.current.count}` +
+      (report.signals.current.lastAt
+        ? ` (last ${report.signals.current.lastAt}, ${report.signals.current.lastStatus || "status unknown"})`
+        : " (none)"),
+    "",
+    "Risk and capital preservation",
+    `- Exposure: ${report.risk.exposureQty} share(s), notional ${usd(report.risk.exposureNotional)}`,
+    `- Capital preservation: ${preservation}`,
+    `- Drawdown: ${drawdown}`,
+    "",
+    "Connectivity",
+    `- Market data: ${report.connectivity.marketData.status} (${report.connectivity.marketData.note})`,
+    `- TradingView: ${report.connectivity.tradingView.note}`,
+    "",
+    "Delivery uses the existing Headquarters notification path (@ifcdc/notifications). Founder-only.",
+  ].join("\n");
+}
+
+export async function buildDailyPaperReport(opts?: { includeMarket?: boolean }): Promise<DailyPaperReport> {
+  const includeMarket = opts?.includeMarket !== false;
+  const snap = await getPaperIntelligenceSnapshot({ includeMarket });
+  const analytics = await getCapitalAnalytics();
+  const db = await getCapitalDb();
+  const starting = Number(
+    (await db.get<{ paper_starting_cash: number }>(
+      "SELECT paper_starting_cash FROM aura_capital_control WHERE id = 'default'",
+    ))?.paper_starting_cash ?? 100000,
+  );
+  const auto = snap.autonomous as {
+    tvSignalDelivery: { totalSignals: number; paperFills: number; rejected: number; hmacSignals: number };
+  };
+  const perf = snap.performance as {
+    fills: number;
+    netProfit: number;
+    roundTrips: number;
+    outOfSample: { status: string };
+    reports: { daily: { status: string; rows: Array<{ period: string; net: number; fills: number }> } };
+  };
+  const risk = snap.risk as {
+    exposureQty: number;
+    exposureNotional: number;
+    cash: number;
+    equity: number;
+    maxDrawdownPctObserved: number | null;
+    maxDrawdownStatus: string;
+  };
+  const market = (snap.market || {}) as {
+    status?: string;
+    label?: string;
+    source?: string;
+    note?: string;
+    blockReason?: string | null;
+  };
+  const last = await db.get<{ received_at: string; status: string; auth_method: string }>(
+    `SELECT received_at, status, auth_method FROM aura_capital_signals ORDER BY received_at DESC LIMIT 1`,
+  );
+  const correctionMs = Date.parse(FOUNDER_TV_JSON_COMPLETE_AT);
+  const lastAt = last?.received_at || null;
+  const lastMs = lastAt ? Date.parse(lastAt) : NaN;
+  const lastIsPreFix = Number.isFinite(lastMs) && Number.isFinite(correctionMs) && lastMs < correctionMs;
+  const currentCount = Number(
+    (await db.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM aura_capital_signals WHERE received_at >= ?`,
+      FOUNDER_TV_JSON_COMPLETE_AT,
+    ))?.c ?? 0,
+  );
+  const historicalCount = Number(
+    (await db.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM aura_capital_signals WHERE received_at < ?`,
+      FOUNDER_TV_JSON_COMPLETE_AT,
+    ))?.c ?? 0,
+  );
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const todayRow = (perf.reports?.daily?.rows || []).find((r) => r.period === todayKey);
+  const fills = Number(analytics.fills ?? perf.fills ?? 0);
+  const daily = fills === 0 ? 0 : Number(todayRow?.net ?? 0);
+  const dailyStatus: "ok" | "insufficient_data" =
+    fills === 0 || !todayRow || todayRow.fills === 0 ? "insufficient_data" : "ok";
+  const cumulative = fills === 0 ? 0 : Number(analytics.realizedPnl ?? perf.netProfit ?? 0);
+  const cumulativeStatus: "ok" | "insufficient_data" = fills === 0 ? "insufficient_data" : "ok";
+  const trackRecordStatus: "ok" | "insufficient_data" =
+    perf.outOfSample?.status === "ok" ? "ok" : "insufficient_data";
+  const qty = Number(analytics.positionQty ?? risk.exposureQty ?? 0);
+  const lastPx = analytics.lastPrice;
+  const notional = qty * (typeof lastPx === "number" && lastPx > 0 ? lastPx : Number(analytics.avgPrice || 0));
+  const shutdown = await isEmergencyShutdown();
+  const marketStatus = String(market.status || "unknown");
+  const marketLabel = String(market.label || "unknown");
+  const marketNote =
+    marketStatus === "ok" && marketLabel === "observed"
+      ? `observed public daily sample${market.source ? ` via ${market.source}` : ""} — not a live brokerage quote`
+      : `unknown this cycle${market.blockReason ? ` (${market.blockReason})` : market.note ? ` (${market.note})` : ""} — not a live brokerage quote`;
+  const historicalHmac = historicalCount > 0 || (Boolean(last?.auth_method === "hmac") && lastIsPreFix);
+  const postCorrection = currentCount > 0 && !lastIsPreFix;
+  const currentHmac = postCorrection && last?.auth_method === "hmac";
+  const tvNote = currentHmac
+    ? `current HMAC delivery observed after the Founder JSON correction (${lastAt})`
+    : historicalHmac
+      ? "historical HMAC is recorded; current TradingView delivery after the Founder JSON correction is pending"
+      : "no HMAC-authenticated TradingView delivery observed";
+
+  return {
+    asOf: new Date().toISOString(),
+    audience: "founder_only",
+    mode: "paper",
+    liveTrading: "disabled",
+    mixesNonprofitFunds: false,
+    capital: {
+      startingCapital: starting,
+      currentPortfolioValue: Number(analytics.equity ?? analytics.cash ?? starting),
+      availableCash: Number(analytics.cash ?? starting),
+      openPositionQty: qty,
+      openPositionNotional: notional,
+    },
+    pnl: {
+      daily,
+      cumulative,
+      realized: Number(analytics.realizedPnl ?? 0),
+      unrealized: analytics.unrealized,
+      fills,
+      dailyStatus,
+      cumulativeStatus,
+      trackRecordStatus,
+    },
+    signals: {
+      accepted: Number(auto.tvSignalDelivery?.paperFills ?? 0),
+      rejected: Number(auto.tvSignalDelivery?.rejected ?? 0),
+      total: Number(auto.tvSignalDelivery?.totalSignals ?? 0),
+      hmac: Number(auto.tvSignalDelivery?.hmacSignals ?? 0),
+      historical: {
+        count: historicalCount,
+        lastAt: lastIsPreFix ? lastAt : null,
+        lastStatus: lastIsPreFix ? last?.status || null : null,
+      },
+      current: {
+        count: currentCount,
+        lastAt: !lastIsPreFix ? lastAt : null,
+        lastStatus: !lastIsPreFix ? last?.status || null : null,
+      },
+    },
+    risk: {
+      exposureQty: qty,
+      exposureNotional: Number(risk.exposureNotional ?? notional),
+      preservationStatus: shutdown ? "shutdown" : "intact",
+      maxDrawdownPctObserved: risk.maxDrawdownPctObserved ?? null,
+      maxDrawdownStatus: String(risk.maxDrawdownStatus || "insufficient_data"),
+    },
+    connectivity: {
+      marketData: {
+        status: marketStatus,
+        label: marketLabel,
+        source: market.source || null,
+        note: marketNote,
+      },
+      tradingView: {
+        historicalHmac,
+        currentHmac: Boolean(currentHmac),
+        postCorrectionDelivery: Boolean(postCorrection),
+        note: tvNote,
+      },
+    },
+  };
+}
+
+export async function dailySummaryMessage(): Promise<string> {
+  const report = await buildDailyPaperReport({ includeMarket: true });
+  return formatDailyPaperReport(report);
 }
 
 export async function tickPaperIntelligence(): Promise<{
