@@ -44,6 +44,13 @@
 | Emergency shutdown during active fill | PASS — independent `aura_capital_shutdown.sqlite` latch; uncommitted fills after order/ledger insert abort and roll back; latch survives rollback and process-kill |
 | Simulated long-only buy then flatten sell | PASS — isolated temp dir; not live TV |
 | Founder HQ API flags-off | PASS — authenticated GET command-center/signals/ledger/audit **200** read-only; unauthenticated **401**; shutdown/webhook **503** `module_disabled` |
+| Paper intelligence on existing Command Center | PASS — no second dashboard; snapshot.intelligence |
+| Observed vs AI labels | PASS — Stooq public CSV observed/Unknown; `@ifcdc/aura-ai` ai_generated; AI default off (no extra spend) |
+| Econ calendar | Unknown — no public feed |
+| Round-trip analytics + SPY B&amp;H | PASS — insufficient_data when short history; never invents live prices |
+| Loss / preservation halt | PASS — unit + paper emergency shutdown path; live hard-block unchanged |
+| Isolated research | PASS — Founder approve cannot mutate `CAPITAL_STRATEGY` |
+| Notify flags | PASS — conservative defaults; `@ifcdc/notifications`; deduped |
 
 ## HMAC vs passphrase decision
 

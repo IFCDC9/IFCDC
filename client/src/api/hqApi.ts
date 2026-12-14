@@ -433,6 +433,7 @@ export interface AuraCapitalCommandCenter {
     ledgerNamespace: string;
     fundClass: string;
   };
+  intelligence?: Record<string, unknown>;
   deployment: {
     readyForProduction: boolean;
     merge: boolean;
@@ -1447,6 +1448,24 @@ export const hqApi = {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason }),
+      },
+    ),
+  auraCapitalCreateResearch: (title: string, proposal: string) =>
+    hqFetch<{ ok: boolean; id: string; appliesToActiveStrategy: false }>(
+      "/aura/capital/research-proposals",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, proposal }),
+      },
+    ),
+  auraCapitalReviewResearch: (id: string, decision: "approve" | "reject") =>
+    hqFetch<{ ok: boolean; appliesToActiveStrategy: false; status: string }>(
+      `/aura/capital/research-proposals/${encodeURIComponent(id)}/review`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision }),
       },
     ),
   auraCapitalResumePaper: (reason: string) =>

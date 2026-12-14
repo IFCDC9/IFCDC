@@ -155,6 +155,11 @@ Rejected unless all match:
 - `AURA_CAPITAL_PAPER_SLIPPAGE_BPS` (default 5)
 - `AURA_CAPITAL_PAPER_COST_BPS` (default 1)
 - `AURA_CAPITAL_MAX_DRAWDOWN_PCT` (default 20)
+- `AURA_CAPITAL_MAX_LOSS_PCT` (default 15 from starting cash; paper emergency halt)
+- `AURA_CAPITAL_PRESERVATION_CASH` (default 0 = off)
+- `AURA_CAPITAL_RISK_PER_TRADE_PCT` (default 1; suggested size only unless `AURA_CAPITAL_APPLY_RISK_SIZING=true`)
+- `AURA_CAPITAL_NOTIFY_FILLS` / `_RISK` / `_FAILURES` / `_DAILY` (default **true**, conservative)
+- `AURA_CAPITAL_AI_ANALYSIS` (default **false** — no extra spend; uses `@ifcdc/aura-ai` when true)
 - `AURA_CAPITAL_MAX_SIGNAL_AGE_MS` (default 21600000)
 
 ## Performance (paper)
@@ -182,6 +187,7 @@ Personal P&amp;L, positions, and capital alerts are **Founder-only** (email to F
 - Sidebar: **AURA Capital TCC** → `/hq/aura-capital` (badge PAPER)
 - Black-and-gold IFCDC HQ layout
 - KPIs (including realized P&amp;L / Sharpe), webhook proposal, risk/shutdown, paper ledger, audit
+- Same page panels: autonomous paper performance, observed vs AI market intelligence, risk/preservation, SPY B&amp;H analytics, isolated research (no second dashboard)
 
 ---
 
@@ -308,3 +314,43 @@ Procedure (automated in `script/aura-capital-intelligence-test.mjs`):
 `startCapitalSignalMonitor()` is scheduled from HQ Express `initializeHqModules` (deferred ~80s after boot) inside the **ifcdc-hq** process. Architecture: `in-process HQ Express process / in-process monitor (not client-only; not a microservice)`. When `AURA_CAPITAL_ENABLED=false`, init/monitor are skipped (production log path); Command Center reads remain server-rendered APIs, not a browser-only engine. No new port or `@ifcdc/*` package.
 
 **Unknowns:** TradingView 2FA state (Founder account; HQ does not log in); Cloudflare mTLS/Worker inventory **Unknown** (dash login wall 2026-12-11); non-Founder 403 not live-probed; HMAC secret not configured in production (fail-closed). Live SHA `a072087` confirmed. Follow-up recovery-set PR must **not** merge/deploy until Founder authorizes. See `AURA-CAPITAL-PR120-LIVE-VERIFY.md`.
+
+---
+
+## Paper performance + financial intelligence (2026-12-13)
+
+Integrated into **existing** `/hq/aura-capital` Command Center (`server/hq/auraCapitalPaperIntelligence.ts`). No duplicate dashboard. Worker/HMAC/backup contracts unchanged.
+
+### Autonomous paper performance
+
+- Certifies HMAC signal delivery, automated simulated fill, duplicate UNIQUE indexes, HQ Render + CF Worker path independent of Founder devices (already true; documented on the Command Center).
+- Explains last accepted fill and last rejected opportunity from **observed** ledger/signal rows.
+
+### Market / literacy
+
+- Public Stooq SPY daily CSV only, labeled **observed**, cached 15 minutes. Missing/failing feed = **Unknown**. Never presented as a live quote.
+- Economic calendar: **Unknown** (no public econ feed wired).
+- `@ifcdc/aura-ai` commentary labeled **ai_generated**, default **off** (`AURA_CAPITAL_AI_ANALYSIS=false`) so this PR does not add OpenAI spend. Direct OpenAI is forbidden.
+
+### Risk
+
+- Exposure, observed fill-mark drawdown, suggested position size (not auto-applied unless `AURA_CAPITAL_APPLY_RISK_SIZING=true`, default false).
+- Configurable `AURA_CAPITAL_MAX_LOSS_PCT` / `AURA_CAPITAL_PRESERVATION_CASH` halt paper via existing emergency shutdown + recovery.
+- `CAPITAL_STRATEGY` remains a code constant. Research proposals cannot apply to the active strategy even after Founder approve (`approved_pending_code_change`).
+
+### Analytics
+
+- Daily/weekly/monthly buckets, win/loss, net profit, max DD, profit factor, SPY buy-and-hold vs paper (observed closes only).
+- Costs/slippage remain in the paper engine.
+- Out-of-sample / overfitting: `insufficient_data` until 20 fills and 30 days.
+
+### Continuous learning
+
+- Persistent lessons from rejected opportunities (`aura_capital_lessons` on paper sqlite only).
+- Isolated research proposals + Founder review APIs. Approval does **not** mutate live or paper strategy.
+
+### Founder notifications
+
+- `@ifcdc/notifications` only, Founder-only, deduped. Fills / significant risk / failures / daily summary. Flags default conservative (on) and can be turned off.
+
+**Live trading:** still unconditionally `enabled: false` / `hardBlock: true`. No brokerage credentials. No merge. No production deploy.
