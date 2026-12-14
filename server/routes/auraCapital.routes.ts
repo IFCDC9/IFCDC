@@ -17,6 +17,7 @@ import {
   setEmergencyShutdown,
   CAPITAL_WEBHOOK_PATH,
 } from "../hq/auraCapitalIntelligence";
+import { createResearchProposal, reviewResearchProposal } from "../hq/auraCapitalPaperIntelligence";
 
 const router = Router();
 
@@ -142,6 +143,44 @@ router.post("/aura/capital/resume-paper", hqAuthRequired, requireHQModule("execu
     ...result,
     liveTrading: { enabled: false, hardBlock: true },
     note: "Paper engine resumed only. Live trading remains DISABLED.",
+  });
+});
+
+router.post("/aura/capital/research-proposals", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
+  if (!requireFounder(req, res)) return;
+  if (!isCapitalModuleEnabled()) {
+    res.status(503).json({ error: "module_disabled", liveTrading: { enabled: false, hardBlock: true } });
+    return;
+  }
+  const result = await createResearchProposal({
+    title: String(req.body?.title || "research proposal"),
+    proposal: String(req.body?.proposal || ""),
+    actorEmail: req.hqUser?.email,
+  });
+  res.json({
+    ok: true,
+    ...result,
+    liveTrading: { enabled: false, hardBlock: true },
+    note: "Isolated research only. Does not change the active paper strategy.",
+  });
+});
+
+router.post("/aura/capital/research-proposals/:id/review", hqAuthRequired, requireHQModule("executive"), async (req, res) => {
+  if (!requireFounder(req, res)) return;
+  if (!isCapitalModuleEnabled()) {
+    res.status(503).json({ error: "module_disabled", liveTrading: { enabled: false, hardBlock: true } });
+    return;
+  }
+  const decision = String(req.body?.decision || "").toLowerCase() === "approve" ? "approve" : "reject";
+  const result = await reviewResearchProposal({
+    id: String(req.params.id || ""),
+    decision,
+    actorEmail: req.hqUser?.email,
+  });
+  res.json({
+    ...result,
+    liveTrading: { enabled: false, hardBlock: true },
+    note: "Founder review does not mutate CAPITAL_STRATEGY. Code change still required.",
   });
 });
 

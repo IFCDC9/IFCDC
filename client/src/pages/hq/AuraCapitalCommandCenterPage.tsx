@@ -26,10 +26,22 @@ function fmt(n: number | null | undefined): string {
   return formatCurrency(n);
 }
 
+function asRecord(v: unknown): Record<string, unknown> {
+  return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+}
+
+function asText(v: unknown, fallback = "Unknown"): string {
+  if (v == null) return fallback;
+  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return String(v);
+  return fallback;
+}
+
 const AuraCapitalCommandCenterPage: React.FC = () => {
   const qc = useQueryClient();
   const [shutdownReason, setShutdownReason] = useState("Founder emergency shutdown — paper only");
   const [copied, setCopied] = useState(false);
+  const [researchTitle, setResearchTitle] = useState("Isolated SPY 1h research note");
+  const [researchBody, setResearchBody] = useState("");
 
   const center = useQuery({
     queryKey: ["hq-aura-capital-command-center"],
@@ -65,6 +77,10 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
   });
   const resume = useMutation({
     mutationFn: () => hqApi.auraCapitalResumePaper("Founder resumed paper engine"),
+    onSuccess: invalidate,
+  });
+  const propose = useMutation({
+    mutationFn: () => hqApi.auraCapitalCreateResearch(researchTitle, researchBody),
     onSuccess: invalidate,
   });
 
@@ -246,6 +262,141 @@ const AuraCapitalCommandCenterPage: React.FC = () => {
                 </p>
               </HqPanel>
             </div>
+
+            {(() => {
+              const intel = asRecord(data.intelligence);
+              const auto = asRecord(intel.autonomous);
+              const delivery = asRecord(auto.tvSignalDelivery);
+              const market = asRecord(intel.market);
+              const ai = asRecord(intel.aiCommentary);
+              const risk = asRecord(intel.risk);
+              const perf = asRecord(intel.performance);
+              const oos = asRecord(perf.outOfSample);
+              const bh = asRecord(perf.spyBuyHold);
+              const learning = asRecord(intel.learning);
+              const lessons = Array.isArray(learning.lessons) ? learning.lessons : [];
+              const proposals = Array.isArray(learning.proposals) ? learning.proposals : [];
+              const sizing = asRecord(risk.suggestedPositionSize);
+              return (
+                <>
+                  <div className="hq-grid-2 hq-fade-in" style={{ marginBottom: "1.25rem" }}>
+                    <HqPanel title="Autonomous paper performance" subtitle="HQ + Worker cloud path — not Founder-device dependent">
+                      <dl className="hq-dl">
+                        <dt>TV HMAC signals</dt>
+                        <dd>{asText(delivery.hmacSignals, "0")}</dd>
+                        <dt>Paper fills</dt>
+                        <dd>{asText(delivery.paperFills, "0")}</dd>
+                        <dt>Rejected</dt>
+                        <dd>{asText(delivery.rejected, "0")}</dd>
+                        <dt>Duplicate prevention</dt>
+                        <dd>{asText(delivery.duplicatePrevention)}</dd>
+                        <dt>Cloud</dt>
+                        <dd>{asText(delivery.architecture)}</dd>
+                        <dt>Accepted rationale</dt>
+                        <dd>{asText(auto.lastAcceptedRationale)}</dd>
+                        <dt>Rejected opportunity</dt>
+                        <dd>{asText(auto.lastRejectedRationale)}</dd>
+                      </dl>
+                    </HqPanel>
+                    <HqPanel title="Market intelligence" subtitle="Observed public data vs AI — never invented as live quotes">
+                      <p style={{ fontSize: "0.8rem", color: "var(--hq-gold)" }}>
+                        Observed label: {asText(market.label)} · status {asText(market.status)} · source {asText(market.source)}
+                      </p>
+                      <dl className="hq-dl">
+                        <dt>SPY last close (observed)</dt>
+                        <dd>{market.lastClose == null ? "Unknown" : asText(market.lastClose)}</dd>
+                        <dt>Trend / vol / volume</dt>
+                        <dd>
+                          {asText(market.trend)} · vol {market.realizedVolPct == null ? "Unknown" : asText(market.realizedVolPct)}% ·
+                          avg vol {market.avgVolume == null ? "Unknown" : asText(market.avgVolume)}
+                        </dd>
+                        <dt>Econ calendar</dt>
+                        <dd>Unknown — no public econ feed wired</dd>
+                        <dt>AI commentary ({asText(ai.label)})</dt>
+                        <dd>{asText(ai.text)}</dd>
+                      </dl>
+                    </HqPanel>
+                  </div>
+                  <div className="hq-grid-2 hq-fade-in" style={{ marginBottom: "1.25rem" }}>
+                    <HqPanel title="Risk & preservation" subtitle="Paper only — live path remains hard-blocked">
+                      <dl className="hq-dl">
+                        <dt>Max DD / max loss / preservation</dt>
+                        <dd>
+                          {asText(risk.maxDrawdownPct)}% / {asText(risk.maxLossPct)}% / cash {asText(risk.preservationCash)}
+                        </dd>
+                        <dt>Observed max DD</dt>
+                        <dd>
+                          {risk.maxDrawdownPctObserved == null ? "insufficient_data" : `${asText(risk.maxDrawdownPctObserved)}%`}
+                        </dd>
+                        <dt>Suggested size (not auto-applied)</dt>
+                        <dd>
+                          qty {asText(sizing.qty)} · {asText(sizing.reason)}
+                        </dd>
+                        <dt>Strategy lock</dt>
+                        <dd>{asText(risk.unauthorizedStrategyChange)}</dd>
+                      </dl>
+                    </HqPanel>
+                    <HqPanel title="Analytics vs SPY B&H" subtitle="Short history is insufficient_data — not a live track record">
+                      <dl className="hq-dl">
+                        <dt>Wins / losses / net</dt>
+                        <dd>
+                          {asText(perf.wins, "0")} / {asText(perf.losses, "0")} / {asText(perf.netProfit, "0")}
+                        </dd>
+                        <dt>Profit factor</dt>
+                        <dd>{perf.profitFactor == null ? asText(perf.profitFactorStatus, "insufficient_data") : asText(perf.profitFactor)}</dd>
+                        <dt>SPY buy & hold</dt>
+                        <dd>
+                          {asText(bh.status)} ({asText(bh.label)}) spy {bh.spyReturnPct == null ? "Unknown" : `${asText(bh.spyReturnPct)}%`} vs paper{" "}
+                          {bh.paperReturnPct == null ? "Unknown" : `${asText(bh.paperReturnPct)}%`}
+                        </dd>
+                        <dt>Out-of-sample caution</dt>
+                        <dd>{asText(oos.status)} — {asText(oos.caution)}</dd>
+                      </dl>
+                    </HqPanel>
+                  </div>
+                  <HqPanel title="Continuous learning (isolated research)" subtitle="Founder approval never mutates the active strategy constant">
+                    <label style={{ display: "block", fontSize: "0.8rem", color: "var(--hq-text-muted)", marginBottom: "0.35rem" }}>
+                      Research title
+                    </label>
+                    <input className="hq-input" value={researchTitle} onChange={(e) => setResearchTitle(e.target.value)} style={{ width: "100%", marginBottom: "0.5rem" }} />
+                    <textarea
+                      className="hq-input"
+                      value={researchBody}
+                      onChange={(e) => setResearchBody(e.target.value)}
+                      rows={3}
+                      placeholder="Proposal stays in research sqlite. Does not trade."
+                      style={{ width: "100%", marginBottom: "0.5rem" }}
+                    />
+                    <button
+                      type="button"
+                      className="hq-btn hq-btn-secondary hq-btn-sm"
+                      disabled={propose.isPending || !data.moduleEnabled}
+                      onClick={() => propose.mutate()}
+                    >
+                      Save isolated research proposal
+                    </button>
+                    <ul style={{ listStyle: "none", padding: 0, margin: "0.75rem 0 0", fontSize: "0.8rem" }}>
+                      {lessons.slice(0, 6).map((row) => {
+                        const lesson = asRecord(row);
+                        return (
+                          <li key={asText(lesson.id, Math.random().toString())} style={{ padding: "0.25rem 0" }}>
+                            <span style={{ color: "var(--hq-gold)" }}>{asText(lesson.source)}</span> · {asText(lesson.lesson)}
+                          </li>
+                        );
+                      })}
+                      {proposals.slice(0, 4).map((row) => {
+                        const p = asRecord(row);
+                        return (
+                          <li key={asText(p.id, Math.random().toString())} style={{ padding: "0.25rem 0" }}>
+                            Research · {asText(p.title)} · {asText(p.status)} · appliesToActiveStrategy=false
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </HqPanel>
+                </>
+              );
+            })()}
           </>
         ) : null}
       </HqQueryBoundary>

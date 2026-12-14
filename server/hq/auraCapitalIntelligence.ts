@@ -1084,7 +1084,7 @@ async function openCapitalDb(create: boolean): Promise<Database | null> {
   return capitalOpening;
 }
 
-async function getCapitalDb(): Promise<Database> {
+export async function getCapitalDb(): Promise<Database> {
   const db = await openCapitalDb(true);
   if (!db) throw new Error("capital_db_unavailable");
   return db;
@@ -1374,6 +1374,26 @@ async function capitalMutableInitAllowed(): Promise<boolean> {
   return true;
 }
 
+export function capitalNotifyKindEnabled(kind: string): boolean {
+  const k = String(kind || "").toLowerCase();
+  const flag = (name: string, fallback: boolean) => {
+    const v = (process.env[name] || "").trim().toLowerCase();
+    if (!v) return fallback;
+    if (["0", "false", "no", "off"].includes(v)) return false;
+    if (["1", "true", "yes", "on"].includes(v)) return true;
+    return fallback;
+  };
+  if (k === "fill") return flag("AURA_CAPITAL_NOTIFY_FILLS", true);
+  if (k === "daily" || k === "daily_summary") return flag("AURA_CAPITAL_NOTIFY_DAILY", true);
+  if (k === "risk" || k === "drawdown" || k === "loss_limit" || k === "preservation") {
+    return flag("AURA_CAPITAL_NOTIFY_RISK", true);
+  }
+  if (k === "emergency" || k === "failure" || k === "reject_burst" || k === "rejected" || k === "system") {
+    return flag("AURA_CAPITAL_NOTIFY_FAILURES", true);
+  }
+  return flag("AURA_CAPITAL_NOTIFY_OTHER", true);
+}
+
 async function emitCapitalNotify(evt: {
   kind: string;
   title: string;
@@ -1381,6 +1401,7 @@ async function emitCapitalNotify(evt: {
   dedupeKey?: string;
 }): Promise<void> {
   if (!isCapitalModuleEnabled()) return;
+  if (!capitalNotifyKindEnabled(evt.kind)) return;
   try {
     await ensureAuraCapitalTables();
     const db = await getCapitalDb();
@@ -2414,6 +2435,12 @@ export async function executePaperOrder(signal: CapitalSignal, signalId: string)
 
     if (result.filled && result.equity != null) {
       await enforceMaxDrawdown(result.equity);
+      try {
+        const { enforcePaperLossLimits } = await import("./auraCapitalPaperIntelligence");
+        await enforcePaperLossLimits();
+      } catch {
+        /* intelligence guards must never block fill persistence */
+      }
     }
     if (!result.filled) {
       const db = await getCapitalDb();
@@ -3190,6 +3217,18 @@ export async function getCommandCenterSnapshot(publicBase?: string | null) {
     },
     backup: getCapitalBackupContract(),
     analytics,
+    intelligence: await (async () => {
+      try {
+        const { getPaperIntelligenceSnapshot } = await import("./auraCapitalPaperIntelligence");
+        return await getPaperIntelligenceSnapshot({ includeMarket: true });
+      } catch (error) {
+        return {
+          status: "unknown",
+          error: error instanceof Error ? error.message : "intelligence_unavailable",
+          liveTrading: live,
+        };
+      }
+    })(),
     deployment: {
       readyForProduction: false,
       merge: false,
@@ -3240,6 +3279,23 @@ export async function tickCapitalMonitor(): Promise<void> {
           title: "AURA Capital — webhook auth failures",
           message: `${rejects} failed webhook authentications in the last 15 minutes. Fail-closed HMAC. Live trading remains DISABLED.`,
           dedupeKey: `reject_burst|${windowId}`,
+        });
+      }
+      try {
+        const intel = await import("./auraCapitalPaperIntelligence");
+        const tick = await intel.tickPaperIntelligence();
+        await emitCapitalNotify({
+          kind: "daily",
+          title: "AURA Capital — daily paper summary",
+          message: tick.dailyMessage,
+          dedupeKey: tick.dailyKey,
+        });
+      } catch {
+        await emitCapitalNotify({
+          kind: "failure",
+          title: "AURA Capital — intelligence tick failed",
+          message: "Paper intelligence tick failed in-process. Live trading remains DISABLED. Founder-only.",
+          dedupeKey: `intel-fail|${windowId}`,
         });
       }
     });

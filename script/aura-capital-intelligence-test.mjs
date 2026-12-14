@@ -26,6 +26,8 @@ process.env.AURA_CAPITAL_PAPER_STARTING_CASH = "100000";
 process.env.AURA_CAPITAL_PAPER_SLIPPAGE_BPS = "10";
 process.env.AURA_CAPITAL_PAPER_COST_BPS = "2";
 process.env.AURA_CAPITAL_MAX_DRAWDOWN_PCT = "50";
+process.env.AURA_CAPITAL_SKIP_MARKET = "1";
+process.env.AURA_CAPITAL_AI_ANALYSIS = "false";
 fs.mkdirSync(process.env.IFCDC_DATA_DIR, { recursive: true });
 
 const {
@@ -957,6 +959,98 @@ await tickCapitalMonitor();
 const burst = notifyEvents.filter((e) => e.kind === "reject_burst");
 assert(burst.length === 1, `reject_burst notification deduped across monitor ticks (${burst.length})`);
 setCapitalNotifyForTests(async () => {});
+
+const {
+  pairRoundTrips,
+  profitFactorFromTrips,
+  maxDrawdownFromMarks,
+  spyBuyAndHold,
+  evaluateLossLimits,
+  suggestedPositionSize,
+  parseStooqCsv,
+  observedMarketStats,
+  capitalNotifyKindEnabled,
+  setCapitalMarketFetchForTests,
+  setCapitalAuraChatForTests,
+  getPaperIntelligenceSnapshot,
+  createResearchProposal,
+  reviewResearchProposal,
+  harvestRejectedLessons,
+  generateAiMarketCommentary,
+  CAPITAL_STRATEGY_LOCKED,
+  CAPITAL_RESEARCH_ISOLATED,
+  isCapitalAiAnalysisEnabled,
+} = await import("../server/hq/auraCapitalPaperIntelligence.ts");
+
+assert(CAPITAL_STRATEGY_LOCKED === true, "active strategy is locked");
+assert(CAPITAL_RESEARCH_ISOLATED === true, "research env is isolated");
+assert(LIVE_TRADING_HARD_BLOCK === true && live.enabled === false, "intelligence layer cannot enable live trading");
+assert(isCapitalAiAnalysisEnabled() === false, "AI analysis default off (no extra spend)");
+assert(capitalNotifyKindEnabled("fill") === true, "fill notify default on");
+assert(capitalNotifyKindEnabled("risk") === true, "risk notify default on");
+process.env.AURA_CAPITAL_NOTIFY_FILLS = "false";
+assert(capitalNotifyKindEnabled("fill") === false, "fill notify can be turned off");
+delete process.env.AURA_CAPITAL_NOTIFY_FILLS;
+
+const trips = pairRoundTrips([
+  { createdAt: "2026-01-01T00:00:00Z", action: "buy", qty: 1, fillPrice: 100, costs: 0.1 },
+  { createdAt: "2026-01-02T00:00:00Z", action: "close", qty: 1, fillPrice: 110, costs: 0.1 },
+  { createdAt: "2026-01-03T00:00:00Z", action: "buy", qty: 1, fillPrice: 110, costs: 0.1 },
+  { createdAt: "2026-01-04T00:00:00Z", action: "close", qty: 1, fillPrice: 100, costs: 0.1 },
+]);
+assert(trips.status === "ok" && trips.trips.length === 2, "round trips pair buy/close");
+const pf = profitFactorFromTrips(trips.trips);
+assert(pf.wins === 1 && pf.losses === 1 && pf.status === "ok", "win/loss from round trips");
+assert(Math.abs(pf.profitFactor - 1) < 0.05, `profit factor near 1 (${pf.profitFactor})`);
+assert(maxDrawdownFromMarks([{ equity: 100 }, { equity: 90 }, { equity: 95 }]).maxDrawdownPct === 10, "max drawdown 10%");
+assert(maxDrawdownFromMarks([{ equity: 100 }]).status === "insufficient_data", "single mark is insufficient_data");
+const bhUnknown = spyBuyAndHold({ startingCash: 100000, startClose: null, lastClose: null, paperEquity: 100000 });
+assert(bhUnknown.status === "insufficient_data" && bhUnknown.label === "unknown", "B&H unknown without public closes");
+const bhOk = spyBuyAndHold({ startingCash: 100000, startClose: 100, lastClose: 110, paperEquity: 105000 });
+assert(bhOk.status === "ok" && bhOk.label === "observed" && Math.abs(bhOk.spyReturnPct - 10) < 0.001, "SPY B&H observed 10%");
+assert(evaluateLossLimits({ equity: 80000, startingCash: 100000, maxLossPct: 15, preservationCash: 0 }).breach === "max_loss", "max loss halt");
+assert(evaluateLossLimits({ equity: 70000, startingCash: 100000, maxLossPct: 50, preservationCash: 75000 }).breach === "preservation", "preservation cash halt");
+assert(suggestedPositionSize({ cash: 100000, price: 500, maxQty: 100, maxNotional: 50000, riskPerTradePct: 1 }).qty === 2, "risk size 1% of 100k at 500 is 2");
+const csvBars = parseStooqCsv("Date,Open,High,Low,Close,Volume\n2026-01-01,100,101,99,100,10\n2026-01-02,100,102,99,101,12\n");
+assert(csvBars.length === 2 && observedMarketStats(csvBars).label === "observed", "stooq csv observed");
+assert(observedMarketStats([]).status === "insufficient_data", "empty bars unknown");
+
+setCapitalMarketFetchForTests(async () => ({
+  ok: true,
+  status: 200,
+  text: "Date,Open,High,Low,Close,Volume\n2026-01-01,400,401,399,400,1000\n2026-01-02,400,405,398,404,1100\n",
+}));
+setCapitalAuraChatForTests(async () => "AI: paper-only literacy note. Not a live quote.");
+process.env.AURA_CAPITAL_AI_ANALYSIS = "true";
+const ai = await generateAiMarketCommentary({ trend: "up", realizedVolPct: 12, lastClose: 404, sampleSize: 2 });
+assert(ai.label === "ai_generated" && ai.text.includes("paper-only"), "AI commentary labeled ai_generated via mock @ifcdc/aura-ai");
+process.env.AURA_CAPITAL_AI_ANALYSIS = "false";
+
+const harvested = await harvestRejectedLessons();
+const intelBefore = await getPaperIntelligenceSnapshot({ includeMarket: false });
+assert(
+  harvested >= 1 || (intelBefore.learning?.lessons || []).length >= 1,
+  `rejected opportunities persisted as lessons (harvested=${harvested} stored=${(intelBefore.learning?.lessons || []).length})`,
+);
+const proposal = await createResearchProposal({ title: "widen breakout", proposal: "research only", actorEmail: "founder@ifcdc.org" });
+assert(proposal.appliesToActiveStrategy === false && proposal.isolated === true, "proposal cannot apply to active strategy");
+const reviewed = await reviewResearchProposal({ id: proposal.id, decision: "approve", actorEmail: "founder@ifcdc.org" });
+assert(reviewed.ok && reviewed.appliesToActiveStrategy === false && reviewed.status === "approved_pending_code_change", "Founder approve does not mutate strategy");
+assert((await reviewResearchProposal({ id: "missing", decision: "reject" })).ok === false, "missing proposal rejected");
+
+const intelSnap = await getPaperIntelligenceSnapshot({ includeMarket: true });
+assert(intelSnap.liveTrading.enabled === false && intelSnap.liveHardBlock === true, "intel snapshot live still blocked");
+assert(intelSnap.strategyLocked === true, "intel snapshot strategy locked");
+assert(intelSnap.activeStrategy === CAPITAL_STRATEGY, "intel snapshot uses locked strategy name");
+assert(intelSnap.performance.outOfSample.status === "insufficient_data", "short history overfitting caution");
+assert(intelSnap.market.label === "observed" || intelSnap.market.label === "unknown", "market labeled observed or unknown");
+assert(intelSnap.aiCommentary.via === "@ifcdc/aura-ai", "AI path is @ifcdc/aura-ai");
+assert(intelSnap.notifyFlags.via === "@ifcdc/notifications", "notify via @ifcdc/notifications");
+const snap2 = await getCommandCenterSnapshot("https://ifcdc.org");
+assert(snap2.intelligence && snap2.intelligence.strategyLocked === true, "Command Center includes intelligence (no second dashboard)");
+assert(snap2.liveTrading.enabled === false, "command center live still disabled");
+setCapitalMarketFetchForTests(null);
+setCapitalAuraChatForTests(null);
 
 const crashDir = path.join(tmp, "crash-data");
 fs.mkdirSync(crashDir, { recursive: true });
