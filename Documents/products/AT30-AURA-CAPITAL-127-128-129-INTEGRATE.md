@@ -4,7 +4,7 @@
 **Recorded:** 2026-12-14  
 **Merge/deploy:** **NOT performed.** Production SHA **must remain** `13e2644`.  
 **Integration branch:** `feat/aura-capital-127-128-129-integrate`  
-**Reviewed deployment SHA:** see git HEAD on this branch after conflict resolution (this document is updated in the same commit).  
+**Reviewed deployment SHA (isolated, not live):** `2344d826166b90b50f586084f8bac5110ee26922`  
 **Live trading:** DISABLED. `LIVE_TRADING_HARD_BLOCK` remains true.  
 **R2:** 30-day lock prefix `v2/` `IFCDC-HQ-BACKUP-30DAY` — no deletes, no historical outbox resend.
 
