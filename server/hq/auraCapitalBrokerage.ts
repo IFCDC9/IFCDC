@@ -993,6 +993,7 @@ async function cancelCertLeftovers(fetchImpl?: BrokerHttpFetch | null): Promise<
 
 export async function cancelAlpacaPaperOrder(opts: {
   fetchImpl?: BrokerHttpFetch | null;
+  requireNetwork?: boolean;
   orderId?: string;
   clientOrderId?: string;
 }): Promise<{ ok: boolean; productionCalled: false; reason: string; status: number | null }> {
@@ -1000,7 +1001,7 @@ export async function cancelAlpacaPaperOrder(opts: {
   if (!creds.present || !creds.credentials) {
     return { ok: false, productionCalled: false, reason: creds.reason, status: null };
   }
-  const fetchImpl = opts.fetchImpl ?? injectedPaperFetch ?? sandboxNetworkFetchOrNull();
+  const fetchImpl = paperFetchForOrders({ fetchImpl: opts.fetchImpl, requireNetwork: opts.requireNetwork });
   if (!fetchImpl) {
     return {
       ok: false,
@@ -1026,12 +1027,13 @@ export async function cancelAlpacaPaperOrder(opts: {
 
 export async function listOpenAlpacaPaperOrders(opts?: {
   fetchImpl?: BrokerHttpFetch | null;
+  requireNetwork?: boolean;
 }): Promise<{ ok: boolean; productionCalled: false; orders: Array<{ idLast4: string | null; clientOrderId: string | null; status: string | null; side: string | null }> }> {
   const creds = readSandboxBrokerCredentials();
   if (!creds.present || !creds.credentials) {
     return { ok: false, productionCalled: false, orders: [] };
   }
-  const fetchImpl = opts?.fetchImpl ?? injectedPaperFetch ?? sandboxNetworkFetchOrNull();
+  const fetchImpl = paperFetchForOrders({ fetchImpl: opts?.fetchImpl, requireNetwork: opts?.requireNetwork });
   if (!fetchImpl) return { ok: false, productionCalled: false, orders: [] };
   const res = await callPaper(fetchImpl, creds.credentials, `${creds.credentials.baseUrl}/v2/orders?status=open`);
   const rows = Array.isArray(res.json) ? res.json : [];

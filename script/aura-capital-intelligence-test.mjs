@@ -1477,9 +1477,12 @@ assert(snapPaper.liveReadiness.paperRouting.founderVerifiedExternalIsNotThisProc
   const hmacOrders = new Map();
   let hmacPos = 0;
   let hmacPosts = 0;
+  let hmacDeletes = 0;
+  let lastPostedQty = 0;
   let spyTradeAt = () => new Date().toISOString();
   let accountOk = true;
   let forcePartial = false;
+  let holdUnfilled = false;
   const hmacSig = (over = {}) => ({
     strategy: CAPITAL_STRATEGY,
     ticker: CAPITAL_SYMBOL,
@@ -1514,24 +1517,40 @@ assert(snapPaper.liveReadiness.paperRouting.founderVerifiedExternalIsNotThisProc
     if (u.includes("/v2/orders") && init?.method === "POST") {
       hmacPosts += 1;
       const body = JSON.parse(init.body || "{}");
+      lastPostedQty = Number(body.qty);
       if (hmacOrders.has(body.client_order_id)) return { ok: false, status: 409, json: { message: "duplicate client_order_id" } };
-      const filledQty = forcePartial ? "1" : String(body.qty);
+      const filledQty = holdUnfilled ? "0" : forcePartial ? "1" : String(body.qty);
       hmacOrders.set(body.client_order_id, {
         id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-        status: forcePartial ? "partially_filled" : "filled",
+        status: holdUnfilled ? "new" : forcePartial ? "partially_filled" : "filled",
         filled_qty: filledQty,
-        filled_avg_price: "601.25",
+        filled_avg_price: holdUnfilled ? "0" : "601.25",
         side: body.side,
         client_order_id: body.client_order_id,
       });
-      if (body.side === "buy") hmacPos += Number(filledQty);
-      if (body.side === "sell") hmacPos = Math.max(0, hmacPos - Number(filledQty));
+      if (!holdUnfilled) {
+        if (body.side === "buy") hmacPos += Number(filledQty);
+        if (body.side === "sell") hmacPos = Math.max(0, hmacPos - Number(filledQty));
+      }
       return { ok: true, status: 200, json: hmacOrders.get(body.client_order_id) };
+    }
+    if (u.includes("/v2/orders") && init?.method === "DELETE") {
+      hmacDeletes += 1;
+      const id = u.includes("client_order_id=") ? new URL(u).searchParams.get("client_order_id") : null;
+      if (id && hmacOrders.has(id)) hmacOrders.get(id).status = "canceled";
+      return { ok: true, status: 204, json: {} };
     }
     if (u.includes("orders:by_client_order_id")) {
       const id = new URL(u).searchParams.get("client_order_id");
       const row = hmacOrders.get(id);
       return row ? { ok: true, status: 200, json: row } : { ok: false, status: 404, json: {} };
+    }
+    if (u.includes("/v2/orders") && u.includes("status=open")) {
+      return {
+        ok: true,
+        status: 200,
+        json: [...hmacOrders.values()].filter((row) => row.status === "new" || row.status === "accepted" || row.status === "partially_filled"),
+      };
     }
     return { ok: false, status: 404, json: {} };
   };
@@ -1556,6 +1575,22 @@ assert(snapPaper.liveReadiness.paperRouting.founderVerifiedExternalIsNotThisProc
   const hmacDup = await executePaperOrder(hmacSig(), hmacBuyId);
   assert(hmacDup.filled === true && hmacDup.reason === "paper_fill_idempotent", "HMAC→Alpaca duplicate signal_id is sqlite+client idempotent");
   assert(hmacPosts === postsAfterBuy, "idempotent fill does not POST a second Alpaca order");
+  const concId = randomUUID();
+  const postsBeforeConc = hmacPosts;
+  const [concX, concY] = await Promise.all([
+    executePaperOrder(hmacSig({ orderId: "conc-x", deliveryKey: "conc-x", orderIdentityKey: "conc-x", dedupeKey: "conc-x" }), concId),
+    executePaperOrder(hmacSig({ orderId: "conc-y", deliveryKey: "conc-y", orderIdentityKey: "conc-y", dedupeKey: "conc-y" }), concId),
+  ]);
+  const concFilled = [concX, concY].filter((r) => r.reason === "alpaca_paper_fill" || r.reason === "paper_fill_idempotent");
+  assert(concFilled.length === 2, `concurrent same-signal duplicate protection (${concX.reason}/${concY.reason})`);
+  assert(hmacPosts === postsBeforeConc + 1, `concurrent signals POST once (${hmacPosts - postsBeforeConc})`);
+  hmacPos = 1;
+  const sellOver = await executePaperOrder(
+    hmacSig({ action: "close", qty: 99, orderId: "sell-cap", deliveryKey: "sell-cap", orderIdentityKey: "sell-cap", dedupeKey: "sell-cap" }),
+    randomUUID(),
+  );
+  assert(sellOver.filled === true, `sell against Alpaca available (${sellOver.reason})`);
+  assert(lastPostedQty === 1, `sell qty capped to Alpaca available 1 not HQ ledger 99 (posted ${lastPostedQty})`);
   forcePartial = true;
   const partialId = randomUUID();
   const partial = await executePaperOrder(hmacSig({ qty: 2, orderId: "partial", deliveryKey: "partial", orderIdentityKey: "partial", dedupeKey: "partial" }), partialId);
@@ -1563,7 +1598,16 @@ assert(snapPaper.liveReadiness.paperRouting.founderVerifiedExternalIsNotThisProc
   const partialAgain = await executePaperOrder(hmacSig({ qty: 2, orderId: "partial", deliveryKey: "partial", orderIdentityKey: "partial", dedupeKey: "partial" }), partialId);
   assert(partialAgain.reason === "paper_fill_idempotent", "restart recovery does not double-fill partial");
   forcePartial = false;
+  holdUnfilled = true;
+  const pendingId = randomUUID();
+  const pending = await executePaperOrder(
+    hmacSig({ orderId: "pending-open", deliveryKey: "pending-open", orderIdentityKey: "pending-open", dedupeKey: "pending-open" }),
+    pendingId,
+  );
+  assert(pending.filled === false && pending.reason === "alpaca_paper_pending", `outstanding order stays pending (${pending.reason})`);
   await setEmergencyShutdown({ shutdown: true, reason: "hmac routing shutdown drill" });
+  assert(hmacDeletes >= 1, `emergency shutdown cancels outstanding Alpaca paper orders (deletes=${hmacDeletes})`);
+  holdUnfilled = false;
   const hmacShut = await executePaperOrder(hmacSig({ orderId: "hmac-alpaca-shut", deliveryKey: "hmac-alpaca-shut", orderIdentityKey: "hmac-alpaca-shut", dedupeKey: "hmac-alpaca-shut" }), randomUUID());
   assert(hmacShut.filled === false && hmacShut.reason === "emergency_shutdown", "emergency shutdown blocks HMAC→Alpaca");
   await setEmergencyShutdown({ shutdown: false, reason: "resume after hmac routing shutdown drill" });

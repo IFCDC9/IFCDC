@@ -7,9 +7,11 @@
  * exactly true/1/yes/on. Keys present does not enable routing.
  */
 import {
+  cancelAlpacaPaperOrder,
   evaluatePaperSandboxOrderGate,
   getAlpacaPaperOrderByClientId,
   getAlpacaPaperPositionQty,
+  listOpenAlpacaPaperOrders,
   placeAlpacaPaperOrder,
   probeAlpacaPaperConnectivity,
   waitForAlpacaPaperFill,
@@ -30,6 +32,32 @@ export function alpacaPaperClientOrderId(signalId: string): string {
 export function isAlpacaPaperHmacRoutingEnabled(): boolean {
   const v = (process.env.AURA_CAPITAL_ALPACA_PAPER_ROUTING || "").trim().toLowerCase();
   return v === "1" || v === "true" || v === "yes" || v === "on";
+}
+
+let alpacaPaperSubmitChain: Promise<unknown> = Promise.resolve();
+
+function serializeAlpacaPaperSubmit<T>(fn: () => Promise<T>): Promise<T> {
+  const run = alpacaPaperSubmitChain.then(fn, fn);
+  alpacaPaperSubmitChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+export async function cancelOutstandingHmacAlpacaPaperOrders(): Promise<{
+  canceled: number;
+  productionCalled: false;
+}> {
+  const open = await listOpenAlpacaPaperOrders({ requireNetwork: true });
+  let canceled = 0;
+  for (const row of open.orders) {
+    const cid = row.clientOrderId || "";
+    if (!cid.startsWith(ALPACA_PAPER_HMAC_CLIENT_PREFIX)) continue;
+    const res = await cancelAlpacaPaperOrder({ requireNetwork: true, clientOrderId: cid });
+    if (res.ok) canceled += 1;
+  }
+  return { canceled, productionCalled: false };
 }
 
 export function alpacaPaperIexIsFresh(opts: {
@@ -102,91 +130,95 @@ export async function routeHmacSignalToAlpacaPaper(opts: {
   if (!fresh) {
     return { ...empty, filled: false, reason: "stale_or_unknown_market_data" };
   }
-  const brokerPos = await getAlpacaPaperPositionQty({ requireNetwork: true, symbol: "SPY" });
-  const side = opts.action === "buy" ? "buy" : "sell";
-  const cumulativeQty = Math.max(opts.ledgerPositionQty, brokerPos.qty);
-  if (side === "sell" && cumulativeQty <= 0) {
-    return { ...empty, filled: false, reason: "would_open_short" };
-  }
-  const qty = side === "sell" ? Math.min(opts.qty, cumulativeQty || opts.qty) : opts.qty;
-  const cash = conn.cash != null ? Math.min(opts.ledgerCash, conn.cash) : opts.ledgerCash;
-  const px = conn.spyLast && conn.spyLast > 0 ? conn.spyLast : opts.price;
-  const gate = evaluatePaperSandboxOrderGate({
-    emergencyShutdown: opts.emergencyShutdown,
-    action: side,
-    qty,
-    estimatedPrice: px,
-    maxPositionQty: opts.maxPositionQty,
-    maxNotional: opts.maxNotional,
-    currentPositionQty: cumulativeQty,
-    cash,
-    dailyFilledTrades: opts.dailyFilledTrades,
-    maxDailyTrades: opts.maxDailyTrades,
-    staleMarket: !fresh,
-    connectivityOk,
-    duplicateClientOrderId: false,
-  });
-  if (!gate.ok) {
-    return { ...empty, filled: false, reason: gate.reasons[0] || "paper_sandbox_gate" };
-  }
-
-  const existing = await getAlpacaPaperOrderByClientId({ requireNetwork: true, clientOrderId });
-  let duplicate = Boolean(existing.ok && existing.status);
-  let submitted = Boolean(duplicate);
-  if (!existing.ok) {
-    const placed = await placeAlpacaPaperOrder({
-      requireNetwork: true,
-      side,
-      qty,
-      clientOrderId,
-      type: "market",
-      timeInForce: "day",
-    });
-    duplicate = placed.reason === "paper_order_duplicate_client_id";
-    submitted = placed.ok || duplicate;
-    if (!placed.ok && !duplicate) {
-      return { ...empty, filled: false, reason: placed.reason, duplicate, submitted: false };
+  return serializeAlpacaPaperSubmit(async () => {
+    const brokerPos = await getAlpacaPaperPositionQty({ requireNetwork: true, symbol: "SPY" });
+    const side = opts.action === "buy" ? "buy" : "sell";
+    // Sell qty is capped by live Alpaca available shares, never by a higher HQ ledger qty.
+    if (side === "sell") {
+      if (!(brokerPos.qty > 0)) {
+        return { ...empty, filled: false, reason: "would_open_short" };
+      }
     }
-  }
+    const qty = side === "sell" ? Math.min(opts.qty, brokerPos.qty) : opts.qty;
+    const cash = conn.cash != null ? Math.min(opts.ledgerCash, conn.cash) : opts.ledgerCash;
+    const px = conn.spyLast && conn.spyLast > 0 ? conn.spyLast : opts.price;
+    const gate = evaluatePaperSandboxOrderGate({
+      emergencyShutdown: opts.emergencyShutdown,
+      action: side,
+      qty,
+      estimatedPrice: px,
+      maxPositionQty: opts.maxPositionQty,
+      maxNotional: opts.maxNotional,
+      currentPositionQty: side === "buy" ? Math.max(opts.ledgerPositionQty, brokerPos.qty) : brokerPos.qty,
+      cash,
+      dailyFilledTrades: opts.dailyFilledTrades,
+      maxDailyTrades: opts.maxDailyTrades,
+      staleMarket: !fresh,
+      connectivityOk,
+      duplicateClientOrderId: false,
+    });
+    if (!gate.ok) {
+      return { ...empty, filled: false, reason: gate.reasons[0] || "paper_sandbox_gate" };
+    }
 
-  const filledWait = await waitForAlpacaPaperFill({
-    requireNetwork: true,
-    clientOrderId,
-    requestedQty: qty,
-    timeoutMs: opts.timeoutMs ?? 8_000,
-    pollMs: 250,
-  });
-  const filledQty = filledWait.filledQty || 0;
-  const avg = filledWait.filledAvgPrice;
-  if (filledWait.filled && avg && avg > 0) {
+    const existing = await getAlpacaPaperOrderByClientId({ requireNetwork: true, clientOrderId });
+    let duplicate = Boolean(existing.ok && existing.status);
+    let submitted = Boolean(duplicate);
+    if (!existing.ok) {
+      const placed = await placeAlpacaPaperOrder({
+        requireNetwork: true,
+        side,
+        qty,
+        clientOrderId,
+        type: "market",
+        timeInForce: "day",
+      });
+      duplicate = placed.reason === "paper_order_duplicate_client_id";
+      submitted = placed.ok || duplicate;
+      if (!placed.ok && !duplicate) {
+        return { ...empty, filled: false, reason: placed.reason, duplicate, submitted: false };
+      }
+    }
+
+    const filledWait = await waitForAlpacaPaperFill({
+      requireNetwork: true,
+      clientOrderId,
+      requestedQty: qty,
+      timeoutMs: opts.timeoutMs ?? 8_000,
+      pollMs: 250,
+    });
+    const filledQty = filledWait.filledQty || 0;
+    const avg = filledWait.filledAvgPrice;
+    if (filledWait.filled && avg && avg > 0) {
+      return {
+        ...empty,
+        filled: true,
+        reason: duplicate ? "alpaca_paper_idempotent" : "alpaca_paper_fill",
+        duplicate,
+        submitted,
+        executedQty: filledQty || qty,
+        fillPrice: avg,
+      };
+    }
+    if (filledQty > 0 && avg && avg > 0) {
+      return {
+        ...empty,
+        filled: true,
+        partial: true,
+        reason: "alpaca_paper_partial_fill",
+        duplicate,
+        submitted,
+        executedQty: filledQty,
+        fillPrice: avg,
+      };
+    }
     return {
       ...empty,
-      filled: true,
-      reason: duplicate ? "alpaca_paper_idempotent" : "alpaca_paper_fill",
-      duplicate,
-      submitted,
-      executedQty: filledQty || qty,
-      fillPrice: avg,
-    };
-  }
-  if (filledQty > 0 && avg && avg > 0) {
-    return {
-      ...empty,
-      filled: true,
-      partial: true,
-      reason: "alpaca_paper_partial_fill",
+      filled: false,
+      reason: "alpaca_paper_pending",
       duplicate,
       submitted,
       executedQty: filledQty,
-      fillPrice: avg,
     };
-  }
-  return {
-    ...empty,
-    filled: false,
-    reason: "alpaca_paper_pending",
-    duplicate,
-    submitted,
-    executedQty: filledQty,
-  };
+  });
 }
