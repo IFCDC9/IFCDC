@@ -4,7 +4,7 @@
 **Authorization:** Founder / KeeKee — isolated **development** only  
 **Date:** 2026-12-11  
 **Status:** DEVELOPMENT — **NOT ready for production**  
-**Live trading:** DISABLED (unconditional hard-block). No brokerage credentials. No merge. No deploy. `autoDeploy` remains **false**.  
+**Live trading:** DISABLED (unconditional hard-block). No brokerage credentials. No merge. No deploy. Render Auto-Deploy is **Unknown unless probed** — do not hardcode OFF as verified.  
 **Module gate:** `AURA_CAPITAL_ENABLED` defaults **FALSE** (independent of live-trading hard-block). Flags default **off**.  
 **Paper pilot:** **LONG-ONLY** (shorts / reversals rejected).
 
@@ -187,7 +187,8 @@ Personal P&amp;L, positions, and capital alerts are **Founder-only** (email to F
 - Sidebar: **AURA Capital TCC** → `/hq/aura-capital` (badge PAPER)
 - Black-and-gold IFCDC HQ layout
 - KPIs (including realized P&amp;L / Sharpe), webhook proposal, risk/shutdown, paper ledger, audit
-- Same page panels: autonomous paper performance, observed vs AI market intelligence, risk/preservation, SPY B&amp;H analytics, isolated research (no second dashboard)
+- Operational connectivity panel: green only for verified facts (HQ health, Worker GET 405, HMAC ingest, module+paper flags, monitor running, live hard-block). Paper execution, TV-accepted signals, live brokerage, and paper cert stay pending/blocked until independently verified. Live market data, active paper trading, and real-money brokerage are separate lanes.
+- Same page panels: autonomous paper performance, observed vs AI market intelligence, risk/preservation, SPY B&amp;H analytics, isolated research (no second dashboard). Intelligence data-source labels are `observed` / `ai_generated` / `unknown`; short history is `insufficient_data`.
 
 ---
 
@@ -352,5 +353,21 @@ Integrated into **existing** `/hq/aura-capital` Command Center (`server/hq/auraC
 ### Founder notifications
 
 - `@ifcdc/notifications` only, Founder-only, deduped. Fills / significant risk / failures / daily summary. Flags default conservative (on) and can be turned off.
+
+### Operational connectivity (Command Center)
+
+`/hq/aura-capital` polls every 15s. **Green (`verified`) only when this HQ process has verified the fact.** Pending/unverified stay pending. Lanes stay distinct:
+
+| Lane | Green only if |
+|------|----------------|
+| Live market connectivity | Public Stooq (or equivalent) feed **observed** — quotes only, never brokerage |
+| Active paper trading | Genuine paper fills observed (`fills > 0`). Flags-on is not execution |
+| Real-money brokerage | **Never** in this build (`blocked`) |
+
+HMAC ingest is split: **historical** vs **current**. A pre-correction HMAC reject (`2026-12-14T01:11:34.105Z`, before Founder JSON complete `2026-12-14T01:58:00.000Z`) is historical success, not post-fix TV failure. Current ingest greens only on a fresh post-correction HMAC. Worker GET 405 / unauthorized POST 403 are current ingress probes; the Worker cannot see TradingView alert history.
+
+Dashboard deploy readiness is **separate** from paper-trading performance certification. The Command Center can be dashboard-ready with 0 fills and honest pending lanes. Paper execution greens only after genuine HMAC `paper_filled` provenance. Paper cert remains **WITHHELD** until genuine fills + Founder cert. Auto-Deploy is **Unknown** unless Render is probed — never hardcoded verified OFF.
+
+Public market data uses documented Stooq daily CSV. If Stooq returns a JavaScript challenge, status is **Unknown** (`stooq_javascript_challenge`) — fail-closed, never invented prices. Yahoo unofficial endpoints are not used.
 
 **Live trading:** still unconditionally `enabled: false` / `hardBlock: true`. No brokerage credentials. No merge. No production deploy.
