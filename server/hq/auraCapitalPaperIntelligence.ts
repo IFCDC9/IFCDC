@@ -669,7 +669,11 @@ export async function getPaperIntelligenceSnapshot(opts?: { includeMarket?: bool
     lastClose: null,
     paperEquity: analytics.equity,
   });
-  let ai = { text: "Unknown", label: "unknown" as CapitalDataLabel, status: "disabled" as const };
+  let ai: { text: string; label: CapitalDataLabel; status: "ok" | "unknown" | "disabled" } = {
+    text: "Unknown",
+    label: "unknown",
+    status: "disabled",
+  };
 
   if (opts?.includeMarket !== false) {
     const feed = await fetchObservedSpyDaily();
