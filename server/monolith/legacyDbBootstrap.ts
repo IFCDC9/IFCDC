@@ -4,6 +4,7 @@ import { ROLES, cryptoRandomId } from "./constants";
 import { getDataDir, getDbPath } from "../config/dataPaths";
 import sqlite3 from "sqlite3";
 import { open, Database } from "sqlite";
+import { configureHqSqliteConnection } from "../db";
 
 interface LegacyUser {
   id: string;
@@ -32,6 +33,7 @@ export async function initLegacyMonolithDb(founder: FounderSeedConfig): Promise<
     filename: getDbPath(),
     driver: sqlite3.Database,
   });
+  await configureHqSqliteConnection(db);
   setMonolithDb(db);
 
   await db.exec(`

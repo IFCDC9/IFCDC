@@ -14,6 +14,7 @@ import type { Request, Response } from "express";
 import sqlite3 from "sqlite3";
 import { open, Database } from "sqlite";
 import { getDataDir, getDbPath } from "../config/dataPaths";
+import { configureHqSqliteConnection } from "../db";
 
 function tokenHash(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
@@ -80,6 +81,7 @@ let resolveDb: Database | null = null;
 let resolveDbOpen: Promise<Database> | null = null;
 let tablesReady = false;
 let ensureInFlight: Promise<void> | null = null;
+let resolveOpChain: Promise<unknown> = Promise.resolve();
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -123,7 +125,8 @@ async function openResolveDb(): Promise<Database> {
       filename: getDbPath(),
       driver: sqlite3.Database,
     });
-    // Fail fast on lock contention instead of waiting forever.
+    await configureHqSqliteConnection(db);
+    // Keep a shorter wait than HQ writers so heartbeat fails closed instead of pinning the HTTP request.
     await db.exec(`PRAGMA busy_timeout = 2500;`);
     resolveDb = db;
     return db;
@@ -201,18 +204,26 @@ export async function ensureAuraResolveNodeTables(): Promise<void> {
   }
 }
 
+function serializeResolveOp<T>(fn: () => Promise<T>): Promise<T> {
+  const run = resolveOpChain.then(fn, fn);
+  resolveOpChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 async function withResolveDb<T>(label: string, fn: (db: Database) => Promise<T>): Promise<T> {
-  try {
+  return serializeResolveOp(async () => {
     await ensureAuraResolveNodeTables();
     const db = await getResolveDb();
-    return await withTimeout(fn(db), DB_OP_TIMEOUT_MS, label);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (message.includes("timed out")) {
-      await resetResolveDb(label);
-    }
-    throw err;
-  }
+    return withTimeout(fn(db), DB_OP_TIMEOUT_MS, label);
+  });
+}
+
+export async function closeResolveDbForTests(): Promise<void> {
+  await resetResolveDb("tests");
+  resolveOpChain = Promise.resolve();
 }
 
 function bearer(req: { headers: Record<string, unknown> }): string | null {
@@ -331,6 +342,10 @@ export async function authenticateAuraResolveNode(req: {
       return { nodeId: row.node_id, label: row.label };
     });
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.includes("timed out") || /SQLITE_BUSY|database is locked/i.test(message)) {
+      throw err;
+    }
     console.error("[aura-resolve] authenticate failed:", err);
     return null;
   }
