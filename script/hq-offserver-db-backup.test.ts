@@ -47,6 +47,7 @@ const sourcePath = join(sourceDir, "fixture.db");
 test.before(() => {
   for (const dir of [sourceDir, tempDir, dataDisk]) mkdirSync(dir, { recursive: true });
   const src = new Database(sourcePath);
+  src.pragma("journal_mode = WAL");
   src.exec("CREATE TABLE fixture_records (id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
   src.prepare("INSERT INTO fixture_records (label) VALUES (?)").run("local-only");
   src.close();
@@ -519,13 +520,14 @@ test("a readonly WAL connection throws before upload and a live WAL database upl
     service.indexOf("export function getDbPathForBackup"),
   );
   assert.equal(backupFn.includes("readonly: true"), false);
-  assert.match(backupFn, /new Database\(opts\.sourcePath, \{ fileMustExist: true \}\)/);
-  assert.match(backupFn, /VACUUM INTO \?/);
+  assert.match(backupFn, /snapshotSqliteConsistentIsolated/);
+  assert.match(service, /VACUUM INTO \?/);
+  assert.match(service, /DELETE_JOURNAL_SNAPSHOT_REFUSED/);
+  assert.match(service, /snapshotSqliteConsistentIsolated/);
   assert.equal(backupFn.includes(".backup("), false);
-  assert.equal(backupFn.includes("journal_mode"), false);
-  assert.equal(backupFn.includes("wal_checkpoint"), false);
+  assert.equal(service.includes("wal_checkpoint"), false);
   assert.equal(backupFn.includes("immutable"), false);
-  assert.ok(backupFn.indexOf("VACUUM INTO") < backupFn.indexOf("uploader.put"));
+  assert.ok(backupFn.indexOf("snapshotSqliteConsistentIsolated") < backupFn.indexOf("uploader.put"));
   assert.equal(backupFn.includes("copyFileSync"), false);
   assert.equal(backupFn.includes("pruneOldBackups"), false);
 
@@ -588,6 +590,7 @@ test("backup streams encryption and upload in fixed chunks and restores from the
   mkdirSync(disk);
   mkdirSync(temp);
   const src = new Database(live);
+  src.pragma("journal_mode = WAL");
   src.exec("CREATE TABLE fixture_records (id INTEGER PRIMARY KEY, label TEXT NOT NULL, payload BLOB)");
   const blob = Buffer.alloc(256 * 1024, 9);
   const insert = src.prepare("INSERT INTO fixture_records (label, payload) VALUES (?, ?)");
@@ -637,6 +640,7 @@ test("a streamed decrypt opens an isolated database and reads the known row", as
   mkdirSync(disk);
   mkdirSync(temp);
   const src = new Database(live);
+  src.pragma("journal_mode = WAL");
   src.exec("CREATE TABLE fixture_records (id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
   src.prepare("INSERT INTO fixture_records (label) VALUES (?)").run("isolated-row");
   src.close();

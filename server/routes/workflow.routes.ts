@@ -95,6 +95,7 @@ router.post("/run-due", async (req: Request, res: Response) => {
 
 router.post("/jobs/:jobKey/run", async (req: Request, res: Response) => {
   const result = await runSingleScheduledJob(req.params.jobKey, req.hqUser?.email);
+  if (!result.ok && result.status === "already_running") return res.status(409).json(result);
   if (!result.ok) return res.status(400).json(result);
   res.json(result);
 });

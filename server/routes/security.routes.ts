@@ -90,10 +90,18 @@ router.get("/backup/restore-points", async (req, res) => {
 
 router.post("/backup/snapshot", async (req: Request, res: Response) => {
   try {
+    const { isHqOffServerBackupRunning } = await import("../hq/hqBackupService");
+    if (isHqOffServerBackupRunning()) {
+      return res.status(409).json({ error: "Database backup stopped: a backup is already running", status: "already_running" });
+    }
     const snapshot = await createDatabaseBackup(req.hqUser?.email ?? "manual");
     res.status(201).json({ snapshot, status: snapshot.restoreVerified ? "verified" : "uploaded_unverified" });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message, status: "failed" });
+    const message = (err as Error).message;
+    if (message.includes("a backup is already running")) {
+      return res.status(409).json({ error: message, status: "already_running" });
+    }
+    res.status(500).json({ error: message, status: "failed" });
   }
 });
 

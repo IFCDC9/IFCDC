@@ -3,6 +3,8 @@ import https from "https";
 import os from "os";
 import path from "path";
 import crypto from "crypto";
+import { createRequire } from "node:module";
+import { Worker } from "node:worker_threads";
 import { pipeline } from "stream/promises";
 import Database from "better-sqlite3";
 import { getDb } from "../db";
@@ -28,8 +30,9 @@ const TEMP_MARGIN_BYTES = 32 * 1024 * 1024;
  * the cache. Ciphertext is fsynced every 32 MiB so dirty pages stay under the
  * 256 MiB backup budget while the plaintext snapshot is only clean cache.
  * The plaintext file is removed before the upload read. The rest of the 2 GB
- * RSS belongs to the live HQ process. Do not raise the 2.5s Aura busy timeout
- * to hide the read lock.
+ * RSS belongs to the live HQ process. VACUUM INTO runs in a worker thread so
+ * the HQ event loop keeps serving workflows, approvals, and health. Do not
+ * raise API timeouts to hide a live exclusive lock.
  */
 export const BACKUP_STREAM_CHUNK_BYTES = 1024 * 1024;
 export const BACKUP_SQLITE_CACHE_KIB = 8192;
@@ -38,6 +41,49 @@ export const BACKUP_DIRTY_SYNC_BYTES = 32 * 1024 * 1024;
 /** SigV4 payload marker. The PUT body is not hashed into one buffer before upload. */
 export const R2_UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
 const productionBackupLock = { held: false };
+
+export function isHqOffServerBackupRunning(): boolean {
+  return productionBackupLock.held;
+}
+
+async function markScheduledBackupRunning(): Promise<void> {
+  try {
+    const db = await getDb();
+    await db.run(
+      "UPDATE hq_scheduled_jobs SET last_run_status = 'running', last_error = ? WHERE job_key = 'db_backup'",
+      "Database backup snapshot is running",
+    );
+  } catch {
+    /* isolated backup tests may have no jobs table */
+  }
+}
+
+export const DELETE_JOURNAL_SNAPSHOT_REFUSED =
+  "Database backup stopped: refusing snapshot that exclusive-locks DELETE-journal live APIs";
+
+const VACUUM_INTO_WORKER_SOURCE = `
+const { parentPort, workerData } = require("worker_threads");
+const Database = require(workerData.betterSqlite3);
+const db = new Database(workerData.sourcePath, { fileMustExist: true });
+try {
+  db.pragma("cache_size = -" + workerData.cacheKib);
+  db.pragma("mmap_size = 0");
+  db.pragma("busy_timeout = 5000");
+  const mode = String(db.pragma("journal_mode", { simple: true })).toLowerCase();
+  if (mode !== "wal") {
+    throw new Error(${JSON.stringify(DELETE_JOURNAL_SNAPSHOT_REFUSED)});
+  }
+  db.prepare("VACUUM INTO ?").run(workerData.destPath);
+  parentPort.postMessage({ ok: true });
+} catch (err) {
+  const raw = err && err.message ? String(err.message) : String(err);
+  const code = err && err.code ? String(err.code) : "";
+  const safe = /[\\\\/]/.test(raw) ? (code || "unavailable") : raw.slice(0, 80);
+  parentPort.postMessage({ ok: false, message: safe, code: code });
+} finally {
+  db.close();
+}
+`;
 
 /** Names already set on Render. Older IFCDC_DB_BACKUP_* names are fallbacks only. */
 export const OFF_SERVER_BACKUP_ENV = [
@@ -229,12 +275,21 @@ async function sha256File(filePath: string): Promise<string> {
 export function configureBackupConnection(db: Database.Database): void {
   db.pragma(`cache_size = -${BACKUP_SQLITE_CACHE_KIB}`);
   db.pragma("mmap_size = 0");
+  db.pragma("busy_timeout = 5000");
+}
+
+export function assertWalSafeOnlineSnapshot(db: Database.Database): void {
+  const mode = String(db.pragma("journal_mode", { simple: true })).toLowerCase();
+  if (mode !== "wal") {
+    throw new Error(DELETE_JOURNAL_SNAPSHOT_REFUSED);
+  }
 }
 
 /**
  * Transactionally consistent snapshot of a live (including WAL) sqlite file.
  * VACUUM INTO copies committed pages into a new standalone database — never
- * a raw copy of ifcdc.db that omits -wal/-shm.
+ * a raw copy of ifcdc.db that omits -wal/-shm. DELETE journal is fail-closed:
+ * a long SHARED lock there exclusive-blocks HQ writers.
  */
 export function snapshotSqliteConsistent(sourcePath: string, destPath: string): void {
   const source = path.resolve(sourcePath);
@@ -245,6 +300,7 @@ export function snapshotSqliteConsistent(sourcePath: string, destPath: string): 
   const db = new Database(source, { fileMustExist: true });
   try {
     configureBackupConnection(db);
+    assertWalSafeOnlineSnapshot(db);
     db.prepare("VACUUM INTO ?").run(dest);
   } finally {
     db.close();
@@ -265,6 +321,47 @@ export function snapshotSqliteConsistent(sourcePath: string, destPath: string): 
   } finally {
     check.close();
   }
+}
+
+/** VACUUM INTO off the HQ event loop so workflows, approvals, and health keep serving. */
+export function snapshotSqliteConsistentIsolated(sourcePath: string, destPath: string): Promise<void> {
+  const source = path.resolve(sourcePath);
+  const dest = path.resolve(destPath);
+  if (source === dest) return Promise.reject(new Error("snapshot_refuses_same_path"));
+  if (!fs.existsSync(source)) return Promise.reject(new Error("Database file not found"));
+  if (fs.existsSync(dest)) return Promise.reject(new Error("snapshot_refuses_existing_destination"));
+  const betterSqlite3 = createRequire(import.meta.url).resolve("better-sqlite3");
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve();
+    };
+    const worker = new Worker(VACUUM_INTO_WORKER_SOURCE, {
+      eval: true,
+      workerData: {
+        sourcePath: source,
+        destPath: dest,
+        betterSqlite3,
+        cacheKib: BACKUP_SQLITE_CACHE_KIB,
+      },
+    });
+    worker.once("message", (msg: { ok?: boolean; message?: string; code?: string }) => {
+      if (msg?.ok) {
+        finish();
+        return;
+      }
+      const err = new Error(msg?.message || "VACUUM INTO worker failed") as Error & { code?: string };
+      if (msg?.code) err.code = msg.code;
+      finish(err);
+    });
+    worker.once("error", (err) => finish(err));
+    worker.once("exit", (code) => {
+      if (code !== 0) finish(new Error(`VACUUM INTO worker exit ${code}`));
+    });
+  });
 }
 
 /** Live HQ sqlite currently opened by this process. In-process restore is refuse-closed. */
@@ -596,10 +693,16 @@ export async function createOffServerDatabaseBackup(opts: {
   verifyRestored?: (input: { ciphertextPath: string; plaintextSha256: string }) => Promise<boolean> | boolean;
   lock?: { held: boolean };
   requireProductionKeyFingerprint?: boolean;
+  onStarted?: () => void | Promise<void>;
 }): Promise<OffServerBackupResult> {
   const lock = opts.lock ?? productionBackupLock;
   if (lock.held) throw new Error("Database backup stopped: a backup is already running");
   lock.held = true;
+  try {
+    await opts.onStarted?.();
+  } catch {
+    /* running status must not abort the snapshot */
+  }
   const stamp = (opts.now ?? new Date()).toISOString().replace(/[:.]/g, "-");
   const day = (opts.now ?? new Date()).toISOString().slice(0, 10);
   const plaintextPath = path.join(opts.tempDir, `ifcdc-${stamp}.db`);
@@ -629,32 +732,15 @@ export async function createOffServerDatabaseBackup(opts: {
     if (free < sourceBytes * 2 + TEMP_MARGIN_BYTES) {
       throw new Error("Database backup stopped: temporary storage cannot hold a snapshot without using the persistent data disk");
     }
-    // VACUUM INTO writes a new file and takes a read lock on the source.
-    // Plain VACUUM is not used: that path copies the result back over the
-    // live database. The online backup step masks its status with 0xff, so
-    // that call can only report primary SQLITE_IOERR.
-    let source: Database.Database | undefined;
+    // VACUUM INTO writes a new file. On WAL it is a read snapshot; on DELETE
+    // journal it exclusive-blocks HQ writers, so that mode is fail-closed.
+    // The worker keeps the HQ event loop free. Plain VACUUM is not used.
     try {
-      try {
-        source = new Database(opts.sourcePath, { fileMustExist: true });
-      } catch (err) {
-        throw backupStepFailure("open", err, "data-disk");
-      }
-      try {
-        configureBackupConnection(source);
-      } catch (err) {
-        const code = sqliteErrorCode(err);
-        if (code !== "SQLITE_READONLY" && !code.startsWith("SQLITE_READONLY_")) {
-          throw backupStepFailure("open", err, "data-disk");
-        }
-      }
-      try {
-        source.prepare("VACUUM INTO ?").run(plaintextPath);
-      } catch (err) {
-        throw backupStepFailure("backup", err, "data-disk-and-temp");
-      }
-    } finally {
-      source?.close();
+      await snapshotSqliteConsistentIsolated(opts.sourcePath, plaintextPath);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes("Database file not found")) throw err;
+      throw backupStepFailure("backup", err, "data-disk-and-temp");
     }
     try {
       await syncBackupFile(plaintextPath);
@@ -1405,6 +1491,7 @@ export async function createDatabaseBackup(triggeredBy = "system"): Promise<{
       triggeredBy,
       requireProductionKeyFingerprint: true,
       verifyRestored: async () => false,
+      onStarted: markScheduledBackupRunning,
     });
     const auditId = await audit(
       "database_backup_unverified",

@@ -413,6 +413,17 @@ export async function runSingleScheduledJob(jobKey: string, actorEmail?: string)
 
   const now = new Date().toISOString();
   try {
+    if (job.job_key === "db_backup") {
+      const { isHqOffServerBackupRunning } = await import("./hqBackupService");
+      if (isHqOffServerBackupRunning()) {
+        return {
+          ok: false,
+          jobKey,
+          error: "Database backup stopped: a backup is already running",
+          status: "already_running" as const,
+        };
+      }
+    }
     const outcome = await executeScheduledJob(job.job_key, actorEmail);
     if (job.job_key === "db_backup") {
       const record = dbBackupRunRecord({ ranAt: now, outcome });
@@ -459,6 +470,14 @@ export async function runSingleScheduledJob(jobKey: string, actorEmail?: string)
     return { ok: true, jobKey, ranAt: now };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    if (job.job_key === "db_backup" && isDbBackupOverlapError(message)) {
+      return {
+        ok: false,
+        jobKey,
+        error: message,
+        status: "already_running" as const,
+      };
+    }
     if (job.job_key === "db_backup") {
       const record = dbBackupRunRecord({ ranAt: now, error: message });
       await persistDbBackupRun(db, jobKey, record);
@@ -760,6 +779,9 @@ export async function runScheduledJobs(actorEmail?: string): Promise<{ ran: stri
       });
     } catch (err) {
       const message = (err as Error).message;
+      if (job.job_key === "db_backup" && isDbBackupOverlapError(message)) {
+        continue;
+      }
       if (job.job_key === "db_backup") {
         const record = dbBackupRunRecord({ ranAt: now, error: message });
         await persistDbBackupRun(db, job.job_key, record);

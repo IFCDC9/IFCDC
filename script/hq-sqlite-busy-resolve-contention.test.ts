@@ -19,6 +19,9 @@ test("HQ and Resolve connections enable WAL instead of raising busy_timeout", ()
   const bootstrapSource = readFileSync(BOOTSTRAP_SOURCE, "utf8");
   const backupSource = readFileSync(path.join(ROOT, "server/hq/hqBackupService.ts"), "utf8");
   const hqRoutes = readFileSync(path.join(ROOT, "server/routes/hq.routes.ts"), "utf8");
+  const workflowRoutes = readFileSync(path.join(ROOT, "server/routes/workflow.routes.ts"), "utf8");
+  const securityRoutes = readFileSync(path.join(ROOT, "server/routes/security.routes.ts"), "utf8");
+  const workflowEngine = readFileSync(path.join(ROOT, "server/hq/workflowEngine.ts"), "utf8");
   const capitalSource = readFileSync(path.join(ROOT, "server/hq/auraCapitalIntelligence.ts"), "utf8");
   assert.match(dbSource, /PRAGMA journal_mode = WAL/);
   assert.match(dbSource, /configureHqSqliteConnection/);
@@ -30,7 +33,11 @@ test("HQ and Resolve connections enable WAL instead of raising busy_timeout", ()
   assert.equal(/if \(message\.includes\("timed out"\)\) \{\s*await resetResolveDb/m.test(resolveSource), false);
   assert.match(resolveSource, /SQLITE_BUSY/);
   assert.match(backupSource, /export function snapshotSqliteConsistent/);
+  assert.match(backupSource, /snapshotSqliteConsistentIsolated/);
   assert.match(backupSource, /VACUUM INTO \?/);
+  assert.match(backupSource, /DELETE_JOURNAL_SNAPSHOT_REFUSED/);
+  assert.match(backupSource, /new Worker/);
+  assert.equal(backupSource.includes("wal_checkpoint"), false);
   const restoreFn = backupSource.slice(
     backupSource.indexOf("export async function restoreFromBackup"),
     backupSource.indexOf("export function storedEvidenceFromKnownRecord"),
@@ -45,6 +52,10 @@ test("HQ and Resolve connections enable WAL instead of raising busy_timeout", ()
     hqRoutes.slice(hqRoutes.indexOf('router.post("/aura/resolve/node/heartbeat"')),
     /res.status\(503\)/,
   );
+  assert.match(workflowRoutes, /already_running/);
+  assert.match(securityRoutes, /already_running/);
+  assert.match(workflowEngine, /isHqOffServerBackupRunning/);
+  assert.match(workflowEngine, /isDbBackupOverlapError/);
   const copyHelper = capitalSource.slice(
     capitalSource.indexOf("async function copySqliteAtomicNoOverwrite"),
     capitalSource.indexOf("export async function backupCapitalPaperSqlite"),
@@ -149,6 +160,52 @@ test("overlapping Resolve heartbeats and concurrent HQ writes do not SQLITE_BUSY
   }
 
   await resolve.closeResolveDbForTests();
+  await closeDbForTests();
+});
+
+test("DELETE-journal snapshot is fail-closed and WAL VACUUM INTO does not block HQ reads", async () => {
+  const Database = (await import("better-sqlite3")).default;
+  const {
+    snapshotSqliteConsistent,
+    snapshotSqliteConsistentIsolated,
+    DELETE_JOURNAL_SNAPSHOT_REFUSED,
+  } = await import("../server/hq/hqBackupService.ts");
+
+  const deleteDir = mkdtempSync(path.join(os.tmpdir(), "ifcdc-delete-journal-"));
+  const deleteDb = path.join(deleteDir, "delete.db");
+  const blockedDest = path.join(deleteDir, "blocked.db");
+  const src = new Database(deleteDb);
+  src.pragma("journal_mode = DELETE");
+  src.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  src.close();
+  assert.throws(() => snapshotSqliteConsistent(deleteDb, blockedDest), (err: unknown) => {
+    assert.match(err instanceof Error ? err.message : "", new RegExp(DELETE_JOURNAL_SNAPSHOT_REFUSED));
+    return true;
+  });
+  assert.equal(existsSync(blockedDest), false);
+  rmSync(deleteDir, { recursive: true, force: true });
+
+  const { getDb, closeDbForTests } = await import("../server/db.ts");
+  const db = await getDb();
+  await db.exec("CREATE TABLE IF NOT EXISTS hq_backup_isolation (id INTEGER PRIMARY KEY, note TEXT)");
+  await db.run("INSERT INTO hq_backup_isolation (id, note) VALUES (?, ?)", 1, "live");
+  const live = path.join(dataDir, "ifcdc.db");
+  const snapDir = mkdtempSync(path.join(os.tmpdir(), "ifcdc-wal-iso-"));
+  const dest = path.join(snapDir, "snap.db");
+  let hqMs = 0;
+  const vacuum = snapshotSqliteConsistentIsolated(live, dest);
+  const hq = (async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    const t0 = Date.now();
+    const row = await db.get<{ n: number }>("SELECT COUNT(*) as n FROM hq_backup_isolation");
+    hqMs = Date.now() - t0;
+    assert.ok(Number(row?.n) >= 1);
+    await db.run("INSERT INTO hq_backup_isolation (note) VALUES (?)", "during-vacuum");
+  })();
+  await Promise.all([vacuum, hq]);
+  assert.ok(hqMs < 1000, `HQ query blocked ${hqMs}ms during snapshot`);
+  assert.equal(existsSync(dest), true);
+  rmSync(snapDir, { recursive: true, force: true });
   await closeDbForTests();
 });
 
