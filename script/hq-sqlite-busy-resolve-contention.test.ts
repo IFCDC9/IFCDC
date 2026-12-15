@@ -56,6 +56,13 @@ test("HQ and Resolve connections enable WAL instead of raising busy_timeout", ()
   assert.match(securityRoutes, /already_running/);
   assert.match(workflowEngine, /isHqOffServerBackupRunning/);
   assert.match(workflowEngine, /isDbBackupOverlapError/);
+  const markRunning = backupSource.slice(
+    backupSource.indexOf("async function markScheduledBackupRunning"),
+    backupSource.indexOf("export const DELETE_JOURNAL_SNAPSHOT_REFUSED"),
+  );
+  assert.match(markRunning, /last_run_status = 'running'/);
+  assert.equal(markRunning.includes("last_run_at"), false);
+  assert.match(securityRoutes, /status: "already_running"/);
   const copyHelper = capitalSource.slice(
     capitalSource.indexOf("async function copySqliteAtomicNoOverwrite"),
     capitalSource.indexOf("export async function backupCapitalPaperSqlite"),

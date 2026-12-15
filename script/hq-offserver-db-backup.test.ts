@@ -311,6 +311,8 @@ test("the scheduled backup function does not copy onto the persistent backup dir
   assert.ok(fn.indexOf("assertProductionBackupKeyFingerprint") < fn.indexOf("createOffServerDatabaseBackup"));
   assert.ok(fn.indexOf("assertProductionBackupKeyFingerprint") < fn.indexOf("r2BackupUploader"));
   assert.match(fn, /requireProductionKeyFingerprint: true/);
+  assert.match(fn, /recordDbBackupUploadOnJob/);
+  assert.equal(fn.includes("last_run_status = 'success'"), false);
   assert.match(source, /R2_BUCKET_NAME/);
   assert.match(source, /R2_ACCOUNT_ID/);
   assert.match(source, /R2_ACCESS_KEY_ID/);
@@ -435,6 +437,27 @@ test("Create Backup Now shows the snapshot result and does not mark the schedule
   assert.equal(page.includes("/jobs/"), false);
   assert.equal(page.includes("run-scheduled"), false);
   assert.equal(page.includes("last_run_status = 'success'"), false);
+  assert.match(page, /label=\{backup\.uploadAuthorization\.enabled \? "AUTHORIZED" : "AUTHORIZED OFF"\}/);
+});
+
+test("Workflow Automation separates runtime authorization from historical skip status", () => {
+  const page = readFileSync(new URL("../client/src/pages/hq/WorkflowAutomationPage.tsx", import.meta.url), "utf8");
+  const engine = readFileSync(new URL("../server/hq/workflowEngine.ts", import.meta.url), "utf8");
+  assert.match(page, /function dbBackupAuthorizationBadge/);
+  assert.match(page, /function dbBackupUploadBadge/);
+  assert.match(page, /label: "AUTHORIZED"/);
+  assert.match(page, /label: "AUTHORIZED OFF"/);
+  assert.match(page, /label: "SUCCESS"/);
+  assert.match(page, /label="ENABLED"/);
+  assert.equal(page.includes('job.runStatus === "skipped_unauthorized" ? "Authorized off"'), false);
+  assert.match(page, /uploadExecution\?\.confirmed === true/);
+  assert.match(engine, /export function buildDbBackupOperationalStatus/);
+  assert.match(engine, /source: "runtime_flag"/);
+  assert.match(engine, /reconcileDbBackupJobFromEvidence/);
+  assert.match(engine, /recordDbBackupUploadOnJob/);
+  const reconcileFn = engine.slice(engine.indexOf("export async function reconcileDbBackupJobFromEvidence"), engine.indexOf("async function dbBackupOperationalForRow"));
+  assert.equal(reconcileFn.includes("createDatabaseBackup"), false);
+  assert.equal(reconcileFn.includes("/backup/snapshot"), false);
 });
 
 test("a supplied sqlite code is kept with its step and is not a reproduced disk I/O error", () => {

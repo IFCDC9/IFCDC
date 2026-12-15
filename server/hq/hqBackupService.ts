@@ -1497,6 +1497,16 @@ export async function createDatabaseBackup(triggeredBy = "system"): Promise<{
       "database_backup_unverified",
       `object=${result.objectKey} plaintext_sha256=${result.plaintextSha256} ciphertext_sha256=${result.ciphertextSha256} restoreVerified=false`,
     );
+    try {
+      const { recordDbBackupUploadOnJob } = await import("./workflowEngine");
+      await recordDbBackupUploadOnJob({
+        objectKey: result.objectKey,
+        auditId,
+        ranAt: capturedAtFromOffServerObjectKey(result.objectKey) ?? undefined,
+      });
+    } catch {
+      /* job-row refresh must not fail the uploaded snapshot */
+    }
     return {
       id: result.objectKey,
       filename: result.objectKey,
@@ -1693,6 +1703,12 @@ export async function getBackupHealth(opts?: {
   const independentlyVerified = latestIndependentlyVerifiedEvidence(offServerEvidence)
     ?? storedEvidenceFromKnownRecord(INDEPENDENTLY_VERIFIED_DEC9_V2_BACKUP);
   const listedKeys = opts?.listedObjectKeys ?? [];
+  try {
+    const { reconcileDbBackupJobFromEvidence } = await import("./workflowEngine");
+    await reconcileDbBackupJobFromEvidence({ listedObjectKeys: listedKeys });
+  } catch {
+    /* health still returns runtime authorization and evidence catalogs */
+  }
   const listedUnverified = listedUnverifiedV2ObjectKeys(
     listedKeys,
     new Set(offServerEvidence.map((item) => item.objectKey)),

@@ -50,7 +50,11 @@ const SecurityCenterPage: React.FC = () => {
   const backupClickLock = useRef(false);
   const createBackup = useMutation({
     mutationFn: securityApi.createBackup,
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["security-restore-points"] }); qc.invalidateQueries({ queryKey: ["security-dashboard"] }); },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["security-restore-points"] });
+      qc.invalidateQueries({ queryKey: ["security-dashboard"] });
+      qc.invalidateQueries({ queryKey: ["workflow-dashboard"] });
+    },
     onSettled: () => { backupClickLock.current = false; },
   });
   const revokeSession = useMutation({
@@ -174,9 +178,15 @@ const SecurityCenterPage: React.FC = () => {
             <HqPanel title="Backup Health" subtitle={backup?.status ?? "—"}>
               <p className="hq-muted-text">{backup?.message}</p>
               {backup?.uploadAuthorization && (
-                <p className="hq-muted-text" style={{ fontSize: "0.8rem" }}>
-                  Upload authorization: {backup.uploadAuthorization.enabled ? "authorized" : "authorized-off"} · {backup.uploadAuthorization.outage ? "outage" : "not an infrastructure outage"}
-                </p>
+                <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center", marginTop: "0.5rem" }}>
+                  <StatusBadge
+                    label={backup.uploadAuthorization.enabled ? "AUTHORIZED" : "AUTHORIZED OFF"}
+                    variant={backup.uploadAuthorization.enabled ? "success" : "muted"}
+                  />
+                  <p className="hq-muted-text" style={{ fontSize: "0.8rem", margin: 0 }}>
+                    Upload authorization: {backup.uploadAuthorization.enabled ? "authorized" : "authorized-off"} · {backup.uploadAuthorization.outage ? "outage" : "not an infrastructure outage"}
+                  </p>
+                </div>
               )}
               {backup?.v2ObjectPrefix && (
                 <p style={{ fontSize: "0.75rem", color: "var(--hq-text-dim)" }}>

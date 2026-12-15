@@ -34,6 +34,34 @@ function jobStatusVariant(status?: string): "success" | "warning" | "danger" | "
   return "warning";
 }
 
+function dbBackupAuthorizationBadge(job: { backupOperational?: { uploadAuthorization?: { enabled?: boolean } } | null }): {
+  label: string;
+  variant: "success" | "danger" | "muted";
+} {
+  if (job.backupOperational?.uploadAuthorization?.enabled === true) {
+    return { label: "AUTHORIZED", variant: "success" };
+  }
+  if (job.backupOperational?.uploadAuthorization?.enabled === false) {
+    return { label: "AUTHORIZED OFF", variant: "muted" };
+  }
+  return { label: "AUTHORIZED unknown", variant: "muted" };
+}
+
+function dbBackupUploadBadge(job: {
+  backupOperational?: { uploadExecution?: { confirmed?: boolean; historicalLastRunStatus?: string | null } } | null;
+  runStatus?: string;
+}): { label: string; variant: "success" | "warning" | "danger" | "muted" } {
+  if (job.backupOperational?.uploadExecution?.confirmed === true) {
+    return { label: "SUCCESS", variant: "success" };
+  }
+  const historical = job.backupOperational?.uploadExecution?.historicalLastRunStatus ?? job.runStatus;
+  if (historical === "failed") return { label: "Failed", variant: "danger" };
+  if (historical === "running") return { label: "Running", variant: "warning" };
+  if (historical === "skipped_unauthorized") return { label: "Last run skipped", variant: "muted" };
+  if (historical === "never_run") return { label: "Ready", variant: "muted" };
+  return { label: "Upload unverified", variant: "warning" };
+}
+
 const WorkflowAutomationPage: React.FC = () => {
   const qc = useQueryClient();
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -53,6 +81,7 @@ const WorkflowAutomationPage: React.FC = () => {
   const invalidateAll = () => {
     qc.invalidateQueries({ queryKey: ["workflow-dashboard"] });
     qc.invalidateQueries({ queryKey: ["hq-approval-tasks"] });
+    qc.invalidateQueries({ queryKey: ["security-dashboard"] });
     if (expandedId) qc.invalidateQueries({ queryKey: ["workflow-steps", expandedId] });
   };
 
@@ -191,7 +220,16 @@ const WorkflowAutomationPage: React.FC = () => {
               <p className="hq-muted-text" style={{ padding: "1rem 0" }}>No scheduled jobs configured.</p>
             ) : (
               <ul className="hq-activity-list">
-                {(data?.jobs ?? []).map((job) => (
+                {(data?.jobs ?? []).map((job) => {
+                  const isDbBackup = job.job_key === "db_backup";
+                  const authBadge = isDbBackup ? dbBackupAuthorizationBadge(job) : null;
+                  const uploadBadge = isDbBackup ? dbBackupUploadBadge(job) : null;
+                  const integrity = job.backupOperational?.databaseIntegrity ?? job.backupSnapshot?.databaseIntegrity;
+                  const recovery = job.backupOperational?.disasterRecovery;
+                  const showUnauthorizedError = Boolean(job.lastError)
+                    && job.lastError !== "Off-server backup uploaded. Isolated restore has not been approved."
+                    && !(isDbBackup && authBadge?.label === "AUTHORIZED");
+                  return (
                   <li key={job.id} className="hq-activity-item" style={{ alignItems: "flex-start" }}>
                     <Workflow size={14} style={{ color: "var(--hq-gold)", flexShrink: 0, marginTop: 4 }} />
                     <div className="hq-activity-content" style={{ flex: 1 }}>
@@ -208,7 +246,17 @@ const WorkflowAutomationPage: React.FC = () => {
                             <li key={line}>{line}</li>
                           ))}
                         </ul>
-                      ) : job.lastError && job.lastError !== "Off-server backup uploaded. Isolated restore has not been approved." ? (
+                      ) : isDbBackup && (job.backupOperational?.uploadExecution.objectKey || recovery) ? (
+                        <ul className="hq-muted-text" style={{ fontSize: "0.75rem", margin: "0.35rem 0 0", paddingLeft: "1.1rem" }}>
+                          {job.backupOperational?.uploadExecution.objectKey ? (
+                            <li>Object: {job.backupOperational.uploadExecution.objectKey}</li>
+                          ) : null}
+                          <li>Database integrity: {integrity ?? "unknown"}</li>
+                          <li>Application recovery: {recovery?.applicationRecovery ?? "pending"}</li>
+                          <li>Off-server restore verified: {recovery?.offServerRestoreVerified ? "true" : "false"}</li>
+                          <li>Full recovery: {recovery?.fullRecoveryVerified ? "true" : "false"}</li>
+                        </ul>
+                      ) : showUnauthorizedError ? (
                         <div style={{ color: "var(--hq-danger)", fontSize: "0.75rem", marginTop: "0.25rem" }}>
                           {job.lastError}
                         </div>
@@ -240,12 +288,23 @@ const WorkflowAutomationPage: React.FC = () => {
                         </button>
                       </div>
                     </div>
+                    {isDbBackup && authBadge && uploadBadge ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem", alignItems: "flex-end" }}>
+                        <StatusBadge label={authBadge.label} variant={authBadge.variant} />
+                        {job.enabled && authBadge.label === "AUTHORIZED" ? (
+                          <StatusBadge label="ENABLED" variant="success" />
+                        ) : null}
+                        <StatusBadge label={uploadBadge.label} variant={uploadBadge.variant} />
+                      </div>
+                    ) : (
                     <StatusBadge
-                      label={job.runStatus === "failed" ? "Failed" : job.runStatus === "skipped_unauthorized" ? "Authorized off" : job.enabled ? (job.runStatus === "never_run" ? "Ready" : "Enabled") : "Off"}
+                      label={job.runStatus === "failed" ? "Failed" : job.enabled ? (job.runStatus === "never_run" ? "Ready" : "Enabled") : "Off"}
                       variant={job.enabled ? jobStatusVariant(job.runStatus) : "muted"}
                     />
+                    )}
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             )}
           </HqPanel>

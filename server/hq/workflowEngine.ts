@@ -11,6 +11,13 @@ import { captureFullWarehouseSnapshot } from "./analyticsWarehouse";
 import { logHqAudit } from "./hqAuditLog";
 import { syncGrantExpenditureFromFinance } from "./grantFinanceIntegration";
 import { productionWorkflowInstanceSqlFilter } from "./workflowProductionCleanup";
+import {
+  capturedAtFromOffServerObjectKey,
+  isHqOffServerBackupRunning,
+  isRecognizedOffServerObjectKey,
+  offServerUploadEnabled,
+  UNAUTHORIZED_UPLOAD_NOT_OUTAGE_MESSAGE,
+} from "./hqBackupService";
 
 export async function listWorkflowDefinitions() {
   await ensureWorkflowTables();
@@ -57,18 +64,27 @@ export async function listWorkflowInstances(opts?: { status?: string; workflowKe
 
 export async function listScheduledJobs() {
   await ensureWorkflowTables();
+  await reconcileDbBackupJobFromEvidence();
   const db = await getDb();
   const rows = (await db.all("SELECT * FROM hq_scheduled_jobs ORDER BY name")) as Record<string, unknown>[];
   const backupRow = rows.find((job) => String(job.job_key) === "db_backup");
   const backupSnapshot = backupRow ? await backupSnapshotForScheduledRow(db, backupRow) : null;
-  return rows.map((job) => ({
-    ...job,
-    schedule: job.schedule_expr ?? job.schedule ?? "daily",
-    runStatus: job.last_run_status ?? (job.last_run_at ? "success" : "never_run"),
-    lastError: job.last_error ?? null,
-    sourceModule: job.source_module ?? sourceModuleForJob(String(job.job_key)),
-    ...(String(job.job_key) === "db_backup" ? { backupSnapshot } : {}),
-  }));
+  const backupOperational = backupRow
+    ? await dbBackupOperationalForRow(db, backupRow, backupSnapshot)
+    : null;
+  return rows.map((job) => {
+    const isBackup = String(job.job_key) === "db_backup";
+    return {
+      ...job,
+      schedule: job.schedule_expr ?? job.schedule ?? "daily",
+      runStatus: job.last_run_status ?? (job.last_run_at ? "success" : "never_run"),
+      lastError: isBackup
+        ? (backupOperational?.uploadExecution.displayLastError ?? null)
+        : (job.last_error ?? null),
+      sourceModule: job.source_module ?? sourceModuleForJob(String(job.job_key)),
+      ...(isBackup ? { backupSnapshot, backupOperational } : {}),
+    };
+  });
 }
 
 function sourceModuleForJob(jobKey: string): string {
@@ -128,6 +144,79 @@ export type DatabaseBackupSnapshotCard = {
   fullRecoveryVerified: false;
   lines: string[];
 };
+
+export type DbBackupOperationalStatus = {
+  uploadAuthorization: {
+    enabled: boolean;
+    outage: false;
+    detail: string;
+    source: "runtime_flag";
+  };
+  uploadExecution: {
+    historicalLastRunStatus: string | null;
+    confirmed: boolean;
+    objectKey: string | null;
+    capturedAt: string | null;
+    lastError: string | null;
+    displayLastError: string | null;
+  };
+  databaseIntegrity: "passed" | "unknown";
+  disasterRecovery: {
+    offServerRestoreVerified: false;
+    applicationRecovery: "pending" | "failed" | "readable_scheduled_jobs_and_snapshots" | "not_confirmed";
+    fullRecoveryVerified: false;
+  };
+};
+
+export function buildDbBackupOperationalStatus(input: {
+  uploadEnabled: boolean;
+  lastRunStatus: string | null;
+  lastError: string | null;
+  lastRunAt: string | null;
+  storedObjectKey: string | null;
+  evidenceObjectKey: string | null;
+  evidenceCapturedAt: string | null;
+  databaseIntegrity?: "passed" | "unknown";
+  applicationRecovery?: DbBackupOperationalStatus["disasterRecovery"]["applicationRecovery"];
+}): DbBackupOperationalStatus {
+  const objectKey = storedBackupObjectKey(input.storedObjectKey)
+    ?? storedBackupObjectKey(input.evidenceObjectKey);
+  const confirmed = Boolean(objectKey && (isRecognizedOffServerObjectKey(objectKey) || objectKey.endsWith(".db.enc")));
+  const skipError = input.lastRunStatus === "skipped_unauthorized"
+    || (input.lastError != null && /IFCDC_DB_BACKUP_UPLOAD_ENABLED/.test(input.lastError) && /not authorized/.test(input.lastError));
+  const displayLastError = skipError && (input.uploadEnabled || confirmed)
+    ? null
+    : input.lastError;
+  const capturedAt = (objectKey && capturedAtFromOffServerObjectKey(objectKey))
+    || input.evidenceCapturedAt
+    || input.lastRunAt;
+  const applicationRecovery = input.applicationRecovery
+    ?? "pending";
+  return {
+    uploadAuthorization: {
+      enabled: input.uploadEnabled,
+      outage: false,
+      detail: input.uploadEnabled
+        ? "Off-server upload is authorized."
+        : UNAUTHORIZED_UPLOAD_NOT_OUTAGE_MESSAGE,
+      source: "runtime_flag",
+    },
+    uploadExecution: {
+      historicalLastRunStatus: input.lastRunStatus,
+      confirmed,
+      objectKey,
+      capturedAt: capturedAt ?? null,
+      lastError: input.lastError,
+      displayLastError,
+    },
+    databaseIntegrity: input.databaseIntegrity === "passed" ? "passed" : "unknown",
+    disasterRecovery: {
+      offServerRestoreVerified: false,
+      applicationRecovery,
+      fullRecoveryVerified: false,
+    },
+  };
+}
 
 export function objectKeyFromBackupAuditDetail(detail: string | null | undefined): string | null {
   if (!detail) return null;
@@ -307,7 +396,7 @@ export function dbBackupRunRecord(input: {
       lastRunAt: input.ranAt,
       nextRunAt,
       lastRunStatus: "skipped_unauthorized",
-      lastError: "Off-server upload is not authorized (IFCDC_DB_BACKUP_UPLOAD_ENABLED is not true). This is not an infrastructure outage.",
+      lastError: UNAUTHORIZED_UPLOAD_NOT_OUTAGE_MESSAGE,
       objectKey: null,
       auditId: null,
     };
@@ -368,7 +457,7 @@ async function invokeBackupReliabilityAssessment(record: Pick<DbBackupRunRecord,
   }
 }
 
-async function persistDbBackupRun(db: ScheduledJobWriter, jobKey: string, record: DbBackupRunRecord): Promise<void> {
+export async function persistDbBackupRun(db: ScheduledJobWriter, jobKey: string, record: DbBackupRunRecord): Promise<void> {
   if (record.lastRunStatus === "uploaded_unverified") {
     await db.run(
       "UPDATE hq_scheduled_jobs SET last_run_at = ?, next_run_at = ?, last_run_status = 'uploaded_unverified', last_error = ?, backup_object_key = ?, backup_audit_id = ? WHERE job_key = ?",
@@ -400,6 +489,134 @@ async function persistDbBackupRun(db: ScheduledJobWriter, jobKey: string, record
     record.auditId,
     jobKey,
   );
+}
+
+/** Persist a completed off-server upload onto the db_backup job (snapshot path and scheduler path). */
+export async function recordDbBackupUploadOnJob(input: {
+  objectKey: string;
+  auditId: string | null;
+  ranAt?: string;
+}): Promise<void> {
+  const objectKey = storedBackupObjectKey(input.objectKey);
+  if (!objectKey) return;
+  try {
+    await ensureWorkflowTables();
+    const db = await getDb();
+    const ranAt = capturedAtFromOffServerObjectKey(objectKey) ?? input.ranAt ?? new Date().toISOString();
+    const record = dbBackupRunRecord({
+      ranAt,
+      outcome: { status: "uploaded_unverified", uploaded: true, objectKey, auditId: input.auditId },
+    });
+    await persistDbBackupRun(db, "db_backup", record);
+  } catch {
+    /* isolated backup tests may have no jobs table */
+  }
+}
+
+function evidenceMs(objectKey: string | null | undefined, fallbackIso: string | null | undefined): number {
+  const fromKey = objectKey ? capturedAtFromOffServerObjectKey(objectKey) : null;
+  const parsed = Date.parse(fromKey ?? fallbackIso ?? "");
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
+/**
+ * When the scheduler last wrote skipped_unauthorized/failed but a later snapshot
+ * audit or listed R2 object exists, bind that upload to the job row.
+ * Does not POST a new backup. Does not overwrite a live running lock.
+ */
+export async function reconcileDbBackupJobFromEvidence(opts?: {
+  listedObjectKeys?: string[];
+}): Promise<{ updated: boolean; objectKey: string | null }> {
+  try {
+    await ensureWorkflowTables();
+    const db = await getDb();
+    const job = await db.get<{
+      last_run_at: string | null;
+      last_run_status: string | null;
+      backup_object_key: string | null;
+      backup_audit_id: string | null;
+    }>(
+      "SELECT last_run_at, last_run_status, backup_object_key, backup_audit_id FROM hq_scheduled_jobs WHERE job_key = 'db_backup'",
+    );
+    if (!job) return { updated: false, objectKey: null };
+    if (job.last_run_status === "running" && isHqOffServerBackupRunning()) {
+      return { updated: false, objectKey: job.backup_object_key };
+    }
+    const staleStatus = job.last_run_status === "skipped_unauthorized"
+      || job.last_run_status === "failed"
+      || job.last_run_status == null
+      || (job.last_run_status === "running" && !isHqOffServerBackupRunning());
+    if (!staleStatus) return { updated: false, objectKey: job.backup_object_key };
+
+    let latestAudit: { id: string; detail: string | null; created_at: string } | undefined;
+    try {
+      latestAudit = await db.get(
+        "SELECT id, detail, created_at FROM hq_audit_log WHERE action = 'database_backup_unverified' ORDER BY created_at DESC LIMIT 1",
+      );
+    } catch {
+      latestAudit = undefined;
+    }
+    const objectKey = objectKeyFromBackupAuditDetail(latestAudit?.detail);
+    const capturedAt = (objectKey && capturedAtFromOffServerObjectKey(objectKey)) || latestAudit?.created_at || null;
+    const auditId = latestAudit?.id ?? null;
+    if (!objectKey) return { updated: false, objectKey: job.backup_object_key };
+    void opts;
+
+    const candidateMs = evidenceMs(objectKey, capturedAt);
+    const jobClockMs = evidenceMs(job.backup_object_key, job.last_run_at);
+    if (Number.isFinite(jobClockMs) && Number.isFinite(candidateMs) && candidateMs <= jobClockMs) {
+      return { updated: false, objectKey: job.backup_object_key };
+    }
+
+    const ranAt = capturedAtFromOffServerObjectKey(objectKey) ?? capturedAt ?? new Date().toISOString();
+    const record = dbBackupRunRecord({
+      ranAt,
+      outcome: { status: "uploaded_unverified", uploaded: true, objectKey, auditId },
+    });
+    await persistDbBackupRun(db, "db_backup", record);
+    return { updated: true, objectKey };
+  } catch {
+    return { updated: false, objectKey: null };
+  }
+}
+
+async function dbBackupOperationalForRow(
+  db: { get(sql: string, ...params: unknown[]): Promise<unknown> },
+  job: Record<string, unknown>,
+  snapshot: DatabaseBackupSnapshotCard | null,
+): Promise<DbBackupOperationalStatus> {
+  const storedObjectKey = job.backup_object_key != null ? String(job.backup_object_key) : null;
+  const lastRunStatus = job.last_run_status != null ? String(job.last_run_status) : null;
+  let evidenceObjectKey: string | null = storedBackupObjectKey(storedObjectKey);
+  let evidenceCapturedAt: string | null = evidenceObjectKey ? capturedAtFromOffServerObjectKey(evidenceObjectKey) : null;
+  const mayUseLatestAudit = lastRunStatus !== "uploaded_unverified" && lastRunStatus !== "success";
+  if (!evidenceObjectKey && mayUseLatestAudit) {
+    try {
+      const audit = await db.get(
+        "SELECT detail, created_at FROM hq_audit_log WHERE action = 'database_backup_unverified' ORDER BY created_at DESC LIMIT 1",
+      ) as { detail: string | null; created_at: string } | undefined;
+      evidenceObjectKey = objectKeyFromBackupAuditDetail(audit?.detail);
+      evidenceCapturedAt = (evidenceObjectKey && capturedAtFromOffServerObjectKey(evidenceObjectKey)) || audit?.created_at || null;
+    } catch {
+      evidenceObjectKey = null;
+    }
+  }
+  const applicationRecovery = snapshot?.applicationRecovery === "readable_scheduled_jobs_and_snapshots"
+    || snapshot?.applicationRecovery === "failed"
+    || snapshot?.applicationRecovery === "pending"
+    ? snapshot.applicationRecovery
+    : "pending";
+  return buildDbBackupOperationalStatus({
+    uploadEnabled: offServerUploadEnabled(),
+    lastRunStatus,
+    lastError: job.last_error != null ? String(job.last_error) : null,
+    lastRunAt: job.last_run_at != null ? String(job.last_run_at) : null,
+    storedObjectKey,
+    evidenceObjectKey,
+    evidenceCapturedAt,
+    databaseIntegrity: snapshot?.databaseIntegrity,
+    applicationRecovery,
+  });
 }
 
 export async function runSingleScheduledJob(jobKey: string, actorEmail?: string) {

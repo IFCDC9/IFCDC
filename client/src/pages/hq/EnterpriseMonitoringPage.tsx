@@ -246,10 +246,23 @@ const EnterpriseMonitoringPage: React.FC = () => {
                           {j.lastError ? ` · ${j.lastError}` : ""}
                         </div>
                       </div>
+                      {j.key === "db_backup" ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem", alignItems: "flex-end" }}>
+                          <StatusBadge
+                            label={j.uploadAuthorizationEnabled === true ? "AUTHORIZED" : j.uploadAuthorizationEnabled === false ? "AUTHORIZED OFF" : "AUTHORIZED unknown"}
+                            variant={j.uploadAuthorizationEnabled === true ? "success" : "muted"}
+                          />
+                          <StatusBadge
+                            label={j.uploadConfirmed === true ? "SUCCESS" : j.runStatus === "failed" ? "Failed" : j.runStatus}
+                            variant={j.uploadConfirmed === true ? "success" : j.runStatus === "failed" ? "danger" : "muted"}
+                          />
+                        </div>
+                      ) : (
                       <StatusBadge
                         label={j.runStatus}
-                        variant={j.runStatus === "failed" ? "danger" : j.runStatus === "skipped_unauthorized" ? "muted" : j.runStatus === "success" ? "success" : "muted"}
+                        variant={j.runStatus === "failed" ? "danger" : j.runStatus === "success" ? "success" : "muted"}
                       />
+                      )}
                     </li>
                   ))}
                 </ul>
