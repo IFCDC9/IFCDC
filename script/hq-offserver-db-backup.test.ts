@@ -47,6 +47,7 @@ const sourcePath = join(sourceDir, "fixture.db");
 test.before(() => {
   for (const dir of [sourceDir, tempDir, dataDisk]) mkdirSync(dir, { recursive: true });
   const src = new Database(sourcePath);
+  src.pragma("journal_mode = WAL");
   src.exec("CREATE TABLE fixture_records (id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
   src.prepare("INSERT INTO fixture_records (label) VALUES (?)").run("local-only");
   src.close();
@@ -310,6 +311,8 @@ test("the scheduled backup function does not copy onto the persistent backup dir
   assert.ok(fn.indexOf("assertProductionBackupKeyFingerprint") < fn.indexOf("createOffServerDatabaseBackup"));
   assert.ok(fn.indexOf("assertProductionBackupKeyFingerprint") < fn.indexOf("r2BackupUploader"));
   assert.match(fn, /requireProductionKeyFingerprint: true/);
+  assert.match(fn, /recordDbBackupUploadOnJob/);
+  assert.equal(fn.includes("last_run_status = 'success'"), false);
   assert.match(source, /R2_BUCKET_NAME/);
   assert.match(source, /R2_ACCOUNT_ID/);
   assert.match(source, /R2_ACCESS_KEY_ID/);
@@ -434,6 +437,27 @@ test("Create Backup Now shows the snapshot result and does not mark the schedule
   assert.equal(page.includes("/jobs/"), false);
   assert.equal(page.includes("run-scheduled"), false);
   assert.equal(page.includes("last_run_status = 'success'"), false);
+  assert.match(page, /label=\{backup\.uploadAuthorization\.enabled \? "AUTHORIZED" : "AUTHORIZED OFF"\}/);
+});
+
+test("Workflow Automation separates runtime authorization from historical skip status", () => {
+  const page = readFileSync(new URL("../client/src/pages/hq/WorkflowAutomationPage.tsx", import.meta.url), "utf8");
+  const engine = readFileSync(new URL("../server/hq/workflowEngine.ts", import.meta.url), "utf8");
+  assert.match(page, /function dbBackupAuthorizationBadge/);
+  assert.match(page, /function dbBackupUploadBadge/);
+  assert.match(page, /label: "AUTHORIZED"/);
+  assert.match(page, /label: "AUTHORIZED OFF"/);
+  assert.match(page, /label: "SUCCESS"/);
+  assert.match(page, /label="ENABLED"/);
+  assert.equal(page.includes('job.runStatus === "skipped_unauthorized" ? "Authorized off"'), false);
+  assert.match(page, /uploadExecution\?\.confirmed === true/);
+  assert.match(engine, /export function buildDbBackupOperationalStatus/);
+  assert.match(engine, /source: "runtime_flag"/);
+  assert.match(engine, /reconcileDbBackupJobFromEvidence/);
+  assert.match(engine, /recordDbBackupUploadOnJob/);
+  const reconcileFn = engine.slice(engine.indexOf("export async function reconcileDbBackupJobFromEvidence"), engine.indexOf("async function dbBackupOperationalForRow"));
+  assert.equal(reconcileFn.includes("createDatabaseBackup"), false);
+  assert.equal(reconcileFn.includes("/backup/snapshot"), false);
 });
 
 test("a supplied sqlite code is kept with its step and is not a reproduced disk I/O error", () => {
@@ -519,13 +543,14 @@ test("a readonly WAL connection throws before upload and a live WAL database upl
     service.indexOf("export function getDbPathForBackup"),
   );
   assert.equal(backupFn.includes("readonly: true"), false);
-  assert.match(backupFn, /new Database\(opts\.sourcePath, \{ fileMustExist: true \}\)/);
-  assert.match(backupFn, /VACUUM INTO \?/);
+  assert.match(backupFn, /snapshotSqliteConsistentIsolated/);
+  assert.match(service, /VACUUM INTO \?/);
+  assert.match(service, /DELETE_JOURNAL_SNAPSHOT_REFUSED/);
+  assert.match(service, /snapshotSqliteConsistentIsolated/);
   assert.equal(backupFn.includes(".backup("), false);
-  assert.equal(backupFn.includes("journal_mode"), false);
-  assert.equal(backupFn.includes("wal_checkpoint"), false);
+  assert.equal(service.includes("wal_checkpoint"), false);
   assert.equal(backupFn.includes("immutable"), false);
-  assert.ok(backupFn.indexOf("VACUUM INTO") < backupFn.indexOf("uploader.put"));
+  assert.ok(backupFn.indexOf("snapshotSqliteConsistentIsolated") < backupFn.indexOf("uploader.put"));
   assert.equal(backupFn.includes("copyFileSync"), false);
   assert.equal(backupFn.includes("pruneOldBackups"), false);
 
@@ -588,6 +613,7 @@ test("backup streams encryption and upload in fixed chunks and restores from the
   mkdirSync(disk);
   mkdirSync(temp);
   const src = new Database(live);
+  src.pragma("journal_mode = WAL");
   src.exec("CREATE TABLE fixture_records (id INTEGER PRIMARY KEY, label TEXT NOT NULL, payload BLOB)");
   const blob = Buffer.alloc(256 * 1024, 9);
   const insert = src.prepare("INSERT INTO fixture_records (label, payload) VALUES (?, ?)");
@@ -637,6 +663,7 @@ test("a streamed decrypt opens an isolated database and reads the known row", as
   mkdirSync(disk);
   mkdirSync(temp);
   const src = new Database(live);
+  src.pragma("journal_mode = WAL");
   src.exec("CREATE TABLE fixture_records (id INTEGER PRIMARY KEY, label TEXT NOT NULL)");
   src.prepare("INSERT INTO fixture_records (label) VALUES (?)").run("isolated-row");
   src.close();
@@ -866,6 +893,18 @@ test("decrypt never overwrites getDbPath and tests never restoreFromBackup again
   assert.equal(imports.includes("restoreFromBackup"), false);
   const schedulerTests = readFileSync(new URL("./hq-backup-scheduler-health.test.ts", import.meta.url), "utf8");
   assert.equal(schedulerTests.includes("await restoreFromBackup"), false);
+
+  const restoreFn = service.slice(
+    service.indexOf("export async function restoreFromBackup"),
+    service.indexOf("export function storedEvidenceFromKnownRecord"),
+  );
+  assert.match(service, /export function snapshotSqliteConsistent/);
+  assert.match(restoreFn, /isLiveHqDatabasePath/);
+  assert.match(restoreFn, /Restore refused: live Headquarters database is online/);
+  assert.equal(restoreFn.includes("copyFileSync"), false);
+  assert.equal(restoreFn.includes("unlinkSqliteWalSidecars"), false);
+  assert.equal(restoreFn.includes("renameSync"), false);
+  assert.equal(restoreFn.includes("success: true"), false);
 });
 
 test("wrong production key fingerprint rejects before any upload", async () => {

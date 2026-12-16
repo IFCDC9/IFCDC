@@ -56,6 +56,28 @@ export interface ScheduledJob {
     fullRecoveryVerified: false;
     lines: string[];
   } | null;
+  backupOperational?: {
+    uploadAuthorization: {
+      enabled: boolean;
+      outage: false;
+      detail: string;
+      source: "runtime_flag";
+    };
+    uploadExecution: {
+      historicalLastRunStatus: string | null;
+      confirmed: boolean;
+      objectKey: string | null;
+      capturedAt: string | null;
+      lastError: string | null;
+      displayLastError: string | null;
+    };
+    databaseIntegrity: "passed" | "unknown";
+    disasterRecovery: {
+      offServerRestoreVerified: false;
+      applicationRecovery: "pending" | "failed" | "readable_scheduled_jobs_and_snapshots" | "not_confirmed";
+      fullRecoveryVerified: false;
+    };
+  } | null;
 }
 
 export const workflowApi = {

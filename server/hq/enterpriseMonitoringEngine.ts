@@ -54,7 +54,16 @@ export type EnterpriseMonitoringOverview = {
     message: string;
   }[];
   jobs: {
-    scheduled: { key: string; name: string; enabled: boolean; runStatus: string; lastError: string | null; sourceModule: string }[];
+    scheduled: {
+      key: string;
+      name: string;
+      enabled: boolean;
+      runStatus: string;
+      lastError: string | null;
+      sourceModule: string;
+      uploadAuthorizationEnabled?: boolean | null;
+      uploadConfirmed?: boolean | null;
+    }[];
     voiceActive: number;
     voiceRecentFailed: number;
     notificationPending: number;
@@ -612,13 +621,23 @@ export async function buildEnterpriseMonitoringOverview(opts?: {
       : storedError === "Off-server backup uploaded. Isolated restore has not been approved."
         ? "Verification: unknown. Database integrity: unknown. Application recovery: pending. External copy: pending. Full recovery: false."
         : storedError;
+    const operational = (j as { backupOperational?: {
+      uploadAuthorization?: { enabled?: boolean };
+      uploadExecution?: { confirmed?: boolean; historicalLastRunStatus?: string | null; displayLastError?: string | null };
+    } }).backupOperational;
+    const historical = operational?.uploadExecution?.historicalLastRunStatus ?? String(j.runStatus ?? j.last_run_status ?? "unknown");
+    const runStatus = String(j.job_key ?? j.key ?? "") === "db_backup" && operational?.uploadExecution?.confirmed
+      ? (historical === "success" ? "success" : "uploaded_unverified")
+      : historical;
     return {
       key: String(j.job_key ?? j.key ?? ""),
       name: String(j.name ?? ""),
       enabled: Boolean(j.enabled),
-      runStatus: String(j.runStatus ?? j.last_run_status ?? "unknown"),
-      lastError,
+      runStatus,
+      lastError: operational?.uploadExecution?.displayLastError ?? lastError,
       sourceModule: String(j.sourceModule ?? j.source_module ?? "hq"),
+      uploadAuthorizationEnabled: operational?.uploadAuthorization?.enabled ?? null,
+      uploadConfirmed: operational?.uploadExecution?.confirmed ?? null,
     };
   });
   const failedJobs = jobsMapped.filter((j) => j.enabled && j.runStatus === "failed").length;

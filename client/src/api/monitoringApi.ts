@@ -36,7 +36,16 @@ export type EnterpriseMonitoringOverview = {
   apps: { id: string; healthy: boolean; latencyMs?: number; error?: string }[];
   integrations: { id: string; name: string; status: string; healthy: boolean; message: string }[];
   jobs: {
-    scheduled: { key: string; name: string; enabled: boolean; runStatus: string; lastError: string | null; sourceModule: string }[];
+    scheduled: {
+      key: string;
+      name: string;
+      enabled: boolean;
+      runStatus: string;
+      lastError: string | null;
+      sourceModule: string;
+      uploadAuthorizationEnabled?: boolean | null;
+      uploadConfirmed?: boolean | null;
+    }[];
     voiceActive: number;
     voiceRecentFailed: number;
     notificationPending: number;
