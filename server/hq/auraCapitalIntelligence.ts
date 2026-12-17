@@ -27,6 +27,7 @@ import { getGrantsOperatorEmail } from "../config/credentials";
 import { sendFounderSecuritySms, sendHqNotification } from "../lib/notifications";
 import { enqueueNotification, listHqQueueInboxForViewer } from "./notificationQueue";
 import { parsePostmarkOutboundReceipt, parseTwilioMessageReceipt } from "./notificationTestCenterEngine";
+import { readPostmarkServerToken } from "../lib/transactionalEmail";
 import {
   applyPaperFillSimulation,
   getLiveReadinessSnapshot,
@@ -151,6 +152,7 @@ interface CapitalChannelResult {
   state: CapitalChannelState;
   error?: string;
   messageId?: string | null;
+  attempts?: number;
 }
 
 interface CapitalNotifySendResult {
@@ -178,7 +180,15 @@ type CapitalChannelSenders = {
   hq?: (input: { targetEmail: string; title: string; message: string }) => Promise<CapitalChannelSenderResult>;
 };
 
-export type CapitalNotifyOutcome = "delivered" | "accepted" | "duplicate" | "failed" | "in_flight" | "exhausted" | "skipped";
+export type CapitalNotifyOutcome =
+  | "delivered"
+  | "accepted"
+  | "duplicate"
+  | "failed"
+  | "in_flight"
+  | "exhausted"
+  | "skipped"
+  | "recorded";
 
 export interface CapitalNotifyDelivery {
   outcome: CapitalNotifyOutcome;
@@ -204,6 +214,7 @@ export const HQ_NONPROFIT_DB_FILENAME = "ifcdc.db";
 
 let notifyImpl: CapitalNotify = defaultCapitalNotify;
 let channelSendersForTests: CapitalChannelSenders | null = null;
+let receiptFetchForTests: typeof fetch | null = null;
 /** Single worker: webhook fills and recovery replay share this path. */
 let capitalWorker: Promise<void> = Promise.resolve();
 let paperOrderChain: Promise<unknown> = Promise.resolve();
@@ -1168,6 +1179,11 @@ export function setCapitalChannelSendersForTests(senders: CapitalChannelSenders 
   channelSendersForTests = senders;
 }
 
+/** Test hook for Postmark and Twilio receipt fetches. Production uses global fetch. */
+export function setCapitalReceiptFetchForTests(fn: typeof fetch | null): void {
+  receiptFetchForTests = fn;
+}
+
 export function setCapitalCrashHookForTests(hook: string | null): void {
   crashHookForTests = hook;
 }
@@ -1505,8 +1521,29 @@ function classifyChannelSend(channel: CapitalChannelName, result: CapitalChannel
   };
 }
 
+function channelSettled(state: CapitalChannelState): boolean {
+  return state === "accepted" || state === "delivered" || state === "available_in_founder_inbox" || state === "skipped";
+}
+
+function channelCanRetry(channel: CapitalChannelResult, max = capitalNotifyMaxAttempts()): boolean {
+  return channel.state === "failed" && Number(channel.attempts || 0) < max;
+}
+
+function parseStoredChannels(raw: string | null | undefined): CapitalChannelResult[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as CapitalChannelResult[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Provider acceptance is not a delivery receipt. HQ inbox availability is not email delivery. */
-export function capitalNotifyOverallState(channels: CapitalChannelResult[]): "accepted" | "delivered" | "failed" {
+export function capitalNotifyOverallState(channels: CapitalChannelResult[]): "accepted" | "delivered" | "failed" | "exhausted" {
+  const max = capitalNotifyMaxAttempts();
+  if (channels.some((channel) => channelCanRetry(channel, max))) return "failed";
+  if (channels.some((channel) => channel.state === "failed")) return "exhausted";
   const email = channels.find((channel) => channel.channel === "email");
   if (!email || email.state === "failed" || email.state === "skipped") return "failed";
   const external = channels.filter((channel) => channel.channel === "email" || channel.channel === "sms");
@@ -1516,7 +1553,7 @@ export function capitalNotifyOverallState(channels: CapitalChannelResult[]): "ac
 }
 
 function classifyNotifyResult(result: void | CapitalNotifySendResult): {
-  state: "accepted" | "delivered" | "failed";
+  state: "accepted" | "delivered" | "failed" | "exhausted";
   error?: string;
   channels?: CapitalChannelResult[];
 } {
@@ -1538,7 +1575,7 @@ function classifyNotifyResult(result: void | CapitalNotifySendResult): {
 async function claimCapitalNotify(
   db: Database,
   row: { key: string; kind: string; title: string; message: string },
-): Promise<"send" | "duplicate" | "in_flight" | "exhausted"> {
+): Promise<"send" | "duplicate" | "in_flight" | "exhausted" | "recorded"> {
   const max = capitalNotifyMaxAttempts();
   const lease = capitalNotifyLeaseMs();
   for (let race = 0; race < 2; race++) {
@@ -1547,8 +1584,9 @@ async function claimCapitalNotify(
       attempts: number;
       updated_at: string | null;
       created_at: string;
+      channels_json: string | null;
     }>(
-      `SELECT status, attempts, updated_at, created_at FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+      `SELECT status, attempts, updated_at, created_at, channels_json FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
       row.key,
     );
     if (!existing) {
@@ -1571,17 +1609,37 @@ async function claimCapitalNotify(
         throw err;
       }
     }
+    if (existing.status === "recorded") return "recorded";
+    const channels = parseStoredChannels(existing.channels_json);
+    const retryable = channels.some((channel) => channelCanRetry(channel, max));
+    const stamp = Date.parse(existing.updated_at || existing.created_at || "");
+    const age = Number.isFinite(stamp) ? Date.now() - stamp : lease + 1;
+    if (existing.status === "pending" && age < lease && (channels.length === 0 || retryable)) return "in_flight";
+    if (channels.length > 0) {
+      if (retryable) {
+        const now = new Date().toISOString();
+        await db.run(
+          `UPDATE aura_capital_notify_dedupe
+           SET status = 'pending', title = ?, message = ?, updated_at = ?
+           WHERE dedupe_key = ? AND status != 'recorded'`,
+          row.title,
+          row.message,
+          now,
+          row.key,
+        );
+        return "send";
+      }
+      if (channels.some((channel) => channel.state === "failed")) return "exhausted";
+      return "duplicate";
+    }
     if (existing.status === "delivered" || existing.status === "accepted") return "duplicate";
     const attempts = Number(existing.attempts || 0);
     if (attempts >= max) return "exhausted";
-    const stamp = Date.parse(existing.updated_at || existing.created_at || "");
-    const age = Number.isFinite(stamp) ? Date.now() - stamp : lease + 1;
-    if (existing.status === "pending" && age < lease) return "in_flight";
     const now = new Date().toISOString();
     const claimed = await db.run(
       `UPDATE aura_capital_notify_dedupe
        SET status = 'pending', attempts = attempts + 1, title = ?, message = ?, updated_at = ?, last_error = NULL
-       WHERE dedupe_key = ? AND status NOT IN ('delivered', 'accepted') AND attempts < ?`,
+       WHERE dedupe_key = ? AND status NOT IN ('delivered', 'accepted', 'recorded') AND attempts < ?`,
       row.title,
       row.message,
       now,
@@ -1593,6 +1651,7 @@ async function claimCapitalNotify(
       `SELECT status, attempts FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
       row.key,
     );
+    if (again?.status === "recorded") return "recorded";
     if (again?.status === "delivered" || again?.status === "accepted") return "duplicate";
     if (Number(again?.attempts || 0) >= max) return "exhausted";
     return "in_flight";
@@ -1615,6 +1674,7 @@ export async function emitCapitalNotify(evt: CapitalNotifyEvent): Promise<Capita
     await ensureAuraCapitalTables();
     const db = await getCapitalDb();
     const claim = await claimCapitalNotify(db, { key, kind: evt.kind, title, message });
+    if (claim === "recorded") return { outcome: "recorded", reason: "historical_unverified" };
     if (claim !== "send") return { outcome: claim };
     try {
       const sent = await notifyImpl({ kind: evt.kind, title, message, dedupeKey: key });
@@ -1623,27 +1683,29 @@ export async function emitCapitalNotify(evt: CapitalNotifyEvent): Promise<Capita
       await db.run(
         `UPDATE aura_capital_notify_dedupe
          SET status = ?, delivered_at = ?, updated_at = ?, last_error = ?, channels_json = ?
-         WHERE dedupe_key = ? AND status NOT IN ('delivered', 'accepted')`,
+         WHERE dedupe_key = ? AND status NOT IN ('delivered', 'recorded')`,
         classified.state,
         classified.state === "delivered" ? now : null,
         now,
-        classified.state === "failed" ? classified.error || "notify_send_failed" : null,
+        classified.state === "failed" || classified.state === "exhausted" ? classified.error || "notify_send_failed" : null,
         classified.channels ? JSON.stringify(classified.channels) : null,
         key,
       );
       return { outcome: classified.state, error: classified.error, channels: classified.channels };
     } catch (err) {
       const error = String((err as { message?: string })?.message || "notify_send_failed").slice(0, 300);
+      const channels = (err as { channels?: CapitalChannelResult[] }).channels;
       const now = new Date().toISOString();
       await db.run(
         `UPDATE aura_capital_notify_dedupe
-         SET status = 'failed', last_error = ?, updated_at = ?
-         WHERE dedupe_key = ? AND status NOT IN ('delivered', 'accepted')`,
+         SET status = 'failed', last_error = ?, updated_at = ?, channels_json = COALESCE(?, channels_json)
+         WHERE dedupe_key = ? AND status NOT IN ('delivered', 'recorded')`,
         error,
         now,
+        channels && channels.length > 0 ? JSON.stringify(channels) : null,
         key,
       );
-      return { outcome: "failed", error };
+      return { outcome: "failed", error, channels };
     }
   } catch (err) {
     return {
@@ -1778,38 +1840,74 @@ async function defaultHqChannel(input: { targetEmail: string; title: string; mes
   };
 }
 
+async function storedChannelsFor(dedupeKey: string | undefined): Promise<CapitalChannelResult[]> {
+  if (!dedupeKey) return [];
+  const db = await getCapitalDb();
+  const row = await db.get<{ channels_json: string | null }>(
+    `SELECT channels_json FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+    dedupeKey,
+  );
+  return parseStoredChannels(row?.channels_json);
+}
+
+function nextChannelAttempt(prior: CapitalChannelResult | undefined, sent: CapitalChannelResult): CapitalChannelResult {
+  return {
+    ...sent,
+    attempts: Number(prior?.attempts || 0) + 1,
+    messageId: sent.messageId || prior?.messageId || null,
+  };
+}
+
 async function dispatchCapitalFounderChannels(evt: CapitalNotifyEvent): Promise<CapitalChannelResult[]> {
   const founder = getFounderEmail().toLowerCase();
   const grants = getGrantsOperatorEmail().toLowerCase();
   if (!founder || founder === grants) {
     throw new Error("founder_email_not_separated");
   }
+  const prior = await storedChannelsFor(evt.dedupeKey);
+  const priorBy = new Map(prior.map((channel) => [channel.channel, channel]));
   const senders = channelSendersForTests;
-  const emailBody = founderNoticeEmailBody(evt.message);
-  const emailResult = await (senders?.email || defaultEmailChannel)({
-    to: founder,
-    subject: evt.title,
-    body: emailBody,
-  });
-  const channels: CapitalChannelResult[] = [classifyChannelSend("email", emailResult)];
+  const channels: CapitalChannelResult[] = [];
 
-  const phone = (process.env.FOUNDER_PHONE || "").trim();
-  if (!phone) {
-    channels.push({ channel: "sms", state: "skipped" });
+  const priorEmail = priorBy.get("email");
+  if (priorEmail && channelSettled(priorEmail.state)) {
+    channels.push(priorEmail);
   } else {
-    const smsResult = await (senders?.sms || defaultSmsChannel)({
-      to: phone,
-      body: founderNoticeSmsBody(evt.kind),
+    const emailResult = await (senders?.email || defaultEmailChannel)({
+      to: founder,
+      subject: evt.title,
+      body: founderNoticeEmailBody(evt.message),
     });
-    channels.push(classifyChannelSend("sms", smsResult));
+    channels.push(nextChannelAttempt(priorEmail, classifyChannelSend("email", emailResult)));
   }
 
-  const hqResult = await (senders?.hq || defaultHqChannel)({
-    targetEmail: founder,
-    title: evt.title,
-    message: evt.message,
-  });
-  channels.push(classifyChannelSend("hq", hqResult));
+  const priorSms = priorBy.get("sms");
+  if (priorSms && channelSettled(priorSms.state)) {
+    channels.push(priorSms);
+  } else {
+    const phone = (process.env.FOUNDER_PHONE || "").trim();
+    if (!phone) {
+      channels.push(nextChannelAttempt(priorSms, { channel: "sms", state: "skipped" }));
+    } else {
+      const smsResult = await (senders?.sms || defaultSmsChannel)({
+        to: phone,
+        body: founderNoticeSmsBody(evt.kind),
+      });
+      channels.push(nextChannelAttempt(priorSms, classifyChannelSend("sms", smsResult)));
+    }
+  }
+
+  const priorHq = priorBy.get("hq");
+  if (priorHq && channelSettled(priorHq.state)) {
+    channels.push(priorHq);
+  } else {
+    const hqResult = await (senders?.hq || defaultHqChannel)({
+      targetEmail: founder,
+      title: evt.title,
+      message: evt.message,
+    });
+    channels.push(nextChannelAttempt(priorHq, classifyChannelSend("hq", hqResult)));
+  }
   return channels;
 }
 
@@ -1818,10 +1916,45 @@ async function defaultCapitalNotify(evt: CapitalNotifyEvent): Promise<CapitalNot
   const channels = await dispatchCapitalFounderChannels(evt);
   const state = channels.length ? capitalNotifyOverallState(channels) : "failed";
   const error = channels.find((channel) => channel.error)?.error;
-  if (state === "failed") {
-    throw Object.assign(new Error(error || "notify_send_failed"), { channels });
+  return { success: state !== "failed" && state !== "exhausted", channels, error };
+}
+
+function receiptMessageId(channel: CapitalChannelName, receipt: unknown): string | null {
+  if (!receipt || typeof receipt !== "object") return null;
+  const body = receipt as Record<string, unknown>;
+  const raw =
+    channel === "email"
+      ? body.MessageID ?? body.MessageId ?? body.messageId
+      : channel === "sms"
+        ? body.sid ?? body.Sid ?? body.MessageSid
+        : body.queueId ?? body.id;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
+export function capitalProductionReceiptQuery(
+  channel: "email" | "sms",
+  messageId: string,
+): { ok: true; url: string; headers: Record<string, string> } | { ok: false; reason: string } {
+  if (channel === "email") {
+    const token = readPostmarkServerToken();
+    if (!token) return { ok: false, reason: "postmark_not_configured" };
+    return {
+      ok: true,
+      url: `https://api.postmarkapp.com/messages/outbound/${encodeURIComponent(messageId)}/details`,
+      headers: { Accept: "application/json", "X-Postmark-Server-Token": token },
+    };
   }
-  return { success: true, channels };
+  const sid = (process.env.TWILIO_ACCOUNT_SID || "").trim();
+  const token = (process.env.TWILIO_AUTH_TOKEN || "").trim();
+  if (!sid || !token) return { ok: false, reason: "twilio_not_configured" };
+  return {
+    ok: true,
+    url: `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages/${encodeURIComponent(messageId)}.json`,
+    headers: {
+      Accept: "application/json",
+      Authorization: `Basic ${Buffer.from(`${sid}:${token}`).toString("base64")}`,
+    },
+  };
 }
 
 export async function applyCapitalNotifyReceipt(
@@ -1838,25 +1971,42 @@ export async function applyCapitalNotifyReceipt(
       dedupeKey,
     );
     if (!row) return { outcome: "skipped", reason: "not_found" };
-    if (row.status !== "accepted" && row.status !== "delivered") {
+    if (row.status === "recorded") return { outcome: "recorded", reason: "historical_unverified" };
+    if (!["accepted", "delivered", "failed", "exhausted", "pending"].includes(row.status)) {
       return { outcome: "skipped", reason: "not_accepted" };
     }
-    const parsed = row.channels_json ? (JSON.parse(row.channels_json) as CapitalChannelResult[]) : [];
-    const channels = Array.isArray(parsed) ? parsed : [];
+    const channels = parseStoredChannels(row.channels_json);
+    const current = channels.find((item) => item.channel === channel);
+    if (!current?.messageId) return { outcome: "skipped", reason: "no_message_id", channels };
+    const receiptId = receiptMessageId(channel, receipt);
+    if (!receiptId || receiptId !== current.messageId) {
+      return { outcome: "skipped", reason: "message_id_mismatch", channels };
+    }
     const nextState = receiptState(channel, receipt);
-    if (!nextState) return { outcome: row.status === "delivered" ? "delivered" : "accepted", channels };
+    if (!nextState) {
+      return {
+        outcome: row.status === "delivered" ? "delivered" : row.status === "recorded" ? "recorded" : "accepted",
+        reason: "receipt_unrecognized",
+        channels,
+      };
+    }
     const idx = channels.findIndex((item) => item.channel === channel);
-    const next = { channel, state: nextState };
-    if (idx >= 0) channels[idx] = { ...channels[idx], ...next };
-    else channels.push(next);
+    const keepDelivered = current.state === "delivered" && nextState !== "failed" && nextState !== "delivered";
+    channels[idx] = {
+      ...current,
+      state: keepDelivered ? "delivered" : nextState,
+      messageId: current.messageId,
+    };
     const state = capitalNotifyOverallState(channels);
     const now = new Date().toISOString();
     await db.run(
       `UPDATE aura_capital_notify_dedupe
-       SET status = ?, delivered_at = COALESCE(delivered_at, ?), updated_at = ?, channels_json = ?, last_error = NULL
-       WHERE dedupe_key = ? AND status IN ('accepted', 'delivered')`,
+       SET status = ?, delivered_at = CASE WHEN ? = 'delivered' THEN COALESCE(delivered_at, ?) ELSE delivered_at END,
+           updated_at = ?, channels_json = ?
+       WHERE dedupe_key = ? AND status != 'recorded'`,
       state,
-      state === "delivered" ? now : null,
+      state,
+      now,
       now,
       JSON.stringify(channels),
       dedupeKey,
@@ -1867,6 +2017,35 @@ export async function applyCapitalNotifyReceipt(
       outcome: "failed",
       error: String((err as { message?: string })?.message || "receipt_persist_failed").slice(0, 300),
     };
+  }
+}
+
+/** Fetch a production receipt with the provider credential and apply it only when the message ID matches. */
+export async function refreshCapitalNotifyReceipt(
+  dedupeKey: string,
+  channel: "email" | "sms",
+): Promise<CapitalNotifyDelivery> {
+  if (!isCapitalModuleEnabled()) return { outcome: "skipped", reason: "module_disabled" };
+  await ensureAuraCapitalTables();
+  const db = await getCapitalDb();
+  const row = await db.get<{ status: string; channels_json: string | null }>(
+    `SELECT status, channels_json FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+    dedupeKey,
+  );
+  if (!row) return { outcome: "skipped", reason: "not_found" };
+  if (row.status === "recorded") return { outcome: "recorded", reason: "historical_unverified" };
+  const current = parseStoredChannels(row.channels_json).find((item) => item.channel === channel);
+  if (!current?.messageId) return { outcome: "skipped", reason: "no_message_id" };
+  const query = capitalProductionReceiptQuery(channel, current.messageId);
+  if (!query.ok) return { outcome: "skipped", reason: query.reason };
+  try {
+    const fetchImpl = receiptFetchForTests || fetch;
+    const res = await fetchImpl(query.url, { method: "GET", headers: query.headers });
+    if (!res.ok) return { outcome: "skipped", reason: "receipt_fetch_failed" };
+    const body = (await res.json()) as unknown;
+    return applyCapitalNotifyReceipt(dedupeKey, channel, body);
+  } catch {
+    return { outcome: "skipped", reason: "receipt_fetch_failed" };
   }
 }
 
@@ -2325,10 +2504,9 @@ export async function ensureAuraCapitalTables(): Promise<void> {
   } catch {
     /* column already present */
   }
-  // Pre-migration dedupe rows default to delivered so historical paper events are not resent.
-  // New rows set status explicitly and stay retryable until a send succeeds.
+  // Historical rows are recorded, not confirmed delivered. A delivery receipt sets delivered_at.
   const notifyReliabilityColumns = [
-    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN status TEXT NOT NULL DEFAULT 'delivered'`,
+    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN status TEXT NOT NULL DEFAULT 'recorded'`,
     `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN last_error TEXT`,
     `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN delivered_at TEXT`,
@@ -2344,6 +2522,14 @@ export async function ensureAuraCapitalTables(): Promise<void> {
       /* column already present */
     }
   }
+  await db.run(
+    `UPDATE aura_capital_notify_dedupe
+     SET status = 'recorded'
+     WHERE status = 'delivered'
+       AND delivered_at IS NULL
+       AND (channels_json IS NULL OR channels_json = '')
+       AND IFNULL(attempts, 0) = 0`,
+  );
   const row = await db.get<{ id: string }>("SELECT id FROM aura_capital_control WHERE id = 'default'");
   if (!row) {
     const now = new Date().toISOString();

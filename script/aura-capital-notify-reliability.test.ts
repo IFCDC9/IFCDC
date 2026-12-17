@@ -31,8 +31,11 @@ const {
   emitCapitalNotify,
   retryUndeliveredCapitalNotifications,
   applyCapitalNotifyReceipt,
+  refreshCapitalNotifyReceipt,
+  capitalProductionReceiptQuery,
   setCapitalNotifyForTests,
   setCapitalChannelSendersForTests,
+  setCapitalReceiptFetchForTests,
   ensureAuraCapitalTables,
   getCapitalDb,
   closeCapitalDbForTests,
@@ -46,6 +49,7 @@ const { closeDbForTests } = await import("../server/db.ts");
 test.after(async () => {
   stopCapitalSignalMonitor();
   setCapitalChannelSendersForTests(null);
+  setCapitalReceiptFetchForTests(null);
   setCapitalNotifyForTests(null);
   await closeCapitalDbForTests();
   await closeDbForTests();
@@ -210,31 +214,66 @@ test("exhausted failures are not sent again", async () => {
   assert.equal(calls, 0);
 });
 
-test("pre-migration dedupe rows are not resent", async () => {
+test("historical dedupe rows stay recorded and are not labeled delivered", async () => {
   let calls = 0;
   setCapitalNotifyForTests(async () => {
     calls += 1;
   });
   await ensureAuraCapitalTables();
   const db = await getCapitalDb();
+  const now = new Date().toISOString();
   await db.run(
     `INSERT INTO aura_capital_notify_dedupe (dedupe_key, created_at, kind) VALUES (?, ?, 'fill')`,
     "fill|legacy",
-    new Date().toISOString(),
+    now,
   );
-  const result = await emitCapitalNotify({
+  await db.run(
+    `INSERT INTO aura_capital_notify_dedupe
+       (dedupe_key, created_at, kind, status, attempts, delivered_at)
+     VALUES (?, ?, 'fill', 'delivered', 0, NULL)`,
+    "fill|false-delivered",
+    now,
+  );
+  await db.run(
+    `INSERT INTO aura_capital_notify_dedupe
+       (dedupe_key, created_at, kind, status, attempts, delivered_at)
+     VALUES (?, ?, 'fill', 'delivered', 1, ?)`,
+    "fill|confirmed",
+    now,
+    now,
+  );
+
+  const legacy = await emitCapitalNotify({
     kind: "fill",
     title: "legacy",
     message: "already recorded before reliability columns",
     dedupeKey: "fill|legacy",
   });
-  assert.equal(result.outcome, "duplicate");
+  const unverified = await emitCapitalNotify({
+    kind: "fill",
+    title: "unverified",
+    message: "old default must not count as delivered",
+    dedupeKey: "fill|false-delivered",
+  });
+  const confirmed = await emitCapitalNotify({
+    kind: "fill",
+    title: "confirmed",
+    message: "receipt already recorded",
+    dedupeKey: "fill|confirmed",
+  });
+  assert.equal(legacy.outcome, "recorded");
+  assert.equal(legacy.reason, "historical_unverified");
+  assert.equal(unverified.outcome, "recorded");
+  assert.notEqual(unverified.outcome, "delivered");
+  assert.equal(confirmed.outcome, "duplicate");
   assert.equal(calls, 0);
-  const row = await db.get<{ status: string }>(
-    `SELECT status FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
-    "fill|legacy",
+  const rows = await db.all<{ dedupe_key: string; status: string }>(
+    `SELECT dedupe_key, status FROM aura_capital_notify_dedupe WHERE dedupe_key IN ('fill|legacy', 'fill|false-delivered', 'fill|confirmed')`,
   );
-  assert.equal(row?.status, "delivered");
+  const status = Object.fromEntries(rows.map((row) => [row.dedupe_key, row.status]));
+  assert.equal(status["fill|legacy"], "recorded");
+  assert.equal(status["fill|false-delivered"], "recorded");
+  assert.equal(status["fill|confirmed"], "delivered");
 });
 
 test("disabled kind and disabled module do not send", async () => {
@@ -442,5 +481,194 @@ test("Founder email, SMS, and HQ acceptance are not confirmed delivery", async (
     else process.env.TWILIO_ACCOUNT_SID = saved.twilioSid;
     if (saved.twilioToken == null) delete process.env.TWILIO_AUTH_TOKEN;
     else process.env.TWILIO_AUTH_TOKEN = saved.twilioToken;
+  }
+});
+
+test("failed channels retry alone and settled channels are not resent", async () => {
+  process.env.FOUNDER_PHONE = "+15555550123";
+  process.env.MASTER_OWNER_EMAIL = "founder@example.test";
+  process.env.GRANTS_OPERATOR_EMAIL = "grants@example.test";
+  const sid = `SM${"cd".repeat(16)}`;
+  let emailCalls = 0;
+  let smsCalls = 0;
+  let hqCalls = 0;
+  setCapitalNotifyForTests(null);
+  setCapitalChannelSendersForTests({
+    email: async () => {
+      emailCalls += 1;
+      return {
+        success: true,
+        messageId: "pm-partial-1",
+        providerResponse: { MessageID: "pm-partial-1", Status: "Sent" },
+      };
+    },
+    sms: async () => {
+      smsCalls += 1;
+      if (smsCalls === 1) return { success: false, error: "sms_down" };
+      return { success: true, messageId: sid, providerResponse: { sid, status: "queued" } };
+    },
+    hq: async () => {
+      hqCalls += 1;
+      return {
+        success: true,
+        messageId: "hq-partial-1",
+        providerResponse: { status: "available_in_founder_inbox", queueId: "hq-partial-1" },
+      };
+    },
+  });
+  try {
+    const first = await emitCapitalNotify({
+      kind: "risk",
+      title: "partial",
+      message: "sms failed",
+      dedupeKey: "risk|partial-channels",
+    });
+    assert.equal(first.outcome, "failed");
+    assert.equal(emailCalls, 1);
+    assert.equal(smsCalls, 1);
+    assert.equal(hqCalls, 1);
+    const emailReceipt = await applyCapitalNotifyReceipt("risk|partial-channels", "email", {
+      MessageID: "pm-partial-1",
+      Status: "Sent",
+      MessageEvents: [{ Type: "Delivered" }],
+    });
+    assert.equal(emailReceipt.outcome, "failed");
+    assert.equal(emailReceipt.channels?.find((channel) => channel.channel === "email")?.state, "delivered");
+    const retry = await retryUndeliveredCapitalNotifications();
+    assert.equal(retry.attempted, 1);
+    assert.equal(retry.accepted, 1);
+    assert.equal(emailCalls, 1);
+    assert.equal(hqCalls, 1);
+    assert.equal(smsCalls, 2);
+    const again = await emitCapitalNotify({
+      kind: "risk",
+      title: "partial",
+      message: "sms failed",
+      dedupeKey: "risk|partial-channels",
+    });
+    assert.equal(again.outcome, "duplicate");
+    assert.equal(emailCalls, 1);
+    assert.equal(smsCalls, 2);
+    assert.equal(hqCalls, 1);
+  } finally {
+    setCapitalChannelSendersForTests(null);
+    setCapitalNotifyForTests(async () => {});
+    delete process.env.FOUNDER_PHONE;
+  }
+});
+
+test("production receipt fetch matches the stored provider message id", async () => {
+  const saved = {
+    postmark: process.env.POSTMARK_SERVER_TOKEN,
+    sid: process.env.TWILIO_ACCOUNT_SID,
+    token: process.env.TWILIO_AUTH_TOKEN,
+  };
+  delete process.env.POSTMARK_SERVER_TOKEN;
+  delete process.env.TWILIO_ACCOUNT_SID;
+  delete process.env.TWILIO_AUTH_TOKEN;
+  const unconfigured = capitalProductionReceiptQuery("email", "pm-refresh-1");
+  assert.equal(unconfigured.ok, false);
+  if (!unconfigured.ok) assert.equal(unconfigured.reason, "postmark_not_configured");
+
+  process.env.POSTMARK_SERVER_TOKEN = "postmark-test-token";
+  process.env.TWILIO_ACCOUNT_SID = "AC1234567890abcdef1234567890abcd";
+  process.env.TWILIO_AUTH_TOKEN = "twilio-test-token";
+  const emailQuery = capitalProductionReceiptQuery("email", "pm-refresh-1");
+  const smsQuery = capitalProductionReceiptQuery("sms", "SMrefresh1234567890abcdef");
+  assert.equal(emailQuery.ok, true);
+  assert.equal(smsQuery.ok, true);
+  if (emailQuery.ok) {
+    assert.match(emailQuery.url, /messages\/outbound\/pm-refresh-1\/details$/);
+    assert.equal(emailQuery.url.includes("postmark-test-token"), false);
+    assert.equal(emailQuery.headers["X-Postmark-Server-Token"], "postmark-test-token");
+  }
+  if (smsQuery.ok) {
+    assert.match(smsQuery.url, /Messages\/SMrefresh1234567890abcdef\.json$/);
+    assert.match(smsQuery.headers.Authorization || "", /^Basic /);
+    assert.equal(smsQuery.url.includes("twilio-test-token"), false);
+  }
+
+  process.env.FOUNDER_PHONE = "+15555550123";
+  process.env.MASTER_OWNER_EMAIL = "founder@example.test";
+  process.env.GRANTS_OPERATOR_EMAIL = "grants@example.test";
+  const sid = `SM${"ef".repeat(16)}`;
+  setCapitalNotifyForTests(null);
+  setCapitalChannelSendersForTests({
+    email: async () => ({
+      success: true,
+      messageId: "pm-refresh-1",
+      providerResponse: { MessageID: "pm-refresh-1", Status: "Sent" },
+    }),
+    sms: async () => ({
+      success: true,
+      messageId: sid,
+      providerResponse: { sid, status: "queued" },
+    }),
+    hq: async () => ({
+      success: true,
+      messageId: "hq-refresh-1",
+      providerResponse: { status: "available_in_founder_inbox", queueId: "hq-refresh-1" },
+    }),
+  });
+  let fetchedUrl = "";
+  let sawAuth = false;
+  setCapitalReceiptFetchForTests(async (input, init) => {
+    fetchedUrl = String(input);
+    const headers = new Headers(init?.headers);
+    sawAuth = headers.has("X-Postmark-Server-Token");
+    return new Response(JSON.stringify({ MessageID: "other-message", Status: "Sent", MessageEvents: [{ Type: "Delivered" }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  });
+  try {
+    const sent = await emitCapitalNotify({
+      kind: "daily",
+      title: "receipt",
+      message: "match ids",
+      dedupeKey: "daily|receipt-match",
+    });
+    assert.equal(sent.outcome, "accepted");
+    const mismatch = await refreshCapitalNotifyReceipt("daily|receipt-match", "email");
+    assert.equal(mismatch.outcome, "skipped");
+    assert.equal(mismatch.reason, "message_id_mismatch");
+    assert.match(fetchedUrl, /pm-refresh-1/);
+    assert.equal(sawAuth, true);
+    const db = await getCapitalDb();
+    const stillAccepted = await db.get<{ status: string }>(
+      `SELECT status FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+      "daily|receipt-match",
+    );
+    assert.equal(stillAccepted?.status, "accepted");
+
+    setCapitalReceiptFetchForTests(async () =>
+      new Response(JSON.stringify({
+        MessageID: "pm-refresh-1",
+        Status: "Sent",
+        MessageEvents: [{ Type: "Delivered" }],
+      }), { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    const emailDelivered = await refreshCapitalNotifyReceipt("daily|receipt-match", "email");
+    assert.equal(emailDelivered.outcome, "accepted");
+    assert.equal(emailDelivered.channels?.find((channel) => channel.channel === "email")?.state, "delivered");
+
+    const historical = await applyCapitalNotifyReceipt("fill|legacy", "email", {
+      MessageID: "pm-refresh-1",
+      Status: "Sent",
+      MessageEvents: [{ Type: "Delivered" }],
+    });
+    assert.equal(historical.outcome, "recorded");
+    assert.equal(historical.reason, "historical_unverified");
+  } finally {
+    setCapitalReceiptFetchForTests(null);
+    setCapitalChannelSendersForTests(null);
+    setCapitalNotifyForTests(async () => {});
+    delete process.env.FOUNDER_PHONE;
+    if (saved.postmark == null) delete process.env.POSTMARK_SERVER_TOKEN;
+    else process.env.POSTMARK_SERVER_TOKEN = saved.postmark;
+    if (saved.sid == null) delete process.env.TWILIO_ACCOUNT_SID;
+    else process.env.TWILIO_ACCOUNT_SID = saved.sid;
+    if (saved.token == null) delete process.env.TWILIO_AUTH_TOKEN;
+    else process.env.TWILIO_AUTH_TOKEN = saved.token;
   }
 });
