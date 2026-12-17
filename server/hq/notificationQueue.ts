@@ -81,11 +81,26 @@ export function isFounderTargetedTestQueueRow(row: Record<string, unknown>): boo
   }
 }
 
+function queuePayload(row: Record<string, unknown>): Record<string, unknown> | null {
+  try {
+    const payload = row.payload_json ? JSON.parse(String(row.payload_json)) : null;
+    return payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Test-center rows and explicit founderOnly payloads stay out of staff inboxes. */
+export function isFounderOnlyQueueRow(row: Record<string, unknown>): boolean {
+  if (isFounderTargetedTestQueueRow(row)) return true;
+  return queuePayload(row)?.founderOnly === true;
+}
+
 export function viewerMaySeeQueueRow(
   row: Record<string, unknown>,
   viewer?: { email?: string | null; isFounder?: boolean },
 ): boolean {
-  if (!isFounderTargetedTestQueueRow(row)) return true;
+  if (!isFounderOnlyQueueRow(row)) return true;
   const founder = getFounderEmail().toLowerCase();
   const target = String(row.target_email || "").toLowerCase();
   if (target && target !== founder) return false;

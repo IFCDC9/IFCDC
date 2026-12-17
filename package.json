@@ -59,7 +59,7 @@
     "hq:module-api-verify": "node script/hq-module-api-verify.mjs",
     "hq:mission-control-verify": "node script/mission-control-verify.mjs",
     "hq:phase1-verify": "node script/phase1-production-hardening-verify.mjs",
-    "aura:capital-test": "node ./node_modules/tsx/dist/cli.mjs script/aura-capital-intelligence-test.mjs",
+    "aura:capital-test": "npm run test:aura-capital-notify-reliability && node ./node_modules/tsx/dist/cli.mjs script/aura-capital-intelligence-test.mjs",
     "test:aura-capital-notify-reliability": "node --import tsx --test --test-concurrency=1 script/aura-capital-notify-reliability.test.ts",
     "aura:capital-alpaca-paper-cert": "node ./node_modules/tsx/dist/cli.mjs script/aura-capital-alpaca-paper-cert.mjs",
     "comms:readiness": "node script/communications-readiness.mjs",
