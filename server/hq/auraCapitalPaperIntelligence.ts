@@ -26,6 +26,7 @@ import {
   setEmergencyShutdown,
 } from "./auraCapitalIntelligence";
 import { probeAlpacaPaperConnectivity } from "./auraCapitalBrokerage";
+import { capitalDailySummaryDecision } from "./auraCapitalNotifySchedule";
 import {
   MARKET_DATA_ALTERNATIVES_TRIED,
   MARKET_DATA_PROVIDER_DECISION,
@@ -1151,15 +1152,18 @@ export function formatDailyPaperReport(report: DailyPaperReport): string {
       ? "insufficient data — 0 paper fills; not a track record"
       : report.pnl.dailyStatus === "insufficient_data"
         ? "insufficient data — no closed paper activity today"
-        : "from closed paper round-trips dated today (UTC)";
+        : "from closed paper round-trips dated today (UTC calendar buckets)";
   const cumNote =
     report.pnl.fills === 0
       ? "insufficient data — 0 paper fills; not a track record"
       : report.pnl.trackRecordStatus === "insufficient_data"
         ? "ledger P&L only; track record still insufficient (needs 20 fills and 30 days)"
         : "from the paper ledger";
+  const schedule = capitalDailySummaryDecision(new Date(report.asOf));
   return [
     "AURA Capital — daily paper summary",
+    "",
+    `Schedule: once per America/New_York date at 16:15 local, including daylight-saving transitions. New York date ${schedule.nyDate}.`,
     "",
     "This notice is Founder-only. Live brokerage remains disabled. This is simulated paper trading on a personal paper ledger, segregated from nonprofit grants, donations, payroll, and operating funds. It is not a certified performance track record. Live-readiness uses the same notification path with live flags off.",
     "",
@@ -1335,12 +1339,28 @@ export async function dailySummaryMessage(): Promise<string> {
 export async function tickPaperIntelligence(): Promise<{
   shutdown: boolean;
   lessonsHarvested: number;
+  dailyDue: boolean;
   dailyKey: string;
   dailyMessage: string;
 }> {
   const lessonsHarvested = await harvestRejectedLessons();
   const loss = await enforcePaperLossLimits();
-  const dailyKey = `daily|${new Date().toISOString().slice(0, 10)}`;
+  const schedule = capitalDailySummaryDecision(new Date());
+  if (!schedule.due) {
+    return {
+      shutdown: loss.shutdown,
+      lessonsHarvested,
+      dailyDue: false,
+      dailyKey: schedule.dedupeKey,
+      dailyMessage: "",
+    };
+  }
   const dailyMessage = await dailySummaryMessage();
-  return { shutdown: loss.shutdown, lessonsHarvested, dailyKey, dailyMessage };
+  return {
+    shutdown: loss.shutdown,
+    lessonsHarvested,
+    dailyDue: true,
+    dailyKey: schedule.dedupeKey,
+    dailyMessage,
+  };
 }
