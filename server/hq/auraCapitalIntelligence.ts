@@ -1490,6 +1490,17 @@ function capitalNotifyMaxAttempts(): number {
   return envInt("AURA_CAPITAL_NOTIFY_MAX_ATTEMPTS", 5);
 }
 
+function capitalReceiptPollLimit(): number {
+  return Math.max(1, Math.min(25, envInt("AURA_CAPITAL_NOTIFY_RECEIPT_POLL_LIMIT", 8)));
+}
+
+function capitalReceiptBackoffMs(polls: number): number {
+  const base = envInt("AURA_CAPITAL_NOTIFY_RECEIPT_BACKOFF_MS", 60_000);
+  const cap = envInt("AURA_CAPITAL_NOTIFY_RECEIPT_BACKOFF_CAP_MS", 15 * 60_000);
+  const exponent = Math.max(0, Math.min(8, Math.floor(polls) || 0));
+  return Math.min(cap, base * 2 ** exponent);
+}
+
 function receiptState(channel: CapitalChannelName, receipt: unknown): CapitalChannelState | null {
   if (channel === "hq") {
     const status = receipt && typeof receipt === "object" ? String((receipt as { status?: unknown }).status || "") : "";
@@ -1527,6 +1538,12 @@ function channelSettled(state: CapitalChannelState): boolean {
 
 function channelCanRetry(channel: CapitalChannelResult, max = capitalNotifyMaxAttempts()): boolean {
   return channel.state === "failed" && Number(channel.attempts || 0) < max;
+}
+
+function channelNeedsSend(prior: CapitalChannelResult | undefined): boolean {
+  if (!prior) return true;
+  if (channelSettled(prior.state)) return false;
+  return channelCanRetry(prior);
 }
 
 function parseStoredChannels(raw: string | null | undefined): CapitalChannelResult[] {
@@ -1616,20 +1633,36 @@ async function claimCapitalNotify(
     const age = Number.isFinite(stamp) ? Date.now() - stamp : lease + 1;
     if (existing.status === "pending" && age < lease && (channels.length === 0 || retryable)) return "in_flight";
     if (channels.length > 0) {
+      const stamp = existing.updated_at || existing.created_at;
       if (retryable) {
         const now = new Date().toISOString();
-        await db.run(
+        const claimed = await db.run(
           `UPDATE aura_capital_notify_dedupe
            SET status = 'pending', title = ?, message = ?, updated_at = ?
-           WHERE dedupe_key = ? AND status != 'recorded'`,
+           WHERE dedupe_key = ? AND status = ? AND IFNULL(updated_at, created_at) = ?`,
           row.title,
           row.message,
           now,
           row.key,
+          existing.status,
+          stamp,
         );
-        return "send";
+        if (Number(claimed?.changes || 0) === 1) return "send";
+        continue;
       }
-      if (channels.some((channel) => channel.state === "failed")) return "exhausted";
+      if (channels.some((channel) => channel.state === "failed")) {
+        const now = new Date().toISOString();
+        await db.run(
+          `UPDATE aura_capital_notify_dedupe
+           SET status = 'exhausted', updated_at = ?
+           WHERE dedupe_key = ? AND status = ? AND IFNULL(updated_at, created_at) = ?`,
+          now,
+          row.key,
+          existing.status,
+          stamp,
+        );
+        return "exhausted";
+      }
       return "duplicate";
     }
     if (existing.status === "delivered" || existing.status === "accepted") return "duplicate";
@@ -1683,7 +1716,7 @@ export async function emitCapitalNotify(evt: CapitalNotifyEvent): Promise<Capita
       await db.run(
         `UPDATE aura_capital_notify_dedupe
          SET status = ?, delivered_at = ?, updated_at = ?, last_error = ?, channels_json = ?
-         WHERE dedupe_key = ? AND status NOT IN ('delivered', 'recorded')`,
+         WHERE dedupe_key = ? AND status = 'pending'`,
         classified.state,
         classified.state === "delivered" ? now : null,
         now,
@@ -1870,7 +1903,7 @@ async function dispatchCapitalFounderChannels(evt: CapitalNotifyEvent): Promise<
   const channels: CapitalChannelResult[] = [];
 
   const priorEmail = priorBy.get("email");
-  if (priorEmail && channelSettled(priorEmail.state)) {
+  if (priorEmail && !channelNeedsSend(priorEmail)) {
     channels.push(priorEmail);
   } else {
     const emailResult = await (senders?.email || defaultEmailChannel)({
@@ -1882,7 +1915,7 @@ async function dispatchCapitalFounderChannels(evt: CapitalNotifyEvent): Promise<
   }
 
   const priorSms = priorBy.get("sms");
-  if (priorSms && channelSettled(priorSms.state)) {
+  if (priorSms && !channelNeedsSend(priorSms)) {
     channels.push(priorSms);
   } else {
     const phone = (process.env.FOUNDER_PHONE || "").trim();
@@ -1898,7 +1931,7 @@ async function dispatchCapitalFounderChannels(evt: CapitalNotifyEvent): Promise<
   }
 
   const priorHq = priorBy.get("hq");
-  if (priorHq && channelSettled(priorHq.state)) {
+  if (priorHq && !channelNeedsSend(priorHq)) {
     channels.push(priorHq);
   } else {
     const hqResult = await (senders?.hq || defaultHqChannel)({
@@ -2017,6 +2050,103 @@ export async function applyCapitalNotifyReceipt(
       outcome: "failed",
       error: String((err as { message?: string })?.message || "receipt_persist_failed").slice(0, 300),
     };
+  }
+}
+
+function acceptedReceiptChannels(channels: CapitalChannelResult[]): Array<"email" | "sms"> {
+  const due: Array<"email" | "sms"> = [];
+  for (const channel of channels) {
+    if (channel.channel !== "email" && channel.channel !== "sms") continue;
+    if (channel.state !== "accepted" || !channel.messageId) continue;
+    due.push(channel.channel);
+  }
+  return due;
+}
+
+async function claimCapitalReceiptPoll(
+  db: Database,
+  row: { dedupe_key: string; updated_at: string | null; created_at: string; receipt_polls: number | null },
+): Promise<boolean> {
+  const now = new Date();
+  const nextAt = new Date(now.getTime() + capitalReceiptBackoffMs(Number(row.receipt_polls || 0))).toISOString();
+  const claimed = await db.run(
+    `UPDATE aura_capital_notify_dedupe
+     SET receipt_next_at = ?, receipt_polls = IFNULL(receipt_polls, 0) + 1, updated_at = ?
+     WHERE dedupe_key = ?
+       AND status = 'accepted'
+       AND (receipt_next_at IS NULL OR receipt_next_at <= ?)
+       AND IFNULL(updated_at, created_at) = ?`,
+    nextAt,
+    now.toISOString(),
+    row.dedupe_key,
+    now.toISOString(),
+    row.updated_at || row.created_at,
+  );
+  return Number(claimed?.changes || 0) === 1;
+}
+
+/**
+ * Poll provider delivery receipts for accepted Founder notices.
+ * One claim per row, a capped number of authenticated fetches per call, then exponential backoff.
+ * Does not send, start a timer, or mark a notice delivered without a matching receipt.
+ */
+export async function reconcileAcceptedCapitalReceipts(limit?: number): Promise<{
+  fetched: number;
+  delivered: number;
+  pending: number;
+  skipped: number;
+}> {
+  const empty = { fetched: 0, delivered: 0, pending: 0, skipped: 0 };
+  if (!isCapitalModuleEnabled()) return empty;
+  try {
+    await ensureAuraCapitalTables();
+    const db = await getCapitalDb();
+    const budget = Math.max(1, Math.min(25, Math.floor(limit ?? capitalReceiptPollLimit()) || 8));
+    const nowIso = new Date().toISOString();
+    const rows = await db.all<{
+      dedupe_key: string;
+      channels_json: string | null;
+      updated_at: string | null;
+      created_at: string;
+      receipt_polls: number | null;
+    }>(
+      `SELECT dedupe_key, channels_json, updated_at, created_at, IFNULL(receipt_polls, 0) AS receipt_polls
+       FROM aura_capital_notify_dedupe
+       WHERE status = 'accepted'
+         AND (receipt_next_at IS NULL OR receipt_next_at <= ?)
+       ORDER BY IFNULL(receipt_next_at, IFNULL(updated_at, created_at)) ASC
+       LIMIT ?`,
+      nowIso,
+      50,
+    );
+    const summary = { ...empty };
+    let fetched = 0;
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (fetched >= budget) break;
+      const due = acceptedReceiptChannels(parseStoredChannels(row.channels_json));
+      const claimed = await claimCapitalReceiptPoll(db, row);
+      if (!claimed) {
+        summary.skipped += 1;
+        continue;
+      }
+      if (due.length === 0) {
+        summary.pending += 1;
+        continue;
+      }
+      let rowDelivered = false;
+      for (const channel of due) {
+        if (fetched >= budget) break;
+        fetched += 1;
+        summary.fetched += 1;
+        const result = await refreshCapitalNotifyReceipt(row.dedupe_key, channel);
+        if (result.outcome === "delivered") rowDelivered = true;
+      }
+      if (rowDelivered) summary.delivered += 1;
+      else summary.pending += 1;
+    }
+    return summary;
+  } catch {
+    return empty;
   }
 }
 
@@ -2514,6 +2644,8 @@ export async function ensureAuraCapitalTables(): Promise<void> {
     `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN message TEXT`,
     `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN updated_at TEXT`,
     `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN channels_json TEXT`,
+    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN receipt_next_at TEXT`,
+    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN receipt_polls INTEGER NOT NULL DEFAULT 0`,
   ];
   for (const sql of notifyReliabilityColumns) {
     try {
@@ -4641,6 +4773,7 @@ export async function tickCapitalMonitor(): Promise<void> {
         });
       }
       await retryUndeliveredCapitalNotifications();
+      await reconcileAcceptedCapitalReceipts();
     });
   } catch {
     /* monitor never crashes HQ */

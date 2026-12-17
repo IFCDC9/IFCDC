@@ -1,6 +1,6 @@
 /**
  * AURA Capital notification reliability — isolated paper ledger only.
- * Does not start the capital monitor, contact email/SMS providers, or enable live brokerage.
+ * Does not start the capital monitor interval, contact email/SMS providers, or enable live brokerage.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -40,6 +40,7 @@ const {
   getCapitalDb,
   closeCapitalDbForTests,
   getCapitalMonitorSnapshot,
+  tickCapitalMonitor,
   stopCapitalSignalMonitor,
   liveTradingStatus,
   LIVE_TRADING_HARD_BLOCK,
@@ -664,6 +665,258 @@ test("production receipt fetch matches the stored provider message id", async ()
     setCapitalChannelSendersForTests(null);
     setCapitalNotifyForTests(async () => {});
     delete process.env.FOUNDER_PHONE;
+    if (saved.postmark == null) delete process.env.POSTMARK_SERVER_TOKEN;
+    else process.env.POSTMARK_SERVER_TOKEN = saved.postmark;
+    if (saved.sid == null) delete process.env.TWILIO_ACCOUNT_SID;
+    else process.env.TWILIO_ACCOUNT_SID = saved.sid;
+    if (saved.token == null) delete process.env.TWILIO_AUTH_TOKEN;
+    else process.env.TWILIO_AUTH_TOKEN = saved.token;
+  }
+});
+
+test("channel retry caps and atomic claims do not send a settled or exhausted channel", async () => {
+  process.env.FOUNDER_PHONE = "+15555550123";
+  process.env.MASTER_OWNER_EMAIL = "founder@example.test";
+  process.env.GRANTS_OPERATOR_EMAIL = "grants@example.test";
+  const sid = `SM${"ab".repeat(16)}`;
+  let emailCalls = 0;
+  let smsCalls = 0;
+  let hqCalls = 0;
+  setCapitalNotifyForTests(null);
+  setCapitalChannelSendersForTests({
+    email: async () => {
+      emailCalls += 1;
+      return { success: false, error: "email_should_not_send" };
+    },
+    sms: async () => {
+      smsCalls += 1;
+      return { success: true, messageId: sid, providerResponse: { sid, status: "queued" } };
+    },
+    hq: async () => {
+      hqCalls += 1;
+      return { success: false, error: "hq_should_not_send" };
+    },
+  });
+  try {
+    await ensureAuraCapitalTables();
+    const db = await getCapitalDb();
+    const now = new Date().toISOString();
+    const channels = [
+      { channel: "email", state: "failed", attempts: 5, error: "email_down" },
+      { channel: "sms", state: "failed", attempts: 1, error: "sms_down" },
+      { channel: "hq", state: "available_in_founder_inbox", attempts: 1, messageId: "hq-cap-1" },
+    ];
+    await db.run(
+      `INSERT INTO aura_capital_notify_dedupe
+         (dedupe_key, created_at, kind, status, attempts, title, message, updated_at, channels_json)
+       VALUES (?, ?, 'risk', 'failed', 1, 'cap', 'sms only', ?, ?)`,
+      "risk|channel-cap",
+      now,
+      now,
+      JSON.stringify(channels),
+    );
+    const [first, second] = await Promise.all([
+      emitCapitalNotify({ kind: "risk", title: "cap", message: "sms only", dedupeKey: "risk|channel-cap" }),
+      emitCapitalNotify({ kind: "risk", title: "cap", message: "sms only", dedupeKey: "risk|channel-cap" }),
+    ]);
+    for (const outcome of [first.outcome, second.outcome]) {
+      assert.ok(outcome === "exhausted" || outcome === "in_flight", outcome);
+    }
+    assert.equal(emailCalls, 0);
+    assert.equal(smsCalls, 1);
+    assert.equal(hqCalls, 0);
+    const stored = await db.get<{ status: string; channels_json: string }>(
+      `SELECT status, channels_json FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+      "risk|channel-cap",
+    );
+    const savedChannels = JSON.parse(stored?.channels_json || "[]") as Array<{ channel: string; state: string; attempts?: number }>;
+    assert.equal(stored?.status, "exhausted");
+    assert.equal(savedChannels.find((channel) => channel.channel === "email")?.attempts, 5);
+    assert.equal(savedChannels.find((channel) => channel.channel === "email")?.state, "failed");
+    assert.equal(savedChannels.find((channel) => channel.channel === "sms")?.attempts, 2);
+    assert.equal(savedChannels.find((channel) => channel.channel === "sms")?.state, "accepted");
+    const third = await emitCapitalNotify({
+      kind: "risk",
+      title: "cap",
+      message: "sms only",
+      dedupeKey: "risk|channel-cap",
+    });
+    assert.equal(third.outcome, "exhausted");
+    assert.equal(emailCalls, 0);
+    assert.equal(smsCalls, 1);
+    assert.equal(hqCalls, 0);
+  } finally {
+    setCapitalChannelSendersForTests(null);
+    setCapitalNotifyForTests(async () => {});
+    delete process.env.FOUNDER_PHONE;
+  }
+});
+
+test("the production monitor reconciles an accepted notice to delivered without a second send", async () => {
+  const saved = {
+    daily: process.env.AURA_CAPITAL_NOTIFY_DAILY,
+    failures: process.env.AURA_CAPITAL_NOTIFY_FAILURES,
+    poll: process.env.AURA_CAPITAL_NOTIFY_RECEIPT_POLL_LIMIT,
+    postmark: process.env.POSTMARK_SERVER_TOKEN,
+    sid: process.env.TWILIO_ACCOUNT_SID,
+    token: process.env.TWILIO_AUTH_TOKEN,
+  };
+  process.env.AURA_CAPITAL_NOTIFY_DAILY = "false";
+  process.env.AURA_CAPITAL_NOTIFY_FAILURES = "false";
+  process.env.AURA_CAPITAL_NOTIFY_RECEIPT_POLL_LIMIT = "1";
+  process.env.POSTMARK_SERVER_TOKEN = "postmark-test-token";
+  process.env.TWILIO_ACCOUNT_SID = "AC1234567890abcdef1234567890abcd";
+  process.env.TWILIO_AUTH_TOKEN = "twilio-test-token";
+  process.env.FOUNDER_PHONE = "+15555550123";
+  process.env.MASTER_OWNER_EMAIL = "founder@example.test";
+  process.env.GRANTS_OPERATOR_EMAIL = "grants@example.test";
+  const sid = `SM${"cd".repeat(16)}`;
+  let emailCalls = 0;
+  let smsCalls = 0;
+  let hqCalls = 0;
+  let fetches = 0;
+  let phase: "pending" | "delivered" = "pending";
+  setCapitalNotifyForTests(null);
+  setCapitalChannelSendersForTests({
+    email: async () => {
+      emailCalls += 1;
+      return {
+        success: true,
+        messageId: "pm-monitor-1",
+        providerResponse: { MessageID: "pm-monitor-1", Status: "Sent" },
+      };
+    },
+    sms: async () => {
+      smsCalls += 1;
+      return { success: true, messageId: sid, providerResponse: { sid, status: "queued" } };
+    },
+    hq: async () => {
+      hqCalls += 1;
+      return {
+        success: true,
+        messageId: "hq-monitor-1",
+        providerResponse: { status: "available_in_founder_inbox", queueId: "hq-monitor-1" },
+      };
+    },
+  });
+  setCapitalReceiptFetchForTests(async (input, init) => {
+    fetches += 1;
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    assert.equal(url.includes("postmark-test-token"), false);
+    assert.equal(url.includes("twilio-test-token"), false);
+    if (url.includes("pm-monitor-1")) {
+      assert.equal(headers.get("X-Postmark-Server-Token"), "postmark-test-token");
+      const body = phase === "delivered"
+        ? { MessageID: "pm-monitor-1", Status: "Sent", MessageEvents: [{ Type: "Delivered" }] }
+        : { MessageID: "pm-monitor-1", Status: "Sent" };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    assert.match(url, new RegExp(sid));
+    assert.match(headers.get("Authorization") || "", /^Basic /);
+    return new Response(JSON.stringify({ sid, status: phase === "delivered" ? "delivered" : "queued" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  });
+  try {
+    await ensureAuraCapitalTables();
+    const db = await getCapitalDb();
+    await db.run(
+      `UPDATE aura_capital_notify_dedupe
+       SET status = 'recorded'
+       WHERE status IN ('failed', 'pending')`,
+    );
+    const heldUntil = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    await db.run(
+      `UPDATE aura_capital_notify_dedupe
+       SET receipt_next_at = ?
+       WHERE status = 'accepted'`,
+      heldUntil,
+    );
+    const sent = await emitCapitalNotify({
+      kind: "fill",
+      title: "monitor receipt",
+      message: "accepted then delivered",
+      dedupeKey: "fill|monitor-receipt",
+    });
+    assert.equal(sent.outcome, "accepted");
+    assert.equal(emailCalls, 1);
+    assert.equal(smsCalls, 1);
+    assert.equal(hqCalls, 1);
+    assert.equal(getCapitalMonitorSnapshot().running, false);
+
+    await tickCapitalMonitor();
+    assert.equal(getCapitalMonitorSnapshot().running, false);
+    assert.equal(emailCalls, 1);
+    assert.equal(smsCalls, 1);
+    assert.equal(hqCalls, 1);
+    assert.equal(fetches, 1);
+    const backedOff = await db.get<{ status: string; delivered_at: string | null; receipt_next_at: string | null }>(
+      `SELECT status, delivered_at, receipt_next_at FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+      "fill|monitor-receipt",
+    );
+    assert.equal(backedOff?.status, "accepted");
+    assert.equal(backedOff?.delivered_at, null);
+    assert.ok(backedOff?.receipt_next_at && Date.parse(backedOff.receipt_next_at) > Date.now());
+
+    await tickCapitalMonitor();
+    assert.equal(fetches, 1);
+    assert.equal(emailCalls, 1);
+
+    await db.run(
+      `UPDATE aura_capital_notify_dedupe SET receipt_next_at = ? WHERE dedupe_key = ?`,
+      new Date(Date.now() - 1000).toISOString(),
+      "fill|monitor-receipt",
+    );
+    process.env.AURA_CAPITAL_NOTIFY_RECEIPT_POLL_LIMIT = "8";
+    phase = "delivered";
+    await tickCapitalMonitor();
+    assert.equal(emailCalls, 1);
+    assert.equal(smsCalls, 1);
+    assert.equal(hqCalls, 1);
+    assert.ok(fetches >= 2);
+    const delivered = await db.get<{ status: string; delivered_at: string | null; channels_json: string }>(
+      `SELECT status, delivered_at, channels_json FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+      "fill|monitor-receipt",
+    );
+    assert.equal(delivered?.status, "delivered");
+    assert.ok(delivered?.delivered_at);
+    const deliveredChannels = JSON.parse(delivered?.channels_json || "[]") as Array<{ channel: string; state: string }>;
+    assert.equal(deliveredChannels.find((channel) => channel.channel === "email")?.state, "delivered");
+    assert.equal(deliveredChannels.find((channel) => channel.channel === "sms")?.state, "delivered");
+    const fetchesAfterDelivered = fetches;
+    await tickCapitalMonitor();
+    assert.equal(fetches, fetchesAfterDelivered);
+    assert.equal(emailCalls, 1);
+    assert.equal(smsCalls, 1);
+    assert.equal(hqCalls, 1);
+    assert.equal(getCapitalMonitorSnapshot().running, false);
+    assert.equal(liveTradingStatus().enabled, false);
+
+    const historical = await db.get<{ status: string }>(
+      `SELECT status FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+      "fill|legacy",
+    );
+    assert.equal(historical?.status, "recorded");
+    const unverified = await db.get<{ status: string; delivered_at: string | null }>(
+      `SELECT status, delivered_at FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+      "fill|retry-once",
+    );
+    assert.equal(unverified?.status, "accepted");
+    assert.equal(unverified?.delivered_at, null);
+  } finally {
+    stopCapitalSignalMonitor();
+    setCapitalReceiptFetchForTests(null);
+    setCapitalChannelSendersForTests(null);
+    setCapitalNotifyForTests(async () => {});
+    delete process.env.FOUNDER_PHONE;
+    if (saved.daily == null) delete process.env.AURA_CAPITAL_NOTIFY_DAILY;
+    else process.env.AURA_CAPITAL_NOTIFY_DAILY = saved.daily;
+    if (saved.failures == null) delete process.env.AURA_CAPITAL_NOTIFY_FAILURES;
+    else process.env.AURA_CAPITAL_NOTIFY_FAILURES = saved.failures;
+    if (saved.poll == null) delete process.env.AURA_CAPITAL_NOTIFY_RECEIPT_POLL_LIMIT;
+    else process.env.AURA_CAPITAL_NOTIFY_RECEIPT_POLL_LIMIT = saved.poll;
     if (saved.postmark == null) delete process.env.POSTMARK_SERVER_TOKEN;
     else process.env.POSTMARK_SERVER_TOKEN = saved.postmark;
     if (saved.sid == null) delete process.env.TWILIO_ACCOUNT_SID;
