@@ -139,7 +139,16 @@ export interface IngestResult {
   liveTrading: { enabled: false; hardBlock: true; reason: string };
 }
 
-type CapitalNotify = (evt: { kind: string; title: string; message: string; dedupeKey?: string }) => Promise<void>;
+type CapitalNotifyEvent = { kind: string; title: string; message: string; dedupeKey?: string };
+type CapitalNotify = (evt: CapitalNotifyEvent) => Promise<void | { ok?: boolean; success?: boolean; error?: string }>;
+
+export type CapitalNotifyOutcome = "delivered" | "duplicate" | "failed" | "in_flight" | "exhausted" | "skipped";
+
+export interface CapitalNotifyDelivery {
+  outcome: CapitalNotifyOutcome;
+  error?: string;
+  reason?: string;
+}
 
 export const CAPITAL_DB_FILENAME = "aura_capital_paper.sqlite";
 /** Independent of the paper fill transaction — survives fill ROLLBACK. Not AT-30 / ifcdc.db. */
@@ -1412,61 +1421,211 @@ export function capitalNotifyKindEnabled(kind: string): boolean {
   return flag("AURA_CAPITAL_NOTIFY_OTHER", true);
 }
 
-async function emitCapitalNotify(evt: {
-  kind: string;
-  title: string;
-  message: string;
-  dedupeKey?: string;
-}): Promise<void> {
-  if (!isCapitalModuleEnabled()) return;
-  if (!capitalNotifyKindEnabled(evt.kind)) return;
+function capitalNotifyLeaseMs(): number {
+  const n = Number(process.env.AURA_CAPITAL_NOTIFY_LEASE_MS);
+  if (Number.isFinite(n) && n >= 0) return n;
+  return 30_000;
+}
+
+function capitalNotifyMaxAttempts(): number {
+  return envInt("AURA_CAPITAL_NOTIFY_MAX_ATTEMPTS", 5);
+}
+
+function notifySendError(result: void | { ok?: boolean; success?: boolean; error?: string }): string | null {
+  if (!result || typeof result !== "object") return null;
+  if (result.ok === false || result.success === false) {
+    return String(result.error || "notify_send_failed").slice(0, 300);
+  }
+  return null;
+}
+
+async function claimCapitalNotify(
+  db: Database,
+  row: { key: string; kind: string; title: string; message: string },
+): Promise<"send" | "duplicate" | "in_flight" | "exhausted"> {
+  const max = capitalNotifyMaxAttempts();
+  const lease = capitalNotifyLeaseMs();
+  for (let race = 0; race < 2; race++) {
+    const existing = await db.get<{
+      status: string;
+      attempts: number;
+      updated_at: string | null;
+      created_at: string;
+    }>(
+      `SELECT status, attempts, updated_at, created_at FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+      row.key,
+    );
+    if (!existing) {
+      try {
+        const now = new Date().toISOString();
+        await db.run(
+          `INSERT INTO aura_capital_notify_dedupe
+             (dedupe_key, created_at, kind, status, attempts, title, message, updated_at)
+           VALUES (?, ?, ?, 'pending', 1, ?, ?, ?)`,
+          row.key,
+          now,
+          row.kind,
+          row.title,
+          row.message,
+          now,
+        );
+        return "send";
+      } catch (err) {
+        if (isUniqueConstraint(err)) continue;
+        throw err;
+      }
+    }
+    if (existing.status === "delivered") return "duplicate";
+    const attempts = Number(existing.attempts || 0);
+    if (attempts >= max) return "exhausted";
+    const stamp = Date.parse(existing.updated_at || existing.created_at || "");
+    const age = Number.isFinite(stamp) ? Date.now() - stamp : lease + 1;
+    if (existing.status === "pending" && age < lease) return "in_flight";
+    const now = new Date().toISOString();
+    const claimed = await db.run(
+      `UPDATE aura_capital_notify_dedupe
+       SET status = 'pending', attempts = attempts + 1, title = ?, message = ?, updated_at = ?, last_error = NULL
+       WHERE dedupe_key = ? AND status != 'delivered' AND attempts < ?`,
+      row.title,
+      row.message,
+      now,
+      row.key,
+      max,
+    );
+    if (Number(claimed?.changes || 0) === 1) return "send";
+    const again = await db.get<{ status: string; attempts: number }>(
+      `SELECT status, attempts FROM aura_capital_notify_dedupe WHERE dedupe_key = ?`,
+      row.key,
+    );
+    if (again?.status === "delivered") return "duplicate";
+    if (Number(again?.attempts || 0) >= max) return "exhausted";
+    return "in_flight";
+  }
+  return "in_flight";
+}
+
+/**
+ * Founder paper notices are durable until send succeeds.
+ * A failed send keeps the dedupe row retryable. Callers never see a throw.
+ * This does not start a monitor and does not enable live brokerage.
+ */
+export async function emitCapitalNotify(evt: CapitalNotifyEvent): Promise<CapitalNotifyDelivery> {
+  if (!isCapitalModuleEnabled()) return { outcome: "skipped", reason: "module_disabled" };
+  if (!capitalNotifyKindEnabled(evt.kind)) return { outcome: "skipped", reason: "kind_disabled" };
+  const key = String(evt.dedupeKey || `${evt.kind}|${evt.title}`).slice(0, 200);
+  const title = String(evt.title || "").slice(0, 300);
+  const message = String(evt.message || "").slice(0, 4000);
   try {
     await ensureAuraCapitalTables();
     const db = await getCapitalDb();
-    const key = String(evt.dedupeKey || `${evt.kind}|${evt.title}`).slice(0, 200);
+    const claim = await claimCapitalNotify(db, { key, kind: evt.kind, title, message });
+    if (claim !== "send") return { outcome: claim };
     try {
+      const sent = await notifyImpl({ kind: evt.kind, title, message, dedupeKey: key });
+      const rejected = notifySendError(sent);
+      if (rejected) throw new Error(rejected);
+      const now = new Date().toISOString();
       await db.run(
-        `INSERT INTO aura_capital_notify_dedupe (dedupe_key, created_at, kind) VALUES (?, ?, ?)`,
+        `UPDATE aura_capital_notify_dedupe
+         SET status = 'delivered', delivered_at = ?, updated_at = ?, last_error = NULL
+         WHERE dedupe_key = ? AND status != 'delivered'`,
+        now,
+        now,
         key,
-        new Date().toISOString(),
-        evt.kind,
       );
+      return { outcome: "delivered" };
     } catch (err) {
-      if (isUniqueConstraint(err)) return;
-      throw err;
+      const error = String((err as { message?: string })?.message || "notify_send_failed").slice(0, 300);
+      const now = new Date().toISOString();
+      await db.run(
+        `UPDATE aura_capital_notify_dedupe
+         SET status = 'failed', last_error = ?, updated_at = ?
+         WHERE dedupe_key = ? AND status != 'delivered'`,
+        error,
+        now,
+        key,
+      );
+      return { outcome: "failed", error };
     }
-  } catch {
-    return;
+  } catch (err) {
+    return {
+      outcome: "failed",
+      error: String((err as { message?: string })?.message || "notify_persist_failed").slice(0, 300),
+    };
   }
-  await notifyImpl(evt);
 }
 
-async function defaultCapitalNotify(evt: {
-  kind: string;
-  title: string;
-  message: string;
-  dedupeKey?: string;
-}): Promise<void> {
-  if (!isCapitalModuleEnabled()) return;
+/** Re-drive failed or stale paper notices. Does not start a timer or contact a broker. */
+export async function retryUndeliveredCapitalNotifications(limit = 20): Promise<{
+  attempted: number;
+  delivered: number;
+  failed: number;
+  skipped: number;
+}> {
+  const empty = { attempted: 0, delivered: 0, failed: 0, skipped: 0 };
+  if (!isCapitalModuleEnabled()) return empty;
   try {
-    const to = getFounderEmail();
-    if (!to) return;
-    await sendHqNotification({
-      to,
-      channel: "email",
-      subject: evt.title,
-      body: `${evt.message}\n\nFOUNDER-ONLY personal paper trading notice. Do not forward to non-Founder leadership.\nLedger: ${CAPITAL_LEDGER_NAMESPACE} (${CAPITAL_FUND_CLASS})\nLive trading: DISABLED\nHQ: /hq/aura-capital\n\n— AURA Capital Intelligence`,
-      metadata: {
-        module: CAPITAL_MODULE,
-        kind: evt.kind,
-        fundClass: CAPITAL_FUND_CLASS,
-        founderOnly: true,
-        personalTrading: true,
-        recipients: "founder_only",
-      },
-    });
+    await ensureAuraCapitalTables();
+    const db = await getCapitalDb();
+    const max = capitalNotifyMaxAttempts();
+    const staleBefore = new Date(Date.now() - capitalNotifyLeaseMs()).toISOString();
+    const bounded = Math.max(1, Math.min(50, Math.floor(limit) || 20));
+    const rows = await db.all<{ dedupe_key: string; kind: string; title: string; message: string }>(
+      `SELECT dedupe_key, kind, title, message
+       FROM aura_capital_notify_dedupe
+       WHERE IFNULL(title, '') != ''
+         AND IFNULL(message, '') != ''
+         AND attempts < ?
+         AND (
+           status = 'failed'
+           OR (status = 'pending' AND IFNULL(updated_at, created_at) <= ?)
+         )
+       ORDER BY IFNULL(updated_at, created_at) ASC
+       LIMIT ?`,
+      max,
+      staleBefore,
+      bounded,
+    );
+    const list = Array.isArray(rows) ? rows : [];
+    const summary = { ...empty };
+    for (const row of list) {
+      const result = await emitCapitalNotify({
+        kind: row.kind,
+        title: row.title,
+        message: row.message,
+        dedupeKey: row.dedupe_key,
+      });
+      summary.attempted += 1;
+      if (result.outcome === "delivered") summary.delivered += 1;
+      else if (result.outcome === "failed") summary.failed += 1;
+      else summary.skipped += 1;
+    }
+    return summary;
   } catch {
-    /* Founder email may be unset in unit tests */
+    return empty;
+  }
+}
+
+async function defaultCapitalNotify(evt: CapitalNotifyEvent): Promise<void> {
+  if (!isCapitalModuleEnabled()) return;
+  const to = getFounderEmail();
+  if (!to) throw new Error("founder_email_unset");
+  const result = await sendHqNotification({
+    to,
+    channel: "email",
+    subject: evt.title,
+    body: `${evt.message}\n\nFOUNDER-ONLY personal paper trading notice. Do not forward to non-Founder leadership.\nLedger: ${CAPITAL_LEDGER_NAMESPACE} (${CAPITAL_FUND_CLASS})\nLive trading: DISABLED\nHQ: /hq/aura-capital\n\n— AURA Capital Intelligence`,
+    metadata: {
+      module: CAPITAL_MODULE,
+      kind: evt.kind,
+      fundClass: CAPITAL_FUND_CLASS,
+      founderOnly: true,
+      personalTrading: true,
+      recipients: "founder_only",
+    },
+  });
+  if (!result?.success) {
+    throw new Error(String(result?.error || "notify_send_failed").slice(0, 300));
   }
 }
 
@@ -1924,6 +2083,24 @@ export async function ensureAuraCapitalTables(): Promise<void> {
     await db.exec(`ALTER TABLE aura_capital_paper_positions ADD COLUMN entry_costs REAL NOT NULL DEFAULT 0`);
   } catch {
     /* column already present */
+  }
+  // Pre-migration dedupe rows default to delivered so historical paper events are not resent.
+  // New rows set status explicitly and stay retryable until a send succeeds.
+  const notifyReliabilityColumns = [
+    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN status TEXT NOT NULL DEFAULT 'delivered'`,
+    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN last_error TEXT`,
+    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN delivered_at TEXT`,
+    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN title TEXT`,
+    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN message TEXT`,
+    `ALTER TABLE aura_capital_notify_dedupe ADD COLUMN updated_at TEXT`,
+  ];
+  for (const sql of notifyReliabilityColumns) {
+    try {
+      await db.exec(sql);
+    } catch {
+      /* column already present */
+    }
   }
   const row = await db.get<{ id: string }>("SELECT id FROM aura_capital_control WHERE id = 'default'");
   if (!row) {
@@ -4033,6 +4210,7 @@ export async function tickCapitalMonitor(): Promise<void> {
           dedupeKey: `intel-fail|${windowId}`,
         });
       }
+      await retryUndeliveredCapitalNotifications();
     });
   } catch {
     /* monitor never crashes HQ */
