@@ -15,6 +15,7 @@ import { formatLocaleNumber } from "../../utils/safeFormat";
 import { HqApiError } from "../../api/hqApiFetch";
 import { AuraExecutiveChatWorkspace } from "../../components/hq/aura/AuraExecutiveChatWorkspace";
 import { AURA_NAV_SUGGESTIONS } from "../../utils/auraNavigation";
+import { playAuraSpeech } from "../../lib/auraSpeech";
 
 type AuraMode = "ask" | "brief" | "intelligence" | "monitor" | "navigate";
 
@@ -63,6 +64,11 @@ const AuraCommandCenterPage: React.FC = () => {
   const [intelError, setIntelError] = useState<string | null>(null);
 
   const { data: status } = useQuery({ queryKey: ["hq-aura-status"], queryFn: hqApi.auraStatus });
+  const { data: voiceStatus } = useQuery({ queryKey: ["hq-aura-voicebox-status"], queryFn: hqApi.auraVoiceboxStatus, retry: false });
+  const playVoiceBlob = async (blob: Blob) => {
+    await playAuraSpeech(blob);
+  };
+  const voicePilotEnabled = Boolean(voiceStatus?.enabled);
   const moduleMonitor = useQuery({
     queryKey: ["copilot-module-monitor"],
     queryFn: intelligenceApi.moduleMonitor,
@@ -170,6 +176,10 @@ const AuraCommandCenterPage: React.FC = () => {
         <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem" }}>
           <StatusBadge label={status.auraCore ? "AURA Core Connected" : "Enterprise Mode"} variant={status.auraCore ? "success" : "gold"} pulse={status.auraCore} />
           <StatusBadge
+            label={voicePilotEnabled ? "AURA Official Voice Ready" : "AURA Voice Pilot Off"}
+            variant={voicePilotEnabled ? "success" : "muted"}
+          />
+          <StatusBadge
             label={moduleCount != null ? `${moduleCount} Modules Monitored` : "Scanning modules…"}
             variant="muted"
           />
@@ -222,6 +232,13 @@ const AuraCommandCenterPage: React.FC = () => {
               <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem" }}>
                 <button type="button" className="hq-btn hq-btn-primary hq-btn-sm" disabled={briefingMutation.isPending} onClick={() => briefingMutation.mutate("daily")}>Founder Briefing</button>
                 <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={briefingMutation.isPending} onClick={() => briefingMutation.mutate("board")}>Board Briefing</button>
+                {voicePilotEnabled && (
+                  <>
+                    <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" onClick={() => hqApi.auraVoiceboxBriefing("daily").then(playVoiceBlob).catch((err) => setBriefError(errorMessage(err)))}>Speak Briefing</button>
+                    <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" onClick={() => hqApi.auraVoiceboxStatusReport().then(playVoiceBlob).catch((err) => setBriefError(errorMessage(err)))}>Speak Status Report</button>
+                    <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" onClick={() => hqApi.auraVoiceboxNotification("AURA notification", "Founder notification playback is ready for review.").then(playVoiceBlob).catch((err) => setBriefError(errorMessage(err)))}>Speak Notification</button>
+                  </>
+                )}
                 <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" disabled={execSummaryMutation.isPending} onClick={() => execSummaryMutation.mutate()}>Executive Summary</button>
                 <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" disabled={boardReportMutation.isPending} onClick={() => boardReportMutation.mutate()}>Board Report</button>
               </div>

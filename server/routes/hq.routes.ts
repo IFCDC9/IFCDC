@@ -48,6 +48,7 @@ import marketingSeoRouter from "./marketingSeo.routes";
 import auraMusicNodeRouter from "./auraMusicNode.routes";
 import auraOpsVerifyRouter from "./auraOpsVerify.routes";
 import auraCapitalRouter from "./auraCapital.routes";
+import auraVoiceboxRouter from "./auraVoicebox.routes";
 import {
   detectOperationalAnomalies,
   predictFinancialRisk,
@@ -129,6 +130,7 @@ router.use("/marketing/seo", marketingSeoRouter);
 router.use("/aura/ops", auraOpsVerifyRouter);
 router.use("/aura/music", auraMusicNodeRouter);
 router.use(auraCapitalRouter);
+router.use("/aura/voicebox", auraVoiceboxRouter);
 
 router.get("/health", (_req: Request, res: Response) => {
   // Presence flags only — never echo secret values.
@@ -843,6 +845,7 @@ router.get("/aura/status", hqAuthRequired, async (_req, res) => {
       "financial_risk_prediction",
       "compliance_tracking",
       "executive_summaries",
+      "official_voice_pilot",
     ],
   });
 });

@@ -34,6 +34,9 @@ jobs:
       - name: Type Check
         run: npm run check
 
+      - name: AURA Official Voice pilot tests
+        run: npm run test:aura-voice-service
+
       - name: AURA Capital Intelligence paper tests
         run: npm run aura:capital-test
 

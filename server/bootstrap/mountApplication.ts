@@ -78,6 +78,10 @@ export async function mountApplication(app: Express, opts: MountApplicationOptio
   app.use("/api/hq", hqRouter);
   app.use("/api/hq/v1", enterpriseApiRouter);
 
+  if (process.platform === "win32" && process.env.NODE_ENV !== "production") {
+    void import("../hq/auraVoiceboxLocal").then(({ ensureVoiceboxRunning }) => ensureVoiceboxRunning()).catch(() => undefined);
+  }
+
   const monolithDeps = {
     twilio: twilioSenders,
     twilioClient,

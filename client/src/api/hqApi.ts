@@ -504,6 +504,36 @@ async function hqFetch<T>(path: string, options?: RequestInit & { timeoutMs?: nu
   return hqApiFetch<T>(`/api/hq${path}`, { ...init, timeoutMs });
 }
 
+async function waitForAuraVoiceAudio(path: string, body: Record<string, unknown>, fallbackError: string): Promise<Blob> {
+  const started = await fetch(path, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (started.status === 200) return started.blob();
+  const payload = await started.json().catch(() => ({ error: started.statusText }));
+  if (started.status !== 202 || typeof payload.jobId !== "string") {
+    throw new Error(typeof payload.error === "string" ? payload.error : fallbackError);
+  }
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    const job = await hqFetch<{ status: string; audioReady?: boolean; error?: string | null }>(
+      `/aura/voicebox/jobs/${payload.jobId}`,
+    );
+    if (job.audioReady) {
+      const audio = await fetch(`/api/hq/aura/voicebox/jobs/${payload.jobId}/audio`, { credentials: "include" });
+      if (!audio.ok) throw new Error(fallbackError);
+      return audio.blob();
+    }
+    if (job.status === "failed" || job.status === "expired") {
+      throw new Error(typeof job.error === "string" && job.error ? job.error : fallbackError);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 750));
+  }
+  throw new Error("voice_worker_timeout");
+}
+
 export const hqApi = {
   executiveOverview: () =>
     hqFetch<ExecutiveOverview>("/executive/overview", { timeoutMs: EXECUTIVE_OVERVIEW_FETCH_TIMEOUT_MS }),
@@ -1121,6 +1151,44 @@ export const hqApi = {
   appDiagnostics: (appId: string) => hqFetch<AppDiagnostics>(`/software-division/${appId}/diagnostics`),
   allDiagnostics: () => hqFetch<{ diagnostics: AppDiagnostics[] }>("/software-division/diagnostics"),
   auraStatus: () => hqFetch<{ auraCore: boolean; capabilities: string[] }>("/aura/status"),
+  auraVoiceboxStatus: () =>
+    hqFetch<{
+      ok: boolean;
+      reachable: boolean;
+      primaryProfile: string;
+      publicExposure: boolean;
+      voiceboxPublic: boolean;
+      founderApprovalRequired: boolean;
+      founderOnly?: boolean;
+      asyncSpeech?: boolean;
+      listeningApprovalRequired?: boolean;
+      enabled?: boolean;
+      worker?: { online: boolean; voiceboxOk: boolean };
+      progressivePlayback?: boolean;
+      streamingSynthesis?: boolean;
+      firstAudioTargetMs?: number;
+    }>("/aura/voicebox/status"),
+  auraVoiceboxSettings: () =>
+    hqFetch<{
+      primaryProfile: string;
+      enabled: boolean;
+      progressivePlayback: boolean;
+      streamingSynthesis: boolean;
+      firstAudioTargetMs: number;
+      devices: string[];
+      publicVoicebox: boolean;
+      productionDeployed: boolean;
+      founderOnly?: boolean;
+      asyncSpeech?: boolean;
+    }>("/aura/voicebox/settings"),
+  auraVoiceboxSpeak: async (text: string, kind: "conversation" | "briefing" | "status" | "notification" = "conversation") =>
+    waitForAuraVoiceAudio("/api/hq/aura/voicebox/speak", { text, kind, async: true }, "Voice playback failed"),
+  auraVoiceboxBriefing: async (focus: "daily" | "board" = "daily") =>
+    waitForAuraVoiceAudio("/api/hq/aura/voicebox/briefing", { focus, async: true }, "Spoken briefing failed"),
+  auraVoiceboxStatusReport: async () =>
+    waitForAuraVoiceAudio("/api/hq/aura/voicebox/status-report", { async: true }, "Spoken status report failed"),
+  auraVoiceboxNotification: async (title: string, message: string) =>
+    waitForAuraVoiceAudio("/api/hq/aura/voicebox/notification", { title, message, async: true }, "Spoken notification failed"),
   auraMusicHealth: () => hqFetch<AuraMusicHealthSummary>("/aura/music/health", { timeoutMs: 8_000 }),
   auraMusicCommandCenter: () =>
     hqFetch<AuraMusicCommandCenter>("/aura/music/command-center", { timeoutMs: 8_000 }),
