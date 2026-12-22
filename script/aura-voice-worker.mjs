@@ -94,6 +94,70 @@ async function resolveProfile(origin) {
 }
 
 const HEARTBEAT_INTERVAL_MS = 5_000;
+const SEGMENT_MAX_CHARS = 90;
+const audioCache = new Map();
+const CACHE_MAX = 16;
+let synthLock = Promise.resolve();
+
+function splitSpokenSegments(text, maxChars = SEGMENT_MAX_CHARS) {
+  const cleaned = String(text || "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+  const sentences = cleaned.split(/(?<=[.!?])\s+/).map((part) => part.trim()).filter(Boolean);
+  const segments = [];
+  for (const sentence of sentences.length ? sentences : [cleaned]) {
+    if (sentence.length <= maxChars) {
+      segments.push(sentence);
+      continue;
+    }
+    let current = "";
+    for (const word of sentence.split(" ")) {
+      const next = current ? `${current} ${word}` : word;
+      if (next.length > maxChars && current) {
+        segments.push(current);
+        current = word;
+      } else {
+        current = next;
+      }
+    }
+    if (current) segments.push(current);
+  }
+  return segments;
+}
+
+function concatWavs(parts) {
+  if (parts.length === 1) return parts[0];
+  const pcm = Buffer.concat(parts.map((part) => {
+    let offset = 12;
+    while (offset + 8 <= part.length) {
+      const chunkId = part.toString("ascii", offset, offset + 4);
+      const size = part.readUInt32LE(offset + 4);
+      if (chunkId === "data") return part.subarray(offset + 8, offset + 8 + size);
+      offset += 8 + size + (size % 2);
+    }
+    throw new Error("voicebox_wav_invalid");
+  }));
+  const header = Buffer.from(parts[0].subarray(0, 44));
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+function cacheGet(text) {
+  return audioCache.get(text) || null;
+}
+
+function cacheSet(text, value) {
+  audioCache.set(text, value);
+  if (audioCache.size <= CACHE_MAX) return;
+  const oldest = audioCache.keys().next().value;
+  if (oldest) audioCache.delete(oldest);
+}
+
+function withSynthLock(work) {
+  const run = synthLock.then(work, work);
+  synthLock = run.then(() => undefined, () => undefined);
+  return run;
+}
 
 async function sendHeartbeat(token, voiceboxOk) {
   await hq("/worker/heartbeat", token, { voiceboxOk, profile: "AURA 2.0", loopbackOnly: true });
@@ -140,8 +204,40 @@ export async function runWorkerCycle({ once = false } = {}) {
   try {
     if (leased.job.profile !== "AURA 2.0") throw new Error("voice_profile_rejected");
     const spoken = await withHeartbeats(token, voiceboxOk, async () => {
-      const profileId = await resolveProfile(origin);
-      return synthesize(origin, profileId, leased.job.text);
+      return withSynthLock(async () => {
+        const cached = cacheGet(leased.job.text);
+        if (cached) return cached;
+        const profileId = await resolveProfile(origin);
+        const segments = splitSpokenSegments(leased.job.text);
+        const started = Date.now();
+        const parts = [];
+        for (let i = 0; i < segments.length; i++) {
+          const piece = await synthesize(origin, profileId, segments[i]);
+          parts.push(piece.audio);
+          if (segments.length > 1) {
+            await hq("/worker/progress", token, {
+              jobId: leased.job.id,
+              leaseId: leased.leaseId,
+              segmentIndex: i,
+              audioBase64: piece.audio.toString("base64"),
+              latencyMs: Date.now() - started,
+              segmentCount: segments.length,
+            });
+          }
+        }
+        const audio = concatWavs(parts);
+        if (audio.length > 2_000_000) throw new Error("voice_audio_too_large");
+        const wav = certify(leased.job.text, audio);
+        const result = {
+          audio,
+          durationSec: wav.durationSec,
+          latencyMs: Date.now() - started,
+          firstAudioLatencyMs: parts.length ? undefined : undefined,
+          cached: false,
+        };
+        cacheSet(leased.job.text, { ...result, cached: true, latencyMs: 0 });
+        return result;
+      });
     });
     await hq("/worker/complete", token, {
       jobId: leased.job.id,
@@ -151,7 +247,7 @@ export async function runWorkerCycle({ once = false } = {}) {
       latencyMs: spoken.latencyMs,
       durationSec: spoken.durationSec,
     });
-    return { idle: false, jobId: leased.job.id, durationSec: spoken.durationSec, latencyMs: spoken.latencyMs };
+    return { idle: false, jobId: leased.job.id, durationSec: spoken.durationSec, latencyMs: spoken.latencyMs, cached: Boolean(spoken.cached) };
   } catch (error) {
     await hq("/worker/fail", token, {
       jobId: leased.job.id,

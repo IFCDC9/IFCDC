@@ -16,7 +16,12 @@ import {
   getAuraVoiceServiceSnapshot,
   getPublicVoiceJob,
   getVoiceJob,
+  getVoiceJobFirstAudio,
+  getVoiceJobRemainderAudio,
+  getVoiceJobSegmentAudio,
+  cancelVoiceJob,
   leaseVoiceJob,
+  progressVoiceJob,
   recordWorkerHeartbeat,
   waitForVoiceJob,
   workerAuthorized,
@@ -148,6 +153,29 @@ router.post("/worker/lease", (req: Request, res: Response) => {
   }
 });
 
+router.post("/worker/progress", (req: Request, res: Response) => {
+  if (!workerGuard(req, res)) return;
+  try {
+    assertVoiceOperationsAllowed();
+    const encoded = String(req.body?.audioBase64 || "");
+    const maxEncoded = Math.ceil(getAuraVoiceConfig().maxAudioBytes * 4 / 3) + 8;
+    if (encoded.length > maxEncoded) throw new Error("voice_audio_too_large");
+    const audio = encoded ? Buffer.from(encoded, "base64") : undefined;
+    const job = progressVoiceJob({
+      jobId: String(req.body?.jobId || ""),
+      leaseId: String(req.body?.leaseId || ""),
+      audio,
+      latencyMs: Number(req.body?.latencyMs || 0),
+      segmentCount: Number(req.body?.segmentCount || 1),
+      segmentIndex: req.body?.segmentIndex == null ? undefined : Number(req.body.segmentIndex),
+    });
+    res.json({ ok: true, jobId: job.id, firstSegmentReady: true, voiceboxPublic: false });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "voice_progress_failed";
+    res.status(voiceErrorStatus(message) === 500 ? 400 : voiceErrorStatus(message)).json({ error: message, voiceboxPublic: false });
+  }
+});
+
 router.post("/worker/complete", (req: Request, res: Response) => {
   if (!workerGuard(req, res)) return;
   try {
@@ -196,8 +224,44 @@ router.get("/jobs/:jobId", hqAuthRequired, requireHQModule("aura"), founderOnly,
   res.json(job);
 });
 
+router.post("/jobs/:jobId/cancel", hqAuthRequired, requireHQModule("aura"), founderOnly, (req: Request, res: Response) => {
+  try {
+    const job = cancelVoiceJob(String(req.params.jobId || ""));
+    res.json({ ok: true, jobId: job.id, status: job.status, voiceboxPublic: false });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "voice_cancel_failed";
+    res.status(message === "voice_job_not_found" ? 404 : 400).json({ error: message, voiceboxPublic: false });
+  }
+});
+
 router.get("/jobs/:jobId/audio", hqAuthRequired, requireHQModule("aura"), founderOnly, (req: Request, res: Response) => {
   const job = getVoiceJob(String(req.params.jobId || ""));
+  const part = String(req.query?.part || "");
+  if (part === "first") {
+    const firstAudio = getVoiceJobFirstAudio(String(req.params.jobId || ""));
+    if (!job || !firstAudio) {
+      return res.status(404).json({ error: "voice_audio_unavailable", voiceboxPublic: false });
+    }
+    sendAudio(req, res, { ...job, audio: firstAudio, contentType: "audio/wav" });
+    return;
+  }
+  if (part === "segment") {
+    const index = Number(req.query?.index);
+    const segment = getVoiceJobSegmentAudio(String(req.params.jobId || ""), index);
+    if (!job || !segment) {
+      return res.status(404).json({ error: "voice_audio_unavailable", voiceboxPublic: false });
+    }
+    sendAudio(req, res, { ...job, audio: segment, contentType: "audio/wav" });
+    return;
+  }
+  if (part === "rest") {
+    const remainder = getVoiceJobRemainderAudio(String(req.params.jobId || ""));
+    if (!job || !remainder) {
+      return res.status(404).json({ error: "voice_audio_unavailable", voiceboxPublic: false });
+    }
+    sendAudio(req, res, { ...job, audio: remainder, contentType: "audio/wav" });
+    return;
+  }
   if (!job || job.status !== "completed" || !job.audio) {
     return res.status(404).json({ error: "voice_audio_unavailable", voiceboxPublic: false });
   }

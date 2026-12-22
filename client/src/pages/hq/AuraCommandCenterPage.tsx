@@ -15,7 +15,8 @@ import { formatLocaleNumber } from "../../utils/safeFormat";
 import { HqApiError } from "../../api/hqApiFetch";
 import { AuraExecutiveChatWorkspace } from "../../components/hq/aura/AuraExecutiveChatWorkspace";
 import { AURA_NAV_SUGGESTIONS } from "../../utils/auraNavigation";
-import { playAuraSpeech } from "../../lib/auraSpeech";
+import { AuraSpeechPlayControl } from "../../components/hq/aura/AuraSpeechPlayControl";
+import { getActiveAuraSpeechJobId, isAuraSpeechNeedsGesture, playAuraVoiceJob, playPendingAuraSpeech, stopAuraSpeech } from "../../lib/auraSpeech";
 
 type AuraMode = "ask" | "brief" | "intelligence" | "monitor" | "navigate";
 
@@ -62,11 +63,44 @@ const AuraCommandCenterPage: React.FC = () => {
   const [navResult, setNavResult] = useState<Record<string, unknown> | null>(null);
   const [briefError, setBriefError] = useState<string | null>(null);
   const [intelError, setIntelError] = useState<string | null>(null);
+  const [speechNeedsPlay, setSpeechNeedsPlay] = useState(false);
+  const [speechBusy, setSpeechBusy] = useState(false);
 
   const { data: status } = useQuery({ queryKey: ["hq-aura-status"], queryFn: hqApi.auraStatus });
   const { data: voiceStatus } = useQuery({ queryKey: ["hq-aura-voicebox-status"], queryFn: hqApi.auraVoiceboxStatus, retry: false });
-  const playVoiceBlob = async (blob: Blob) => {
-    await playAuraSpeech(blob);
+  const playVoiceJob = async (playback: Promise<{ jobId: string | null; firstBlob: Blob; remainingSegments: AsyncGenerator<Blob> | null; firstAudioMs: number }>) => {
+    if (speechBusy) return;
+    setSpeechBusy(true);
+    setBriefError(null);
+    try {
+      await playAuraVoiceJob(await playback);
+      setSpeechNeedsPlay(false);
+    } catch (err) {
+      if (isAuraSpeechNeedsGesture(err)) {
+        setSpeechNeedsPlay(true);
+        setBriefError("AURA speech is ready. Press Play to hear it.");
+        return;
+      }
+      setBriefError(errorMessage(err));
+    } finally {
+      setSpeechBusy(false);
+    }
+  };
+  const playPendingVoice = async () => {
+    try {
+      await playPendingAuraSpeech();
+      setSpeechNeedsPlay(false);
+      setBriefError(null);
+    } catch (err) {
+      setBriefError(errorMessage(err));
+    }
+  };
+  const stopVoice = async () => {
+    const jobId = getActiveAuraSpeechJobId();
+    stopAuraSpeech();
+    setSpeechNeedsPlay(false);
+    setSpeechBusy(false);
+    if (jobId) await hqApi.auraVoiceboxCancel(jobId).catch(() => undefined);
   };
   const voicePilotEnabled = Boolean(voiceStatus?.enabled);
   const moduleMonitor = useQuery({
@@ -234,9 +268,10 @@ const AuraCommandCenterPage: React.FC = () => {
                 <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={briefingMutation.isPending} onClick={() => briefingMutation.mutate("board")}>Board Briefing</button>
                 {voicePilotEnabled && (
                   <>
-                    <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" onClick={() => hqApi.auraVoiceboxBriefing("daily").then(playVoiceBlob).catch((err) => setBriefError(errorMessage(err)))}>Speak Briefing</button>
-                    <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" onClick={() => hqApi.auraVoiceboxStatusReport().then(playVoiceBlob).catch((err) => setBriefError(errorMessage(err)))}>Speak Status Report</button>
-                    <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" onClick={() => hqApi.auraVoiceboxNotification("AURA notification", "Founder notification playback is ready for review.").then(playVoiceBlob).catch((err) => setBriefError(errorMessage(err)))}>Speak Notification</button>
+                    <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={speechBusy} onClick={() => void playVoiceJob(hqApi.auraVoiceboxBriefingPlayback("daily"))}>Speak Briefing</button>
+                    <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" disabled={speechBusy} onClick={() => void playVoiceJob(hqApi.auraVoiceboxStatusReportPlayback())}>Speak Status Report</button>
+                    <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" disabled={speechBusy} onClick={() => void playVoiceJob(hqApi.auraVoiceboxNotificationPlayback("AURA notification", "Founder notification playback is ready for review."))}>Speak Notification</button>
+                    <AuraSpeechPlayControl visible={speechNeedsPlay} onPlay={() => void playPendingVoice()} stopVisible={speechBusy} onStop={() => void stopVoice()} />
                   </>
                 )}
                 <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" disabled={execSummaryMutation.isPending} onClick={() => execSummaryMutation.mutate()}>Executive Summary</button>

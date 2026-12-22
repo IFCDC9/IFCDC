@@ -19,7 +19,8 @@ import {
   X,
 } from "lucide-react";
 import { hqApi, type AuraCommandResponse } from "../../../api/hqApi";
-import { playAuraSpeech } from "../../../lib/auraSpeech";
+import { AuraSpeechPlayControl } from "./AuraSpeechPlayControl";
+import { getActiveAuraSpeechJobId, isAuraSpeechNeedsGesture, playAuraVoiceJob, playPendingAuraSpeech, stopAuraSpeech } from "../../../lib/auraSpeech";
 import { grantsApi } from "../../../api/grantsApi";
 import {
   CONTINUE_CHUNK_CHARS,
@@ -115,6 +116,8 @@ export function AuraExecutiveChatWorkspace({
   const [founderMode, setFounderMode] = useState(false);
   const [voicePilotEnabled, setVoicePilotEnabled] = useState(false);
   const [identityLabel, setIdentityLabel] = useState<string | null>(null);
+  const [speechNeedsPlay, setSpeechNeedsPlay] = useState(false);
+  const [speechBusy, setSpeechBusy] = useState(false);
 
   const moduleRef = useRef(module);
   const contextRefBox = useRef(contextRef);
@@ -488,6 +491,22 @@ export function AuraExecutiveChatWorkspace({
           )}
         </div>
         <div className="hq-aura-cmd-header-actions">
+          <AuraSpeechPlayControl
+            visible={speechNeedsPlay}
+            onPlay={() => {
+              void playPendingAuraSpeech()
+                .then(() => setSpeechNeedsPlay(false))
+                .catch((err) => showToast(err instanceof Error ? err.message : "Voice playback failed"));
+            }}
+            stopVisible={speechBusy}
+            onStop={() => {
+              const jobId = getActiveAuraSpeechJobId();
+              stopAuraSpeech();
+              setSpeechNeedsPlay(false);
+              setSpeechBusy(false);
+              if (jobId) void hqApi.auraVoiceboxCancel(jobId).catch(() => undefined);
+            }}
+          />
           <button type="button" className="hq-aura-cmd-icon" onClick={clearMemory} title="Clear conversation" aria-label="Clear conversation">
             <Eraser size={15} />
           </button>
@@ -575,12 +594,22 @@ export function AuraExecutiveChatWorkspace({
                       <button
                         type="button"
                         className="hq-aura-tool-btn"
+                        disabled={speechBusy}
                         onClick={async () => {
+                          if (speechBusy) return;
+                          setSpeechBusy(true);
                           try {
-                            const blob = await hqApi.auraVoiceboxSpeak(full, "conversation");
-                            await playAuraSpeech(blob);
+                            await playAuraVoiceJob(await hqApi.auraVoiceboxSpeakPlayback(full, "conversation"));
+                            setSpeechNeedsPlay(false);
                           } catch (err) {
+                            if (isAuraSpeechNeedsGesture(err)) {
+                              setSpeechNeedsPlay(true);
+                              showToast("AURA speech is ready. Press Play to hear it.");
+                              return;
+                            }
                             showToast(err instanceof Error ? err.message : "Voice playback failed");
+                          } finally {
+                            setSpeechBusy(false);
                           }
                         }}
                       >
