@@ -23,5 +23,6 @@ data/backups/
 data/uploads/
 data/hq-uploads/
 data/ip/
+data/aura-voice/
 .local/
 .config/

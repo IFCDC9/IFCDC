@@ -4,6 +4,8 @@ import { Bell, Shield, FileText, Monitor, AlertTriangle, Users, Wallet } from "l
 import { Link } from "react-router-dom";
 import HQLayout from "../../layouts/HQLayout";
 import { enterpriseApi, type EnterpriseNotification } from "../../api/enterpriseApi";
+import { hqApi } from "../../api/hqApi";
+import { playAuraSpeech } from "../../lib/auraSpeech";
 import { phase9Api } from "../../api/phase9Api";
 import { HqPanel } from "../../components/hq/HqPanel";
 import { StatusBadge } from "../../components/hq/StatusBadge";
@@ -238,6 +240,13 @@ const NotificationsCenterPage: React.FC = () => {
   const qc = useQueryClient();
 
   const notifs = useQuery({ queryKey: ["enterprise-notifications"], queryFn: enterpriseApi.notifications, refetchInterval: 30_000 });
+  const voiceStatus = useQuery({
+    queryKey: ["hq-aura-voicebox-status"],
+    queryFn: hqApi.auraVoiceboxStatus,
+    enabled: founder,
+    retry: false,
+  });
+  const voicePilotEnabled = Boolean(founder && voiceStatus.data?.enabled);
   const priorityQueue = useQuery({ queryKey: ["phase9-notifications"], queryFn: phase9Api.notifications, refetchInterval: 30_000 });
   const activity = useQuery({ queryKey: ["analytics-activity-notif"], queryFn: () => analyticsApi.activity(12) });
 
@@ -331,6 +340,19 @@ const NotificationsCenterPage: React.FC = () => {
                       {!n.read && (
                         <button type="button" className="hq-btn hq-btn-sm hq-btn-secondary" onClick={() => markRead.mutate(n.id)}>
                           Mark read
+                        </button>
+                      )}
+                      {voicePilotEnabled && (
+                        <button
+                          type="button"
+                          className="hq-btn hq-btn-sm hq-btn-ghost"
+                          onClick={() => {
+                            void hqApi.auraVoiceboxNotification(n.title, n.message).then(async (blob) => {
+                              await playAuraSpeech(blob);
+                            }).catch(() => undefined);
+                          }}
+                        >
+                          Speak
                         </button>
                       )}
                     </div>

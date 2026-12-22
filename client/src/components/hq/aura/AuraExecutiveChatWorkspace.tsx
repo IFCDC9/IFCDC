@@ -12,12 +12,14 @@ import {
   Loader2,
   Mic,
   Save,
+  Volume2,
   Send,
   ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
 import { hqApi, type AuraCommandResponse } from "../../../api/hqApi";
+import { playAuraSpeech } from "../../../lib/auraSpeech";
 import { grantsApi } from "../../../api/grantsApi";
 import {
   CONTINUE_CHUNK_CHARS,
@@ -111,6 +113,7 @@ export function AuraExecutiveChatWorkspace({
   const [stickToBottom, setStickToBottom] = useState(true);
   const [jobTracking, setJobTracking] = useState<{ jobId: string; messageId: string } | null>(null);
   const [founderMode, setFounderMode] = useState(false);
+  const [voicePilotEnabled, setVoicePilotEnabled] = useState(false);
   const [identityLabel, setIdentityLabel] = useState<string | null>(null);
 
   const moduleRef = useRef(module);
@@ -122,6 +125,18 @@ export function AuraExecutiveChatWorkspace({
   const streamCleanups = useRef<Array<() => void>>([]);
   const autoRan = useRef(false);
   const historyLoaded = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void hqApi.auraVoiceboxStatus().then((status) => {
+      if (!cancelled) setVoicePilotEnabled(Boolean(status.enabled));
+    }).catch(() => {
+      if (!cancelled) setVoicePilotEnabled(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     moduleRef.current = module;
@@ -554,6 +569,22 @@ export function AuraExecutiveChatWorkspace({
                     {canContinue && (
                       <button type="button" className="hq-aura-tool-btn primary" onClick={() => continueGenerating(m)}>
                         Continue Generating
+                      </button>
+                    )}
+                    {voicePilotEnabled && founderMode && (
+                      <button
+                        type="button"
+                        className="hq-aura-tool-btn"
+                        onClick={async () => {
+                          try {
+                            const blob = await hqApi.auraVoiceboxSpeak(full, "conversation");
+                            await playAuraSpeech(blob);
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : "Voice playback failed");
+                          }
+                        }}
+                      >
+                        <Volume2 size={14} /> Speak
                       </button>
                     )}
                     <button
