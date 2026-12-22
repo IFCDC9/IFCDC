@@ -70,7 +70,7 @@ app.use(
     limit: process.env.JSON_BODY_LIMIT || "55mb",
     verify: (req, _res, buf) => {
       const url = String(req.url || "");
-      if (url.includes("/webhooks/tradingview/")) {
+      if (url.includes("/webhooks/tradingview/") || url.includes("/webhooks/capital/experimental-paper")) {
         (req as { rawBody?: string }).rawBody = buf.toString("utf8");
       }
     },

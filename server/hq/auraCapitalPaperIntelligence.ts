@@ -1163,6 +1163,9 @@ export function formatDailyPaperReport(report: DailyPaperReport): string {
   return [
     "AURA Capital — daily paper summary",
     "",
+    "Section 1 — V5 HMAC paper ledger",
+    "This section reports V5 / HMAC paper activity only. Engineering tests and shadow results are excluded.",
+    "",
     `Schedule: once per America/New_York date at 16:15 local, including daylight-saving transitions. New York date ${schedule.nyDate}.`,
     "",
     "This notice is Founder-only. Live brokerage remains disabled. This is simulated paper trading on a personal paper ledger, segregated from nonprofit grants, donations, payroll, and operating funds. It is not a certified performance track record. Live-readiness uses the same notification path with live flags off.",
@@ -1333,7 +1336,9 @@ export async function buildDailyPaperReport(opts?: { includeMarket?: boolean }):
 
 export async function dailySummaryMessage(): Promise<string> {
   const report = await buildDailyPaperReport({ includeMarket: true });
-  return formatDailyPaperReport(report);
+  const { loadExperimentalFounderSection } = await import("./auraCapitalWinExperimentalIntel");
+  const experimental = await loadExperimentalFounderSection();
+  return `${formatDailyPaperReport(report)}\n\n${experimental}`;
 }
 
 export async function tickPaperIntelligence(): Promise<{
