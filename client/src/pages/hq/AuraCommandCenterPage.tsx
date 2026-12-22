@@ -131,7 +131,7 @@ const AuraCommandCenterPage: React.FC = () => {
   });
 
   const briefingMutation = useMutation({
-    mutationFn: (focus: "daily" | "board") => hqApi.auraBriefing(focus),
+    mutationFn: (focus: "daily" | "board" | "evening") => hqApi.auraBriefing(focus),
     onSuccess: (data) => { setBriefError(null); setBriefing(data.briefing); },
     onError: (err) => setBriefError(errorMessage(err)),
   });
@@ -265,10 +265,12 @@ const AuraCommandCenterPage: React.FC = () => {
               </div>
               <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem" }}>
                 <button type="button" className="hq-btn hq-btn-primary hq-btn-sm" disabled={briefingMutation.isPending} onClick={() => briefingMutation.mutate("daily")}>Founder Briefing</button>
+                <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={briefingMutation.isPending} onClick={() => briefingMutation.mutate("evening")}>Evening Briefing</button>
                 <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={briefingMutation.isPending} onClick={() => briefingMutation.mutate("board")}>Board Briefing</button>
                 {voicePilotEnabled && (
                   <>
-                    <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={speechBusy} onClick={() => void playVoiceJob(hqApi.auraVoiceboxBriefingPlayback("daily"))}>Speak Briefing</button>
+                    <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={speechBusy} onClick={() => void playVoiceJob(hqApi.auraVoiceboxBriefingPlayback("daily"))}>Speak Morning Briefing</button>
+                    <button type="button" className="hq-btn hq-btn-secondary hq-btn-sm" disabled={speechBusy} onClick={() => void playVoiceJob(hqApi.auraVoiceboxBriefingPlayback("evening"))}>Speak Evening Briefing</button>
                     <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" disabled={speechBusy} onClick={() => void playVoiceJob(hqApi.auraVoiceboxStatusReportPlayback())}>Speak Status Report</button>
                     <button type="button" className="hq-btn hq-btn-ghost hq-btn-sm" disabled={speechBusy} onClick={() => void playVoiceJob(hqApi.auraVoiceboxNotificationPlayback("AURA notification", "Founder notification playback is ready for review."))}>Speak Notification</button>
                     <AuraSpeechPlayControl visible={speechNeedsPlay} onPlay={() => void playPendingVoice()} stopVisible={speechBusy} onStop={() => void stopVoice()} />

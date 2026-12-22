@@ -604,7 +604,7 @@ export async function waitForAuraVoicePlayback(
         120_000,
       );
       if ((job.readySegmentCount ?? 0) > index) {
-        yield fetchAuraVoiceAudio(jobId, "segment", index);
+        yield await fetchAuraVoiceAudio(jobId, "segment", index);
         index += 1;
         continue;
       }
@@ -652,7 +652,7 @@ export const hqApi = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
     }),
-  auraBriefing: (focus?: "daily" | "board") =>
+  auraBriefing: (focus?: "daily" | "board" | "evening") =>
     hqFetch<{ briefing: string; focus: string; generatedAt: string }>("/aura/briefing", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1267,7 +1267,7 @@ export const hqApi = {
     }>("/aura/voicebox/settings"),
   auraVoiceboxSpeak: async (text: string, kind: "conversation" | "briefing" | "status" | "notification" = "conversation") =>
     waitForAuraVoiceAudio("/api/hq/aura/voicebox/speak", { text, kind, async: true }, "Voice playback failed"),
-  auraVoiceboxBriefing: async (focus: "daily" | "board" = "daily") =>
+  auraVoiceboxBriefing: async (focus: "daily" | "board" | "evening" = "daily") =>
     waitForAuraVoiceAudio("/api/hq/aura/voicebox/briefing", { focus, async: true }, "Spoken briefing failed"),
   auraVoiceboxStatusReport: async () =>
     waitForAuraVoiceAudio("/api/hq/aura/voicebox/status-report", { async: true }, "Spoken status report failed"),
@@ -1275,7 +1275,7 @@ export const hqApi = {
     waitForAuraVoiceAudio("/api/hq/aura/voicebox/notification", { title, message, async: true }, "Spoken notification failed"),
   auraVoiceboxSpeakPlayback: (text: string, kind: "conversation" | "briefing" | "status" | "notification" = "conversation") =>
     waitForAuraVoicePlayback("/api/hq/aura/voicebox/speak", { text, kind, async: true }, "Voice playback failed"),
-  auraVoiceboxBriefingPlayback: (focus: "daily" | "board" = "daily") =>
+  auraVoiceboxBriefingPlayback: (focus: "daily" | "board" | "evening" = "daily") =>
     waitForAuraVoicePlayback("/api/hq/aura/voicebox/briefing", { focus, async: true }, "Spoken briefing failed"),
   auraVoiceboxStatusReportPlayback: () =>
     waitForAuraVoicePlayback("/api/hq/aura/voicebox/status-report", { async: true }, "Spoken status report failed"),

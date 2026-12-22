@@ -51,7 +51,7 @@ export type AuraVoiceConfig = {
   firstAudioTargetMs: number;
   progressivePlayback: true;
   streamingSynthesis: false;
-  devices: Array<"dell" | "mac" | "iphone" | "android">;
+  devices: Array<"dell" | "mac" | "iphone" | "android" | "ipad">;
 };
 
 let localEnvLoaded = false;
@@ -129,7 +129,7 @@ export function getAuraVoiceConfig(): AuraVoiceConfig {
     firstAudioTargetMs: 2_000,
     progressivePlayback: true,
     streamingSynthesis: false,
-    devices: ["dell", "mac", "iphone", "android"],
+    devices: ["dell", "mac", "iphone", "android", "ipad"],
   };
 }
 

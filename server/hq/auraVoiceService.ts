@@ -9,8 +9,8 @@ import {
   spokenSummaryForKind,
   type AuraVoiceKind,
 } from "./auraVoiceConfig";
-import { certifyVoiceWav, validateOfficialVoiceWav } from "./auraVoiceboxLocal";
-import { remainderOfficialWav } from "./auraVoiceSegments";
+import { certifyVoiceWav, inspectVoiceWav, validateOfficialVoiceWav } from "./auraVoiceboxLocal";
+import { concatOfficialWavs, remainderOfficialWav } from "./auraVoiceSegments";
 
 export type AuraVoiceJobStatus = "queued" | "leased" | "completed" | "failed" | "expired" | "cancelled";
 
@@ -54,7 +54,7 @@ function purgeExpired() {
   const cfg = getAuraVoiceConfig();
   const t = now();
   for (const [id, job] of jobs) {
-    if (job.status === "leased" && job.leasedAt && t - job.leasedAt > cfg.leaseMs) {
+    if (job.status === "leased" && job.leasedAt != null && t - job.leasedAt > cfg.leaseMs) {
       job.status = "queued";
       job.leasedAt = null;
       job.leaseId = null;
@@ -188,7 +188,10 @@ export function enqueueVoiceJob(text: string, kind: AuraVoiceKind): AuraVoiceJob
   return job;
 }
 
-export function leaseVoiceJob(): { job: Pick<AuraVoiceJob, "id" | "kind" | "text" | "profile">; leaseId: string } | null {
+export function leaseVoiceJob(): {
+  job: Pick<AuraVoiceJob, "id" | "kind" | "text" | "profile"> & { readySegmentCount: number; nextSegmentIndex: number };
+  leaseId: string;
+} | null {
   purgeExpired();
   assertVoiceOperationsAllowed();
   const next = [...jobs.values()].find((job) => job.status === "queued");
@@ -197,9 +200,20 @@ export function leaseVoiceJob(): { job: Pick<AuraVoiceJob, "id" | "kind" | "text
   next.leasedAt = now();
   next.leaseId = crypto.randomUUID();
   return {
-    job: { id: next.id, kind: next.kind, text: next.text, profile: next.profile },
+    job: {
+      id: next.id,
+      kind: next.kind,
+      text: next.text,
+      profile: next.profile,
+      readySegmentCount: next.segments.length,
+      nextSegmentIndex: next.segments.length,
+    },
     leaseId: next.leaseId,
   };
+}
+
+function segmentDurationSec(job: AuraVoiceJob) {
+  return job.segments.reduce((total, segment) => total + inspectVoiceWav(segment).durationSec, 0);
 }
 
 export function progressVoiceJob(input: {
@@ -223,15 +237,30 @@ export function progressVoiceJob(input: {
     return job;
   }
   if (input.audio.length > cfg.maxAudioBytes) throw new Error("voice_audio_too_large");
-  validateOfficialVoiceWav(input.audio);
+  const wav = validateOfficialVoiceWav(input.audio);
   const segmentIndex = Number.isFinite(Number(input.segmentIndex)) ? Number(input.segmentIndex) : job.segments.length;
+  if (segmentIndex < job.segments.length) {
+    const existing = job.segments[segmentIndex];
+    if (existing && existing.equals(input.audio)) return job;
+    throw new Error("voice_segment_duplicate");
+  }
   if (segmentIndex !== job.segments.length) throw new Error("voice_segment_out_of_order");
+  if (segmentDurationSec(job) + wav.durationSec > cfg.maxAudioDurationSec) throw new Error("voice_audio_too_long");
   job.segments.push(input.audio);
+  if (retainedAudioBytes() > cfg.maxRetainedAudioBytes) {
+    job.segments.pop();
+    protectMemory();
+    if (retainedAudioBytes() + input.audio.length > cfg.maxRetainedAudioBytes) {
+      throw new Error("voice_audio_memory_limit");
+    }
+    job.segments.push(input.audio);
+  }
   if (!job.firstAudio) {
     job.firstAudio = input.audio;
     job.firstAudioLatencyMs = input.latencyMs ?? null;
   }
   job.segmentCount = Math.max(job.segments.length, Number(input.segmentCount || job.segmentCount || 1));
+  protectMemory();
   return job;
 }
 
@@ -255,9 +284,25 @@ export function completeVoiceJob(input: {
   const wav = validateOfficialVoiceWav(input.audio);
   if (wav.durationSec > cfg.maxAudioDurationSec) throw new Error("voice_audio_too_long");
   certifyVoiceWav(job.text, input.audio);
+  let audio = input.audio;
+  if (job.segments.length) {
+    if (job.segmentCount > 1 && job.segments.length !== job.segmentCount) throw new Error("voice_segment_missing");
+    try {
+      const rebuilt = concatOfficialWavs(job.segments);
+      const rebuiltWav = inspectVoiceWav(rebuilt);
+      if (rebuiltWav.durationSec > cfg.maxAudioDurationSec) throw new Error("voice_audio_too_long");
+      audio = rebuilt;
+      certifyVoiceWav(job.text, audio);
+    } catch (error) {
+      if (error instanceof Error && /voice_segment_|voice_audio_|truncated|wav_|pcm_|mono_|sample_rate|16bit/.test(error.message)) {
+        throw error;
+      }
+      throw new Error("voice_segment_mismatch");
+    }
+  }
   job.status = "completed";
   job.finishedAt = now();
-  job.audio = input.audio;
+  job.audio = audio;
   if (!job.segments.length) {
     job.segments = [input.audio];
     job.segmentCount = 1;
@@ -267,14 +312,14 @@ export function completeVoiceJob(input: {
     job.firstAudioLatencyMs = input.latencyMs ?? null;
   } else {
     try {
-      job.remainderAudio = remainderOfficialWav(input.audio, job.firstAudio);
+      job.remainderAudio = remainderOfficialWav(audio, job.firstAudio);
     } catch {
       job.remainderAudio = null;
     }
   }
   job.contentType = "audio/wav";
   job.latencyMs = input.latencyMs ?? null;
-  job.durationSec = wav.durationSec;
+  job.durationSec = inspectVoiceWav(audio).durationSec;
   job.error = null;
   protectMemory();
   return job;
@@ -284,7 +329,15 @@ export function failVoiceJob(input: { jobId: string; leaseId: string; error: str
   assertVoiceOperationsAllowed();
   const job = jobs.get(input.jobId);
   if (!job) throw new Error("voice_job_not_found");
+  if (job.status === "cancelled" || job.status === "completed") return job;
   if (job.status !== "leased" || job.leaseId !== input.leaseId) throw new Error("voice_job_lease_invalid");
+  if (job.segments.length) {
+    job.status = "queued";
+    job.leasedAt = null;
+    job.leaseId = null;
+    job.error = String(input.error || "voice_job_retry").slice(0, 180);
+    return job;
+  }
   job.status = "failed";
   job.finishedAt = now();
   job.error = String(input.error || "voice_job_failed").slice(0, 180);
@@ -342,6 +395,13 @@ export async function waitForVoiceJob(jobId: string, timeoutMs = getAuraVoiceCon
 export function resetAuraVoiceServiceForTests() {
   jobs.clear();
   heartbeat = null;
+}
+
+export function expireLeasedJobsForTests() {
+  for (const job of jobs.values()) {
+    if (job.status === "leased") job.leasedAt = 0;
+  }
+  purgeExpired();
 }
 
 export function getAuraVoiceServiceSnapshot() {

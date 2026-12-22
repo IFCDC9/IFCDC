@@ -205,16 +205,31 @@ export async function runWorkerCycle({ once = false } = {}) {
     if (leased.job.profile !== "AURA 2.0") throw new Error("voice_profile_rejected");
     const spoken = await withHeartbeats(token, voiceboxOk, async () => {
       return withSynthLock(async () => {
-        const cached = cacheGet(leased.job.text);
-        if (cached) return cached;
-        const profileId = await resolveProfile(origin);
         const segments = splitSpokenSegments(leased.job.text);
+        const resumeFrom = Math.max(0, Number(leased.job.readySegmentCount || leased.job.nextSegmentIndex || 0));
+        const cached = cacheGet(leased.job.text);
+        if (cached?.parts?.length) {
+          if (segments.length > 1) {
+            for (let i = resumeFrom; i < cached.parts.length; i++) {
+              await hq("/worker/progress", token, {
+                jobId: leased.job.id,
+                leaseId: leased.leaseId,
+                segmentIndex: i,
+                audioBase64: cached.parts[i].toString("base64"),
+                latencyMs: 0,
+                segmentCount: cached.parts.length,
+              });
+            }
+          }
+          return cached;
+        }
+        const profileId = await resolveProfile(origin);
         const started = Date.now();
         const parts = [];
         for (let i = 0; i < segments.length; i++) {
           const piece = await synthesize(origin, profileId, segments[i]);
           parts.push(piece.audio);
-          if (segments.length > 1) {
+          if (segments.length > 1 && i >= resumeFrom) {
             await hq("/worker/progress", token, {
               jobId: leased.job.id,
               leaseId: leased.leaseId,
@@ -232,7 +247,7 @@ export async function runWorkerCycle({ once = false } = {}) {
           audio,
           durationSec: wav.durationSec,
           latencyMs: Date.now() - started,
-          firstAudioLatencyMs: parts.length ? undefined : undefined,
+          parts,
           cached: false,
         };
         cacheSet(leased.job.text, { ...result, cached: true, latencyMs: 0 });

@@ -96,7 +96,7 @@ async function enqueueSpokenJob(text: string, kind: AuraVoiceKind) {
 
 function voiceErrorStatus(message: string): number {
   if (/disabled|offline|timeout|unreachable|approval|queue_full/i.test(message)) return 503;
-  if (/too_large|too_long|wav_|truncated|pcm_required|mono_required|sample_rate|16bit/i.test(message)) return 400;
+  if (/too_large|too_long|wav_|truncated|pcm_required|mono_required|sample_rate|16bit|segment_|memory_limit|duplicate/i.test(message)) return 400;
   return 500;
 }
 
@@ -320,11 +320,13 @@ router.post("/speak", hqAuthRequired, requireHQModule("aura"), founderOnly, asyn
 router.post("/briefing", hqAuthRequired, requireHQModule("aura"), founderOnly, async (req: Request, res: Response) => {
   try {
     const context = await buildAuraExecutiveContext();
-    const focus = req.body?.focus === "board" ? "board" : "daily";
+    const focus = req.body?.focus === "board" ? "board" : req.body?.focus === "evening" ? "evening" : "daily";
     const prompt =
       focus === "board"
         ? "Generate a short board-ready executive briefing covering governance, financial position, grant portfolio, and strategic priorities. Keep the spoken summary under 80 words."
-        : "Generate a short founder morning briefing: top priorities, financial snapshot, grant deadlines, and recommended actions for today. Keep the spoken summary under 80 words.";
+        : focus === "evening"
+          ? "Generate a short founder evening briefing: what moved today, remaining risks, and recommended actions for tomorrow. Keep the spoken summary under 80 words."
+          : "Generate a short founder morning briefing: top priorities, financial snapshot, grant deadlines, and recommended actions for today. Keep the spoken summary under 80 words.";
     const briefing = await auraExecutiveChat(prompt, context);
     if (req.body?.speak === false) {
       return res.json({ briefing, focus, spoken: false, profile: AURA_VOICEBOX_PRIMARY_PROFILE });
