@@ -62,7 +62,7 @@
     "aura:capital-test": "npm run test:aura-capital-notify-reliability && node ./node_modules/tsx/dist/cli.mjs script/aura-capital-intelligence-test.mjs",
     "test:aura-voicebox-local": "node --import tsx --test script/aura-voicebox-local.test.ts",
     "test:aura-voicebox-phase1": "node --test script/aura-voicebox-local.test.mjs",
-    "test:aura-voice-service": "node --import tsx --test script/aura-voice-service.test.ts script/aura-voice-bridge.integration.test.ts script/aura-voice-worker.heartbeat.test.mjs",
+    "test:aura-voice-service": "node --import tsx --test script/aura-voice-service.test.ts script/aura-voice-segments.test.ts script/aura-voice-bridge.integration.test.ts script/aura-voice-worker.heartbeat.test.mjs",
     "aura:voice-phase3-certify": "node script/aura-voice-phase3-certify.mjs",
     "aura:voicebox-ensure": "powershell -NoProfile -ExecutionPolicy Bypass -File script/aura-voicebox-ensure.ps1",
     "aura:voice-ensure": "powershell -NoProfile -ExecutionPolicy Bypass -File script/aura-voice-ensure.ps1",

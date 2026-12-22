@@ -7,6 +7,7 @@ import {
   getAuraVoiceSharedSettings,
   isAuraVoiceFounderRole,
   spokenTextForKind,
+  spokenSummaryForKind,
   AURA_VOICE_PRIMARY_PROFILE_ID,
 } from "../server/hq/auraVoiceConfig.ts";
 import {
@@ -19,8 +20,16 @@ import {
   resetAuraVoiceServiceForTests,
   waitForVoiceJob,
   workerAuthorized,
+  progressVoiceJob,
+  getVoiceJobFirstAudio,
+  getVoiceJobRemainderAudio,
+  getVoiceJobSegmentAudio,
+  cancelVoiceJob,
+  expireLeasedJobsForTests,
+  failVoiceJob,
 } from "../server/hq/auraVoiceService.ts";
 import { certifyVoiceWav, inspectVoiceWav, validateOfficialVoiceWav } from "../server/hq/auraVoiceboxLocal.ts";
+import { concatOfficialWavs, remainderOfficialWav, splitSpokenSegments } from "../server/hq/auraVoiceSegments.ts";
 
 function enablePilot() {
   process.env.AURA_VOICE_SERVICE_ENABLED = "true";
@@ -122,7 +131,7 @@ test("shared voice settings stay private and list authorized devices", () => {
   assert.equal(settings.productionDeployed, false);
   assert.equal(settings.progressivePlayback, true);
   assert.equal(settings.streamingSynthesis, false);
-  assert.deepEqual(settings.devices, ["dell", "mac", "iphone", "android"]);
+  assert.deepEqual(settings.devices, ["dell", "mac", "iphone", "android", "ipad"]);
   assert.equal(settings.playback.autoplayWithoutGesture, false);
   assert.equal(settings.primaryProfileId, AURA_VOICE_PRIMARY_PROFILE_ID);
   assert.equal(settings.futureEngineMustMatchApprovedSample, true);
@@ -232,6 +241,287 @@ test("server rejects non-WAV uploads and oversized audio", () => {
       }),
     /too_large/,
   );
+  resetAuraVoiceServiceForTests();
+});
+
+test("duplicate queued speech jobs coalesce instead of stacking synthesis", () => {
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  const first = enqueueVoiceJob("AURA official voice pilot.", "conversation");
+  const second = enqueueVoiceJob("AURA official voice pilot.", "conversation");
+  assert.equal(second.id, first.id);
+  resetAuraVoiceServiceForTests();
+});
+
+test("sentence segments expose first audio before the full briefing completes", () => {
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
+  const text = "Headquarters is ready. Capital observation continues.";
+  const segments = splitSpokenSegments(text);
+  assert.equal(segments.length, 2);
+  const job = enqueueVoiceJob(text, "briefing");
+  const leased = leaseVoiceJob();
+  const first = makeWav(1.4);
+  const second = makeWav(1.6);
+  progressVoiceJob({
+    jobId: job.id,
+    leaseId: leased!.leaseId,
+    audio: first,
+    latencyMs: 18000,
+    segmentCount: 2,
+    segmentIndex: 0,
+  });
+  const publicJob = getPublicVoiceJob(job.id);
+  assert.equal(publicJob?.firstSegmentReady, true);
+  assert.equal(publicJob?.readySegmentCount, 1);
+  assert.equal(publicJob?.audioReady, false);
+  assert.equal(getVoiceJobFirstAudio(job.id)?.length, first.length);
+  assert.throws(
+    () =>
+      progressVoiceJob({
+        jobId: job.id,
+        leaseId: leased!.leaseId,
+        audio: second,
+        segmentIndex: 2,
+        segmentCount: 2,
+      }),
+    /out_of_order/,
+  );
+  progressVoiceJob({
+    jobId: job.id,
+    leaseId: leased!.leaseId,
+    audio: second,
+    latencyMs: 36000,
+    segmentCount: 2,
+    segmentIndex: 1,
+  });
+  assert.equal(getPublicVoiceJob(job.id)?.readySegmentCount, 2);
+  assert.equal(getVoiceJobSegmentAudio(job.id, 1)?.length, second.length);
+  const full = concatOfficialWavs([first, second]);
+  completeVoiceJob({
+    jobId: job.id,
+    leaseId: leased!.leaseId,
+    audio: full,
+    durationSec: 3,
+    latencyMs: 36000,
+  });
+  const remainder = getVoiceJobRemainderAudio(job.id);
+  assert.ok(remainder);
+  assert.equal(remainderOfficialWav(full, first)?.length, remainder?.length);
+  resetAuraVoiceServiceForTests();
+});
+
+test("spoken summaries stay concise while written source text remains intact", () => {
+  const written =
+    "Founder morning briefing. Top priorities are grant pipeline follow-up, people coverage, and executive review. Financial snapshot remains under watch with cash flow noted for today. Grant deadlines stay on the calendar this week.";
+  const spoken = spokenSummaryForKind(written, "briefing");
+  assert.ok(spoken.length < written.length);
+  assert.ok(spoken.length <= 180);
+  assert.match(spoken, /Founder morning briefing/);
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  const job = enqueueVoiceJob(written, "briefing");
+  assert.equal(job.text, spoken);
+  resetAuraVoiceServiceForTests();
+});
+
+test("cancelled speech jobs reject further worker progress", () => {
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
+  const job = enqueueVoiceJob("AURA official voice pilot.", "conversation");
+  const leased = leaseVoiceJob();
+  const cancelled = cancelVoiceJob(job.id);
+  assert.equal(cancelled.status, "cancelled");
+  assert.throws(
+    () =>
+      progressVoiceJob({
+        jobId: job.id,
+        leaseId: leased!.leaseId,
+        audio: makeWav(1.4),
+        segmentIndex: 0,
+      }),
+    /cancelled/,
+  );
+  resetAuraVoiceServiceForTests();
+});
+
+test("failed worker jobs can be leased again after recovery heartbeat", () => {
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
+  const first = enqueueVoiceJob("AURA recovery check.", "conversation");
+  const leased = leaseVoiceJob();
+  completeVoiceJob({
+    jobId: first.id,
+    leaseId: leased!.leaseId,
+    audio: makeWav(2.4),
+    durationSec: 2.4,
+    latencyMs: 20,
+  });
+  recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
+  const next = enqueueVoiceJob("AURA recovery follow-up.", "conversation");
+  const leasedNext = leaseVoiceJob();
+  assert.equal(leasedNext?.job.id, next.id);
+  resetAuraVoiceServiceForTests();
+});
+
+test("expired leases resume from the next unsent segment without reordering audio", () => {
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
+  const text = "Headquarters is ready. Capital observation continues.";
+  const job = enqueueVoiceJob(text, "briefing");
+  const firstLease = leaseVoiceJob();
+  const first = makeWav(1.4);
+  const second = makeWav(1.6);
+  progressVoiceJob({
+    jobId: job.id,
+    leaseId: firstLease!.leaseId,
+    audio: first,
+    latencyMs: 18000,
+    segmentCount: 2,
+    segmentIndex: 0,
+  });
+  expireLeasedJobsForTests();
+  const recovered = leaseVoiceJob();
+  assert.equal(recovered?.job.id, job.id);
+  assert.equal(recovered?.job.readySegmentCount, 1);
+  assert.equal(recovered?.job.nextSegmentIndex, 1);
+  assert.equal(getVoiceJobSegmentAudio(job.id, 0)?.equals(first), true);
+  progressVoiceJob({
+    jobId: job.id,
+    leaseId: recovered!.leaseId,
+    audio: first,
+    segmentIndex: 0,
+    segmentCount: 2,
+  });
+  progressVoiceJob({
+    jobId: job.id,
+    leaseId: recovered!.leaseId,
+    audio: second,
+    latencyMs: 36000,
+    segmentCount: 2,
+    segmentIndex: 1,
+  });
+  completeVoiceJob({
+    jobId: job.id,
+    leaseId: recovered!.leaseId,
+    audio: concatOfficialWavs([first, second]),
+    durationSec: 3,
+    latencyMs: 36000,
+  });
+  assert.equal(getPublicVoiceJob(job.id)?.audioReady, true);
+  assert.equal(getPublicVoiceJob(job.id)?.readySegmentCount, 2);
+  resetAuraVoiceServiceForTests();
+});
+
+test("complete rejects missing segments and progress rejects aggregate duration overflow", () => {
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
+  const job = enqueueVoiceJob("Headquarters is ready. Capital observation continues.", "briefing");
+  const leased = leaseVoiceJob();
+  const first = makeWav(1.4);
+  progressVoiceJob({
+    jobId: job.id,
+    leaseId: leased!.leaseId,
+    audio: first,
+    segmentCount: 2,
+    segmentIndex: 0,
+  });
+  assert.throws(
+    () =>
+      completeVoiceJob({
+        jobId: job.id,
+        leaseId: leased!.leaseId,
+        audio: first,
+        durationSec: 1.4,
+      }),
+    /missing/,
+  );
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  const longJob = enqueueVoiceJob("Headquarters is ready. Capital observation continues.", "briefing");
+  const longLease = leaseVoiceJob();
+  progressVoiceJob({
+    jobId: longJob.id,
+    leaseId: longLease!.leaseId,
+    audio: makeWav(40),
+    segmentCount: 2,
+    segmentIndex: 0,
+  });
+  assert.throws(
+    () =>
+      progressVoiceJob({
+        jobId: longJob.id,
+        leaseId: longLease!.leaseId,
+        audio: makeWav(21),
+        segmentCount: 2,
+        segmentIndex: 1,
+      }),
+    /too_long/,
+  );
+  resetAuraVoiceServiceForTests();
+});
+
+test("partial worker failure requeues the briefing so recovery can continue", () => {
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
+  const job = enqueueVoiceJob("Headquarters is ready. Capital observation continues.", "briefing");
+  const leased = leaseVoiceJob();
+  progressVoiceJob({
+    jobId: job.id,
+    leaseId: leased!.leaseId,
+    audio: makeWav(1.4),
+    segmentCount: 2,
+    segmentIndex: 0,
+  });
+  const recovered = failVoiceJob({
+    jobId: job.id,
+    leaseId: leased!.leaseId,
+    error: "voicebox_http_500",
+  });
+  assert.equal(recovered.status, "queued");
+  assert.equal(getPublicVoiceJob(job.id)?.readySegmentCount, 1);
+  const next = leaseVoiceJob();
+  assert.equal(next?.job.nextSegmentIndex, 1);
+  resetAuraVoiceServiceForTests();
+});
+
+test("in-progress segments honor the aggregate retained audio memory limit", () => {
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
+  const held = [];
+  for (let i = 0; i < 4; i++) {
+    const job = enqueueVoiceJob(`AURA memory slot ${i} is ready.`, "conversation");
+    const leased = leaseVoiceJob();
+    progressVoiceJob({
+      jobId: job.id,
+      leaseId: leased!.leaseId,
+      audio: makeWav(40),
+      segmentCount: 2,
+      segmentIndex: 0,
+    });
+    held.push(job.id);
+  }
+  const overflow = enqueueVoiceJob("AURA memory overflow is ready.", "conversation");
+  const overflowLease = leaseVoiceJob();
+  assert.throws(
+    () =>
+      progressVoiceJob({
+        jobId: overflow.id,
+        leaseId: overflowLease!.leaseId,
+        audio: makeWav(40),
+        segmentCount: 2,
+        segmentIndex: 0,
+      }),
+    /memory_limit/,
+  );
+  assert.equal(held.length, 4);
   resetAuraVoiceServiceForTests();
 });
 

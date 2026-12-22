@@ -51,7 +51,7 @@ export type AuraVoiceConfig = {
   firstAudioTargetMs: number;
   progressivePlayback: true;
   streamingSynthesis: false;
-  devices: Array<"dell" | "mac" | "iphone" | "android">;
+  devices: Array<"dell" | "mac" | "iphone" | "android" | "ipad">;
 };
 
 let localEnvLoaded = false;
@@ -129,7 +129,7 @@ export function getAuraVoiceConfig(): AuraVoiceConfig {
     firstAudioTargetMs: 2_000,
     progressivePlayback: true,
     streamingSynthesis: false,
-    devices: ["dell", "mac", "iphone", "android"],
+    devices: ["dell", "mac", "iphone", "android", "ipad"],
   };
 }
 
@@ -222,4 +222,18 @@ export function spokenTextForKind(text: string, kind: AuraVoiceKind): string {
   const sliced = cleaned.slice(0, limit);
   const lastStop = Math.max(sliced.lastIndexOf(". "), sliced.lastIndexOf("? "), sliced.lastIndexOf("! "));
   return (lastStop > 80 ? sliced.slice(0, lastStop + 1) : sliced).trim();
+}
+
+export function spokenSummaryForKind(text: string, kind: AuraVoiceKind): string {
+  const cleaned = spokenTextForKind(text, kind);
+  if (!cleaned) return "";
+  const sentences = cleaned.split(/(?<=[.!?])\s+/).map((part) => part.trim()).filter(Boolean);
+  const maxSentences = kind === "notification" ? 3 : 2;
+  const maxChars = kind === "notification" ? 220 : 180;
+  if (cleaned.length <= maxChars && sentences.length <= maxSentences) return cleaned;
+  let summary = (sentences.length ? sentences : [cleaned]).slice(0, maxSentences).join(" ");
+  if (summary.length <= maxChars) return summary;
+  const sliced = summary.slice(0, maxChars);
+  const lastStop = Math.max(sliced.lastIndexOf(". "), sliced.lastIndexOf("? "), sliced.lastIndexOf("! "));
+  return (lastStop > 40 ? sliced.slice(0, lastStop + 1) : sliced).trim();
 }

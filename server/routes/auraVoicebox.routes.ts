@@ -16,7 +16,12 @@ import {
   getAuraVoiceServiceSnapshot,
   getPublicVoiceJob,
   getVoiceJob,
+  getVoiceJobFirstAudio,
+  getVoiceJobRemainderAudio,
+  getVoiceJobSegmentAudio,
+  cancelVoiceJob,
   leaseVoiceJob,
+  progressVoiceJob,
   recordWorkerHeartbeat,
   waitForVoiceJob,
   workerAuthorized,
@@ -91,7 +96,7 @@ async function enqueueSpokenJob(text: string, kind: AuraVoiceKind) {
 
 function voiceErrorStatus(message: string): number {
   if (/disabled|offline|timeout|unreachable|approval|queue_full/i.test(message)) return 503;
-  if (/too_large|too_long|wav_|truncated|pcm_required|mono_required|sample_rate|16bit/i.test(message)) return 400;
+  if (/too_large|too_long|wav_|truncated|pcm_required|mono_required|sample_rate|16bit|segment_|memory_limit|duplicate/i.test(message)) return 400;
   return 500;
 }
 
@@ -148,6 +153,29 @@ router.post("/worker/lease", (req: Request, res: Response) => {
   }
 });
 
+router.post("/worker/progress", (req: Request, res: Response) => {
+  if (!workerGuard(req, res)) return;
+  try {
+    assertVoiceOperationsAllowed();
+    const encoded = String(req.body?.audioBase64 || "");
+    const maxEncoded = Math.ceil(getAuraVoiceConfig().maxAudioBytes * 4 / 3) + 8;
+    if (encoded.length > maxEncoded) throw new Error("voice_audio_too_large");
+    const audio = encoded ? Buffer.from(encoded, "base64") : undefined;
+    const job = progressVoiceJob({
+      jobId: String(req.body?.jobId || ""),
+      leaseId: String(req.body?.leaseId || ""),
+      audio,
+      latencyMs: Number(req.body?.latencyMs || 0),
+      segmentCount: Number(req.body?.segmentCount || 1),
+      segmentIndex: req.body?.segmentIndex == null ? undefined : Number(req.body.segmentIndex),
+    });
+    res.json({ ok: true, jobId: job.id, firstSegmentReady: true, voiceboxPublic: false });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "voice_progress_failed";
+    res.status(voiceErrorStatus(message) === 500 ? 400 : voiceErrorStatus(message)).json({ error: message, voiceboxPublic: false });
+  }
+});
+
 router.post("/worker/complete", (req: Request, res: Response) => {
   if (!workerGuard(req, res)) return;
   try {
@@ -196,8 +224,44 @@ router.get("/jobs/:jobId", hqAuthRequired, requireHQModule("aura"), founderOnly,
   res.json(job);
 });
 
+router.post("/jobs/:jobId/cancel", hqAuthRequired, requireHQModule("aura"), founderOnly, (req: Request, res: Response) => {
+  try {
+    const job = cancelVoiceJob(String(req.params.jobId || ""));
+    res.json({ ok: true, jobId: job.id, status: job.status, voiceboxPublic: false });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "voice_cancel_failed";
+    res.status(message === "voice_job_not_found" ? 404 : 400).json({ error: message, voiceboxPublic: false });
+  }
+});
+
 router.get("/jobs/:jobId/audio", hqAuthRequired, requireHQModule("aura"), founderOnly, (req: Request, res: Response) => {
   const job = getVoiceJob(String(req.params.jobId || ""));
+  const part = String(req.query?.part || "");
+  if (part === "first") {
+    const firstAudio = getVoiceJobFirstAudio(String(req.params.jobId || ""));
+    if (!job || !firstAudio) {
+      return res.status(404).json({ error: "voice_audio_unavailable", voiceboxPublic: false });
+    }
+    sendAudio(req, res, { ...job, audio: firstAudio, contentType: "audio/wav" });
+    return;
+  }
+  if (part === "segment") {
+    const index = Number(req.query?.index);
+    const segment = getVoiceJobSegmentAudio(String(req.params.jobId || ""), index);
+    if (!job || !segment) {
+      return res.status(404).json({ error: "voice_audio_unavailable", voiceboxPublic: false });
+    }
+    sendAudio(req, res, { ...job, audio: segment, contentType: "audio/wav" });
+    return;
+  }
+  if (part === "rest") {
+    const remainder = getVoiceJobRemainderAudio(String(req.params.jobId || ""));
+    if (!job || !remainder) {
+      return res.status(404).json({ error: "voice_audio_unavailable", voiceboxPublic: false });
+    }
+    sendAudio(req, res, { ...job, audio: remainder, contentType: "audio/wav" });
+    return;
+  }
   if (!job || job.status !== "completed" || !job.audio) {
     return res.status(404).json({ error: "voice_audio_unavailable", voiceboxPublic: false });
   }
@@ -256,11 +320,13 @@ router.post("/speak", hqAuthRequired, requireHQModule("aura"), founderOnly, asyn
 router.post("/briefing", hqAuthRequired, requireHQModule("aura"), founderOnly, async (req: Request, res: Response) => {
   try {
     const context = await buildAuraExecutiveContext();
-    const focus = req.body?.focus === "board" ? "board" : "daily";
+    const focus = req.body?.focus === "board" ? "board" : req.body?.focus === "evening" ? "evening" : "daily";
     const prompt =
       focus === "board"
         ? "Generate a short board-ready executive briefing covering governance, financial position, grant portfolio, and strategic priorities. Keep the spoken summary under 80 words."
-        : "Generate a short founder morning briefing: top priorities, financial snapshot, grant deadlines, and recommended actions for today. Keep the spoken summary under 80 words.";
+        : focus === "evening"
+          ? "Generate a short founder evening briefing: what moved today, remaining risks, and recommended actions for tomorrow. Keep the spoken summary under 80 words."
+          : "Generate a short founder morning briefing: top priorities, financial snapshot, grant deadlines, and recommended actions for today. Keep the spoken summary under 80 words.";
     const briefing = await auraExecutiveChat(prompt, context);
     if (req.body?.speak === false) {
       return res.json({ briefing, focus, spoken: false, profile: AURA_VOICEBOX_PRIMARY_PROFILE });

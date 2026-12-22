@@ -800,10 +800,12 @@ router.post("/aura/compliance", hqAuthRequired, requireHQModule("aura"), async (
 router.post("/aura/briefing", hqAuthRequired, requireHQModule("aura"), async (req, res) => {
   try {
     const context = await buildAuraExecutiveContext();
-    const focus = req.body?.focus ?? "daily";
+    const focus = req.body?.focus === "board" ? "board" : req.body?.focus === "evening" ? "evening" : "daily";
     const prompt = focus === "board"
       ? "Generate a board-ready executive briefing covering governance, financial position, grant portfolio, program impact, and strategic priorities."
-      : "Generate a founder morning briefing: top 5 priorities, financial snapshot, grant deadlines, people/HR alerts, program performance, and recommended actions for today.";
+      : focus === "evening"
+        ? "Generate a founder evening briefing: what moved today, remaining risks, grant and operations follow-ups, and recommended actions for tomorrow."
+        : "Generate a founder morning briefing: top 5 priorities, financial snapshot, grant deadlines, people/HR alerts, program performance, and recommended actions for today.";
     const response = await auraExecutiveChat(prompt, context);
     res.json({ briefing: response, focus, generatedAt: new Date().toISOString() });
   } catch (error) {

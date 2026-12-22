@@ -5,7 +5,8 @@ import { Link } from "react-router-dom";
 import HQLayout from "../../layouts/HQLayout";
 import { enterpriseApi, type EnterpriseNotification } from "../../api/enterpriseApi";
 import { hqApi } from "../../api/hqApi";
-import { playAuraSpeech } from "../../lib/auraSpeech";
+import { AuraSpeechPlayControl } from "../../components/hq/aura/AuraSpeechPlayControl";
+import { getActiveAuraSpeechJobId, isAuraSpeechNeedsGesture, playAuraVoiceJob, playPendingAuraSpeech, stopAuraSpeech } from "../../lib/auraSpeech";
 import { phase9Api } from "../../api/phase9Api";
 import { HqPanel } from "../../components/hq/HqPanel";
 import { StatusBadge } from "../../components/hq/StatusBadge";
@@ -237,6 +238,9 @@ const NotificationsCenterPage: React.FC = () => {
   const { user } = useAuth();
   const founder = isFounderRole(user?.role) || user?.enterpriseRole === "founder";
   const [filter, setFilter] = useState<"all" | "unread" | "high">("all");
+  const [speechNeedsPlay, setSpeechNeedsPlay] = useState(false);
+  const [speechBusy, setSpeechBusy] = useState(false);
+  const [speechError, setSpeechError] = useState<string | null>(null);
   const qc = useQueryClient();
 
   const notifs = useQuery({ queryKey: ["enterprise-notifications"], queryFn: enterpriseApi.notifications, refetchInterval: 30_000 });
@@ -313,7 +317,27 @@ const NotificationsCenterPage: React.FC = () => {
             {f === "all" ? "All" : f === "unread" ? "Unread" : "High Priority"}
           </button>
         ))}
+        <AuraSpeechPlayControl
+          visible={speechNeedsPlay}
+          onPlay={() => {
+            void playPendingAuraSpeech()
+              .then(() => {
+                setSpeechNeedsPlay(false);
+                setSpeechError(null);
+              })
+              .catch((err) => setSpeechError(err instanceof Error ? err.message : "Voice playback failed"));
+          }}
+          stopVisible={speechBusy}
+          onStop={() => {
+            const jobId = getActiveAuraSpeechJobId();
+            stopAuraSpeech();
+            setSpeechNeedsPlay(false);
+            setSpeechBusy(false);
+            if (jobId) void hqApi.auraVoiceboxCancel(jobId).catch(() => undefined);
+          }}
+        />
       </div>
+      {speechError && <p style={{ color: "var(--hq-danger)", fontSize: "0.82rem" }}>{speechError}</p>}
 
       <div className="hq-grid-main-side">
         <div>
@@ -346,10 +370,23 @@ const NotificationsCenterPage: React.FC = () => {
                         <button
                           type="button"
                           className="hq-btn hq-btn-sm hq-btn-ghost"
+                          disabled={speechBusy}
                           onClick={() => {
-                            void hqApi.auraVoiceboxNotification(n.title, n.message).then(async (blob) => {
-                              await playAuraSpeech(blob);
-                            }).catch(() => undefined);
+                            if (speechBusy) return;
+                            setSpeechBusy(true);
+                            setSpeechError(null);
+                            void hqApi.auraVoiceboxNotificationPlayback(n.title, n.message)
+                              .then((playback) => playAuraVoiceJob(playback))
+                              .then(() => setSpeechNeedsPlay(false))
+                              .catch((err) => {
+                                if (isAuraSpeechNeedsGesture(err)) {
+                                  setSpeechNeedsPlay(true);
+                                  setSpeechError("AURA speech is ready. Press Play to hear it.");
+                                  return;
+                                }
+                                setSpeechError(err instanceof Error ? err.message : "Voice playback failed");
+                              })
+                              .finally(() => setSpeechBusy(false));
                           }}
                         >
                           Speak
