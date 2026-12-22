@@ -229,6 +229,7 @@ async function ensureExperimentalHqTables() {
       event_id TEXT PRIMARY KEY,
       received_at TEXT NOT NULL,
       occurred_at TEXT NOT NULL,
+      delivered_at TEXT,
       kind TEXT NOT NULL,
       dedupe_key TEXT NOT NULL,
       creates_orders INTEGER NOT NULL DEFAULT 0
@@ -237,8 +238,30 @@ async function ensureExperimentalHqTables() {
   return db;
 }
 
+async function loadPersistedExperimentalSnapshot(): Promise<ExperimentalDailySnapshot | null> {
+  const db = await ensureExperimentalHqTables();
+  const row = await db.get<{ snapshot_json: string }>(
+    `SELECT snapshot_json FROM ${WIN_EXPERIMENTAL_HQ_SNAPSHOT_TABLE} WHERE id = 'latest'`,
+  );
+  if (!row?.snapshot_json) return null;
+  try {
+    return JSON.parse(row.snapshot_json) as ExperimentalDailySnapshot;
+  } catch {
+    return null;
+  }
+}
+
 export async function persistExperimentalSnapshotToCapitalDb(snapshot: ExperimentalDailySnapshot) {
   const db = await ensureExperimentalHqTables();
+  const incomingMs = Date.parse(String(snapshot?.generatedAt || ""));
+  if (!Number.isFinite(incomingMs)) {
+    return { applied: false, reason: "snapshot_timestamp_required" };
+  }
+  const existing = await loadPersistedExperimentalSnapshot();
+  const existingMs = Date.parse(String(existing?.generatedAt || ""));
+  if (existing && Number.isFinite(existingMs) && incomingMs < existingMs) {
+    return { applied: false, reason: "stale_snapshot" };
+  }
   await db.run(
     `INSERT INTO ${WIN_EXPERIMENTAL_HQ_SNAPSHOT_TABLE} (id, updated_at, snapshot_json)
      VALUES ('latest', ?, ?)
@@ -246,6 +269,7 @@ export async function persistExperimentalSnapshotToCapitalDb(snapshot: Experimen
     snapshot.generatedAt,
     JSON.stringify(snapshot),
   );
+  return { applied: true, reason: "snapshot_applied" };
 }
 
 export async function loadExperimentalFounderSection(): Promise<string> {
@@ -312,13 +336,24 @@ export async function ingestExperimentalFounderNotice(input: {
   }
   const eventId = String(body.eventId || "").trim();
   const occurredAt = String(body.occurredAt || "").trim();
+  const deliveredAt = String(body.deliveredAt || "").trim();
   const occurredMs = Date.parse(occurredAt);
+  const deliveredMs = Date.parse(deliveredAt);
   const nowMs = input.nowMs ?? Date.now();
   if (!eventId || !occurredAt || !Number.isFinite(occurredMs)) {
     return { ok: false, status: 400, reason: "event_identity_required", createsOrders: false };
   }
-  if (Math.abs(nowMs - occurredMs) > EXPERIMENTAL_REPLAY_WINDOW_MS) {
+  if (!deliveredAt || !Number.isFinite(deliveredMs)) {
+    return { ok: false, status: 400, reason: "delivery_timestamp_required", createsOrders: false };
+  }
+  if (Math.abs(nowMs - deliveredMs) > EXPERIMENTAL_REPLAY_WINDOW_MS) {
     return { ok: false, status: 409, reason: "replay_window_exceeded", createsOrders: false };
+  }
+  if (occurredMs - deliveredMs > EXPERIMENTAL_REPLAY_WINDOW_MS) {
+    return { ok: false, status: 409, reason: "occurred_after_delivery", createsOrders: false };
+  }
+  if (occurredMs - nowMs > EXPERIMENTAL_REPLAY_WINDOW_MS) {
+    return { ok: false, status: 409, reason: "occurred_at_in_future", createsOrders: false };
   }
 
   const db = await ensureExperimentalHqTables();
@@ -337,8 +372,10 @@ export async function ingestExperimentalFounderNotice(input: {
     };
   }
 
+  let snapshotApplied = false;
   if (body.snapshot && typeof body.snapshot === "object") {
-    await persistExperimentalSnapshotToCapitalDb(body.snapshot as ExperimentalDailySnapshot);
+    const persisted = await persistExperimentalSnapshotToCapitalDb(body.snapshot as ExperimentalDailySnapshot);
+    snapshotApplied = persisted.applied;
   }
 
   const title = String(body.title || "AURA Capital — experimental paper notice").slice(0, 300);
@@ -346,11 +383,12 @@ export async function ingestExperimentalFounderNotice(input: {
   const dedupeKey = String(body.dedupeKey || `win-exp|${eventId}`).slice(0, 200);
   await db.run(
     `INSERT INTO ${WIN_EXPERIMENTAL_HQ_EVENT_TABLE}
-     (event_id, received_at, occurred_at, kind, dedupe_key, creates_orders)
-     VALUES (?, ?, ?, ?, ?, 0)`,
+     (event_id, received_at, occurred_at, delivered_at, kind, dedupe_key, creates_orders)
+     VALUES (?, ?, ?, ?, ?, ?, 0)`,
     eventId,
     new Date(nowMs).toISOString(),
     occurredAt,
+    deliveredAt,
     kind,
     dedupeKey,
   );
@@ -370,6 +408,9 @@ export async function ingestExperimentalFounderNotice(input: {
     reason: "experimental_notice_accepted",
     duplicate: false,
     delivery,
+    snapshotApplied,
+    occurredAt,
+    deliveredAt,
     createsOrders: false,
     liveTradingHardBlock: true,
   };
@@ -395,12 +436,14 @@ export async function flushExperimentalHqOutbox(opts?: {
   const fetchImpl = opts?.fetchImpl || fetch;
   let delivered = 0;
   for (const row of pending) {
+    const deliveredAt = opts?.nowIso || new Date().toISOString();
     const payload = {
       experimental: true,
       qualified: false,
       createsOrders: false,
       eventId: String(row.eventId || row.dedupeKey || `${row.kind}|${row.queuedAt}`),
-      occurredAt: String(row.occurredAt || row.at || row.queuedAt || opts?.nowIso || new Date().toISOString()),
+      occurredAt: String(row.occurredAt || row.at || row.queuedAt || deliveredAt),
+      deliveredAt,
       kind: String(row.kind || "fill"),
       title: String(row.title || "AURA Capital — experimental paper notice"),
       message: String(row.message || ""),

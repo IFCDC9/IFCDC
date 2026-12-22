@@ -13,8 +13,11 @@ The experimental webhook:
 
 - Requires HMAC over the original raw body
 - Rejects passphrase-only authentication
-- Rejects stale `occurredAt` values outside the 15-minute replay window
-- Records each `eventId` once
+- Preserves the original trade `occurredAt`
+- Authenticates a fresh `deliveredAt` and rejects delivery timestamps outside the 15-minute replay window
+- Accepts queued events after a temporary outage even when the original trade is older than 15 minutes
+- Records each `eventId` once and does not send a second Founder notice for the same event
+- Ignores a delayed snapshot that is older than the current Headquarters snapshot
 - Places no brokerage orders
 
 The 4:15 PM New York report keeps V5 HMAC activity in section 1 and experimental paper performance in section 2. Engineering tests and shadow results stay excluded.
