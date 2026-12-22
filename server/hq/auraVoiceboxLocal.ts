@@ -35,13 +35,22 @@ export function spokenTextForKind(text: string, kind: VoiceboxSpeakKind): string
   return spokenTextForVoiceKind(text, kind);
 }
 
-export function inspectVoiceWav(audio: Buffer): { durationSec: number; sampleRate: number } {
+export function inspectVoiceWav(audio: Buffer): {
+  durationSec: number;
+  sampleRate: number;
+  channels: number;
+  bitsPerSample: number;
+  audioFormat: number;
+} {
   if (!audio || audio.length < 44) throw new Error("voicebox_wav_invalid");
   if (audio.toString("ascii", 0, 4) !== "RIFF" || audio.toString("ascii", 8, 12) !== "WAVE") {
     throw new Error("voicebox_wav_invalid");
   }
+  const audioFormat = audio.readUInt16LE(20);
+  const channels = audio.readUInt16LE(22);
   const sampleRate = audio.readUInt32LE(24);
   const byteRate = audio.readUInt32LE(28);
+  const bitsPerSample = audio.readUInt16LE(34);
   if (byteRate <= 0) throw new Error("voicebox_wav_invalid");
   let offset = 12;
   let dataBytes = Math.max(0, audio.length - 44);
@@ -54,7 +63,16 @@ export function inspectVoiceWav(audio: Buffer): { durationSec: number; sampleRat
     }
     offset += 8 + chunkSize + (chunkSize % 2);
   }
-  return { durationSec: dataBytes / byteRate, sampleRate };
+  return { durationSec: dataBytes / byteRate, sampleRate, channels, bitsPerSample, audioFormat };
+}
+
+export function validateOfficialVoiceWav(audio: Buffer): { durationSec: number; sampleRate: number } {
+  const wav = inspectVoiceWav(audio);
+  if (wav.audioFormat !== 1) throw new Error("voice_wav_pcm_required");
+  if (wav.channels !== 1) throw new Error("voice_wav_mono_required");
+  if (wav.sampleRate !== 24000) throw new Error("voice_wav_sample_rate_required");
+  if (wav.bitsPerSample !== 16) throw new Error("voice_wav_16bit_required");
+  return { durationSec: wav.durationSec, sampleRate: wav.sampleRate };
 }
 
 export function certifyVoiceWav(text: string, audio: Buffer): { durationSec: number } {

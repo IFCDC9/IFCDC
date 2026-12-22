@@ -15,6 +15,9 @@
 - Asynchronous spoken conversation, executive briefings, status reports, and notifications
 - Founder-only access
 - `AURA_VOICE_SERVICE_ENABLED` disabled by default
+- Founder listening approval required before speech jobs are created
+- Worker heartbeats continue during speech synthesis
+- Bounded queues, audio size limits, memory protection, and server-side WAV validation
 
 ## Before any production change
 

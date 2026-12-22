@@ -20,7 +20,12 @@ import {
   waitForVoiceJob,
   workerAuthorized,
 } from "../server/hq/auraVoiceService.ts";
-import { certifyVoiceWav, inspectVoiceWav } from "../server/hq/auraVoiceboxLocal.ts";
+import { certifyVoiceWav, inspectVoiceWav, validateOfficialVoiceWav } from "../server/hq/auraVoiceboxLocal.ts";
+
+function enablePilot() {
+  process.env.AURA_VOICE_SERVICE_ENABLED = "true";
+  process.env.AURA_VOICE_LISTENING_APPROVED = "true";
+}
 
 function makeWav(seconds: number) {
   const sampleRate = 24000;
@@ -78,7 +83,7 @@ test("worker token comparison rejects missing or wrong credentials", () => {
 
 test("queue lease complete and wait returns Dell worker audio", async () => {
   resetAuraVoiceServiceForTests();
-  process.env.AURA_VOICE_SERVICE_ENABLED = "true";
+  enablePilot();
   recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
   const job = enqueueVoiceJob("AURA voice bridge check.", "conversation");
   const leased = leaseVoiceJob();
@@ -134,7 +139,7 @@ test("shared voice settings stay private and list authorized devices", () => {
 
 test("async enqueue returns a queued job without waiting for audio", () => {
   resetAuraVoiceServiceForTests();
-  process.env.AURA_VOICE_SERVICE_ENABLED = "true";
+  enablePilot();
   recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
   const job = enqueueVoiceJob("AURA official voice pilot.", "conversation");
   assert.equal(job.status, "queued");
@@ -173,4 +178,68 @@ test("truncated WAV audio is rejected", () => {
   const wav = makeWav(0.32);
   assert.equal(inspectVoiceWav(wav).durationSec < 0.4, true);
   assert.throws(() => certifyVoiceWav("Good morning Mr Fahreal this is AURA", wav), /truncated/);
+});
+
+test("speech jobs require Founder listening approval", () => {
+  resetAuraVoiceServiceForTests();
+  process.env.AURA_VOICE_SERVICE_ENABLED = "true";
+  process.env.AURA_VOICE_LISTENING_APPROVED = "false";
+  assert.throws(() => enqueueVoiceJob("AURA official voice pilot.", "conversation"), /listening_approval/);
+  resetAuraVoiceServiceForTests();
+});
+
+test("production kill switch blocks speech jobs and leases", () => {
+  resetAuraVoiceServiceForTests();
+  process.env.AURA_VOICE_SERVICE_ENABLED = "false";
+  process.env.AURA_VOICE_LISTENING_APPROVED = "true";
+  assert.throws(() => enqueueVoiceJob("AURA official voice pilot.", "conversation"), /disabled/);
+  assert.throws(() => leaseVoiceJob(), /disabled/);
+  resetAuraVoiceServiceForTests();
+});
+
+test("queue rejects work beyond the bounded job limit", () => {
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  for (let i = 0; i < 8; i++) enqueueVoiceJob(`AURA queue slot ${i}.`, "conversation");
+  assert.throws(() => enqueueVoiceJob("AURA queue overflow.", "conversation"), /queue_full/);
+  resetAuraVoiceServiceForTests();
+});
+
+test("server rejects non-WAV uploads and oversized audio", () => {
+  resetAuraVoiceServiceForTests();
+  enablePilot();
+  recordWorkerHeartbeat({ voiceboxOk: true, profile: "AURA 2.0", loopbackOnly: true });
+  const job = enqueueVoiceJob("AURA official voice pilot.", "conversation");
+  const leased = leaseVoiceJob();
+  assert.equal(leased?.job.id, job.id);
+  assert.throws(() => validateOfficialVoiceWav(Buffer.from("not-a-wav-file")), /wav_invalid/);
+  assert.throws(
+    () =>
+      completeVoiceJob({
+        jobId: job.id,
+        leaseId: leased!.leaseId,
+        audio: Buffer.from("not-a-wav-file-with-enough-bytes-to-pass-length-check!!!!"),
+      }),
+    /wav_invalid/,
+  );
+  const huge = Buffer.alloc(2_000_001, 1);
+  assert.throws(
+    () =>
+      completeVoiceJob({
+        jobId: job.id,
+        leaseId: leased!.leaseId,
+        audio: huge,
+      }),
+    /too_large/,
+  );
+  resetAuraVoiceServiceForTests();
+});
+
+test("official WAV validation requires 24 kHz mono 16-bit PCM", () => {
+  const wav = makeWav(1.5);
+  const inspected = validateOfficialVoiceWav(wav);
+  assert.equal(inspected.sampleRate, 24000);
+  const stereo = Buffer.from(wav);
+  stereo.writeUInt16LE(2, 22);
+  assert.throws(() => validateOfficialVoiceWav(stereo), /mono/);
 });

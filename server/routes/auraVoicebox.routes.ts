@@ -9,6 +9,7 @@ import { auraExecutiveChat, getAuraProductionCoreStatus } from "../lib/ifcdc";
 import { buildAuraExecutiveContext } from "../hq/auraExecutiveContext";
 import { getAuraVoiceConfig, getAuraVoiceSharedSettings, isAuraVoiceFounderRole, type AuraVoiceKind } from "../hq/auraVoiceConfig";
 import {
+  assertVoiceOperationsAllowed,
   completeVoiceJob,
   enqueueVoiceJob,
   failVoiceJob,
@@ -83,9 +84,15 @@ function sendAudio(req: Request, res: Response, job: NonNullable<ReturnType<type
 
 async function enqueueSpokenJob(text: string, kind: AuraVoiceKind) {
   const snapshot = getAuraVoiceServiceSnapshot();
-  if (!snapshot.enabled) throw new Error("voice_service_disabled");
+  assertVoiceOperationsAllowed();
   if (!snapshot.worker.online) throw new Error("voice_worker_offline");
   return enqueueVoiceJob(text, kind);
+}
+
+function voiceErrorStatus(message: string): number {
+  if (/disabled|offline|timeout|unreachable|approval|queue_full/i.test(message)) return 503;
+  if (/too_large|too_long|wav_|truncated|pcm_required|mono_required|sample_rate|16bit/i.test(message)) return 400;
+  return 500;
 }
 
 async function speakThroughBridge(text: string, kind: AuraVoiceKind) {
@@ -131,17 +138,24 @@ router.post("/worker/heartbeat", (req: Request, res: Response) => {
 
 router.post("/worker/lease", (req: Request, res: Response) => {
   if (!workerGuard(req, res)) return;
-  if (!getAuraVoiceConfig().enabled) {
-    return res.status(503).json({ error: "voice_service_disabled", voiceboxPublic: false });
+  try {
+    assertVoiceOperationsAllowed();
+    const leased = leaseVoiceJob();
+    res.json({ job: leased?.job ?? null, leaseId: leased?.leaseId ?? null, voiceboxPublic: false });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "voice_service_disabled";
+    res.status(503).json({ error: message, voiceboxPublic: false });
   }
-  const leased = leaseVoiceJob();
-  res.json({ job: leased?.job ?? null, leaseId: leased?.leaseId ?? null, voiceboxPublic: false });
 });
 
 router.post("/worker/complete", (req: Request, res: Response) => {
   if (!workerGuard(req, res)) return;
   try {
-    const audio = Buffer.from(String(req.body?.audioBase64 || ""), "base64");
+    assertVoiceOperationsAllowed();
+    const encoded = String(req.body?.audioBase64 || "");
+    const maxEncoded = Math.ceil(getAuraVoiceConfig().maxAudioBytes * 4 / 3) + 8;
+    if (encoded.length > maxEncoded) throw new Error("voice_audio_too_large");
+    const audio = Buffer.from(encoded, "base64");
     const job = completeVoiceJob({
       jobId: String(req.body?.jobId || ""),
       leaseId: String(req.body?.leaseId || ""),
@@ -152,13 +166,15 @@ router.post("/worker/complete", (req: Request, res: Response) => {
     });
     res.json({ ok: true, jobId: job.id, voiceboxPublic: false });
   } catch (error) {
-    res.status(400).json({ error: error instanceof Error ? error.message : "voice_complete_failed", voiceboxPublic: false });
+    const message = error instanceof Error ? error.message : "voice_complete_failed";
+    res.status(voiceErrorStatus(message) === 500 ? 400 : voiceErrorStatus(message)).json({ error: message, voiceboxPublic: false });
   }
 });
 
 router.post("/worker/fail", (req: Request, res: Response) => {
   if (!workerGuard(req, res)) return;
   try {
+    assertVoiceOperationsAllowed();
     const job = failVoiceJob({
       jobId: String(req.body?.jobId || ""),
       leaseId: String(req.body?.leaseId || ""),
@@ -233,8 +249,7 @@ router.post("/speak", hqAuthRequired, requireHQModule("aura"), founderOnly, asyn
     sendAudio(req, res, spoken);
   } catch (error) {
     const message = error instanceof Error ? error.message : "voicebox_speak_failed";
-    const status = /disabled|offline|timeout|unreachable/i.test(message) ? 503 : 500;
-    res.status(status).json({ error: message, voiceboxPublic: false });
+    res.status(voiceErrorStatus(message)).json({ error: message, voiceboxPublic: false });
   }
 });
 
@@ -258,7 +273,7 @@ router.post("/briefing", hqAuthRequired, requireHQModule("aura"), founderOnly, a
     sendAudio(req, res, spoken);
   } catch (error) {
     const message = error instanceof Error ? error.message : "briefing_unavailable";
-    res.status(/disabled|offline|timeout/i.test(message) ? 503 : 500).json({ error: message, voiceboxPublic: false });
+    res.status(voiceErrorStatus(message)).json({ error: message, voiceboxPublic: false });
   }
 });
 
@@ -287,7 +302,7 @@ router.post("/status-report", hqAuthRequired, requireHQModule("aura"), founderOn
     sendAudio(req, res, spoken);
   } catch (error) {
     const message = error instanceof Error ? error.message : "status_report_unavailable";
-    res.status(/disabled|offline|timeout/i.test(message) ? 503 : 500).json({ error: message, voiceboxPublic: false });
+    res.status(voiceErrorStatus(message)).json({ error: message, voiceboxPublic: false });
   }
 });
 
@@ -308,7 +323,7 @@ router.post("/notification", hqAuthRequired, requireHQModule("aura"), founderOnl
     sendAudio(req, res, spoken);
   } catch (error) {
     const message = error instanceof Error ? error.message : "notification_unavailable";
-    res.status(/disabled|offline|timeout/i.test(message) ? 503 : 500).json({ error: message, voiceboxPublic: false });
+    res.status(voiceErrorStatus(message)).json({ error: message, voiceboxPublic: false });
   }
 });
 

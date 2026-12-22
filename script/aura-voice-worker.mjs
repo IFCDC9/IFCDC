@@ -93,6 +93,25 @@ async function resolveProfile(origin) {
   return matches[0].id;
 }
 
+const HEARTBEAT_INTERVAL_MS = 5_000;
+
+async function sendHeartbeat(token, voiceboxOk) {
+  await hq("/worker/heartbeat", token, { voiceboxOk, profile: "AURA 2.0", loopbackOnly: true });
+}
+
+async function withHeartbeats(token, voiceboxOk, work) {
+  await sendHeartbeat(token, voiceboxOk);
+  const timer = setInterval(() => {
+    void sendHeartbeat(token, voiceboxOk).catch(() => undefined);
+  }, HEARTBEAT_INTERVAL_MS);
+  try {
+    return await work();
+  } finally {
+    clearInterval(timer);
+    await sendHeartbeat(token, voiceboxOk).catch(() => undefined);
+  }
+}
+
 async function synthesize(origin, profileId, text) {
   const started = Date.now();
   const response = await fetch(`${origin}/v1/audio/speech`, {
@@ -103,6 +122,7 @@ async function synthesize(origin, profileId, text) {
   });
   if (!response.ok) throw new Error(`voicebox_http_${response.status}`);
   const audio = Buffer.from(await response.arrayBuffer());
+  if (audio.length > 2_000_000) throw new Error("voice_audio_too_large");
   const wav = certify(text, audio);
   return { audio, durationSec: wav.durationSec, latencyMs: Date.now() - started };
 }
@@ -113,14 +133,16 @@ export async function runWorkerCycle({ once = false } = {}) {
   if (!token) throw new Error("voice_worker_token_unconfigured");
   const origin = await resolveSynthesisOrigin();
   const voiceboxOk = await voiceboxHealth(origin);
-  await hq("/worker/heartbeat", token, { voiceboxOk, profile: "AURA 2.0", loopbackOnly: true });
+  await sendHeartbeat(token, voiceboxOk);
   if (!voiceboxOk) return { idle: true, voiceboxOk: false };
   const leased = await hq("/worker/lease", token, {});
   if (!leased.job) return { idle: true, voiceboxOk: true };
   try {
     if (leased.job.profile !== "AURA 2.0") throw new Error("voice_profile_rejected");
-    const profileId = await resolveProfile(origin);
-    const spoken = await synthesize(origin, profileId, leased.job.text);
+    const spoken = await withHeartbeats(token, voiceboxOk, async () => {
+      const profileId = await resolveProfile(origin);
+      return synthesize(origin, profileId, leased.job.text);
+    });
     await hq("/worker/complete", token, {
       jobId: leased.job.id,
       leaseId: leased.leaseId,
@@ -137,8 +159,6 @@ export async function runWorkerCycle({ once = false } = {}) {
       error: error instanceof Error ? error.message : "voice_worker_failed",
     }).catch(() => undefined);
     throw error;
-  } finally {
-    if (once) return;
   }
 }
 

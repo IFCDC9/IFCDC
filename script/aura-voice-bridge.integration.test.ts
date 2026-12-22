@@ -19,6 +19,7 @@ test("worker routes reject missing credentials and Founder routes stay authentic
   resetAuraVoiceServiceForTests();
   process.env.AURA_VOICE_WORKER_TOKEN = "integration-test-token";
   process.env.AURA_VOICE_SERVICE_ENABLED = "true";
+  process.env.AURA_VOICE_LISTENING_APPROVED = "true";
   const app = express();
   app.use(express.json({ limit: "2mb" }));
   app.use("/aura/voicebox", auraVoiceboxRouter);

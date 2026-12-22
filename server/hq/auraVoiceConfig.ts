@@ -42,6 +42,12 @@ export type AuraVoiceConfig = {
   jobTimeoutMs: number;
   leaseMs: number;
   audioTtlMs: number;
+  maxQueuedJobs: number;
+  maxStoredJobs: number;
+  maxAudioBytes: number;
+  maxRetainedAudioBytes: number;
+  maxAudioDurationSec: number;
+  workerOnlineMs: number;
   firstAudioTargetMs: number;
   progressivePlayback: true;
   streamingSynthesis: false;
@@ -114,6 +120,12 @@ export function getAuraVoiceConfig(): AuraVoiceConfig {
     jobTimeoutMs: 120_000,
     leaseMs: 120_000,
     audioTtlMs: 10 * 60_000,
+    maxQueuedJobs: 8,
+    maxStoredJobs: 16,
+    maxAudioBytes: 2_000_000,
+    maxRetainedAudioBytes: 8_000_000,
+    maxAudioDurationSec: 60,
+    workerOnlineMs: 20_000,
     firstAudioTargetMs: 2_000,
     progressivePlayback: true,
     streamingSynthesis: false,
@@ -135,6 +147,8 @@ export function getAuraVoiceSharedSettings() {
     streamingSynthesis: cfg.streamingSynthesis,
     firstAudioTargetMs: cfg.firstAudioTargetMs,
     jobTimeoutMs: cfg.jobTimeoutMs,
+    maxQueuedJobs: cfg.maxQueuedJobs,
+    maxAudioBytes: cfg.maxAudioBytes,
     publicVoicebox: false,
     productionDeployed: false,
     auth: "hq_session_required",

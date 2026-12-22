@@ -9,6 +9,7 @@ import {
   spokenTextForKind,
   type AuraVoiceKind,
 } from "./auraVoiceConfig";
+import { certifyVoiceWav, validateOfficialVoiceWav } from "./auraVoiceboxLocal";
 
 export type AuraVoiceJobStatus = "queued" | "leased" | "completed" | "failed" | "expired";
 
@@ -89,7 +90,7 @@ export function recordWorkerHeartbeat(input: { voiceboxOk: boolean; profile: str
 
 export function getVoiceWorkerStatus() {
   const ageMs = heartbeat ? now() - heartbeat.at : null;
-  const online = Boolean(heartbeat && ageMs != null && ageMs < 20_000 && heartbeat.loopbackOnly);
+  const online = Boolean(heartbeat && ageMs != null && ageMs < getAuraVoiceConfig().workerOnlineMs && heartbeat.loopbackOnly);
   return {
     online,
     lastHeartbeatAt: heartbeat ? new Date(heartbeat.at).toISOString() : null,
@@ -100,10 +101,47 @@ export function getVoiceWorkerStatus() {
   };
 }
 
-export function enqueueVoiceJob(text: string, kind: AuraVoiceKind): AuraVoiceJob {
-  purgeExpired();
+function activeJobCount() {
+  return [...jobs.values()].filter((job) => job.status === "queued" || job.status === "leased").length;
+}
+
+function retainedAudioBytes() {
+  let total = 0;
+  for (const job of jobs.values()) total += job.audio?.length ?? 0;
+  return total;
+}
+
+function protectMemory() {
+  const cfg = getAuraVoiceConfig();
+  const finished = [...jobs.values()]
+    .filter((job) => job.finishedAt)
+    .sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
+  while (jobs.size > cfg.maxStoredJobs && finished.length) {
+    const oldest = finished.shift();
+    if (oldest) jobs.delete(oldest.id);
+  }
+  while (retainedAudioBytes() > cfg.maxRetainedAudioBytes && finished.length) {
+    const oldest = finished.shift();
+    if (!oldest) break;
+    oldest.audio = null;
+    if (oldest.status === "completed") oldest.status = "expired";
+    oldest.error = oldest.error || "voice_audio_released";
+  }
+}
+
+export function assertVoiceOperationsAllowed() {
   const cfg = getAuraVoiceConfig();
   if (!cfg.enabled) throw new Error("voice_service_disabled");
+  if (!cfg.listeningApproved) throw new Error("voice_listening_approval_required");
+}
+
+export function enqueueVoiceJob(text: string, kind: AuraVoiceKind): AuraVoiceJob {
+  purgeExpired();
+  protectMemory();
+  const cfg = getAuraVoiceConfig();
+  assertVoiceOperationsAllowed();
+  if (activeJobCount() >= cfg.maxQueuedJobs) throw new Error("voice_queue_full");
+  if (jobs.size >= cfg.maxStoredJobs) throw new Error("voice_queue_full");
   const spoken = spokenTextForKind(text, kind);
   if (!spoken) throw new Error("speech_text_required");
   const job: AuraVoiceJob = {
@@ -128,6 +166,7 @@ export function enqueueVoiceJob(text: string, kind: AuraVoiceKind): AuraVoiceJob
 
 export function leaseVoiceJob(): { job: Pick<AuraVoiceJob, "id" | "kind" | "text" | "profile">; leaseId: string } | null {
   purgeExpired();
+  assertVoiceOperationsAllowed();
   const next = [...jobs.values()].find((job) => job.status === "queued");
   if (!next) return null;
   next.status = "leased";
@@ -148,21 +187,29 @@ export function completeVoiceJob(input: {
   durationSec?: number;
 }): AuraVoiceJob {
   purgeExpired();
+  assertVoiceOperationsAllowed();
+  const cfg = getAuraVoiceConfig();
   const job = jobs.get(input.jobId);
   if (!job) throw new Error("voice_job_not_found");
   if (job.status !== "leased" || job.leaseId !== input.leaseId) throw new Error("voice_job_lease_invalid");
   if (!input.audio?.length) throw new Error("voice_audio_required");
+  if (input.audio.length > cfg.maxAudioBytes) throw new Error("voice_audio_too_large");
+  const wav = validateOfficialVoiceWav(input.audio);
+  if (wav.durationSec > cfg.maxAudioDurationSec) throw new Error("voice_audio_too_long");
+  certifyVoiceWav(job.text, input.audio);
   job.status = "completed";
   job.finishedAt = now();
   job.audio = input.audio;
-  job.contentType = input.contentType || "audio/wav";
+  job.contentType = "audio/wav";
   job.latencyMs = input.latencyMs ?? null;
-  job.durationSec = input.durationSec ?? null;
+  job.durationSec = wav.durationSec;
   job.error = null;
+  protectMemory();
   return job;
 }
 
 export function failVoiceJob(input: { jobId: string; leaseId: string; error: string }): AuraVoiceJob {
+  assertVoiceOperationsAllowed();
   const job = jobs.get(input.jobId);
   if (!job) throw new Error("voice_job_not_found");
   if (job.status !== "leased" || job.leaseId !== input.leaseId) throw new Error("voice_job_lease_invalid");
