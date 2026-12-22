@@ -38,7 +38,7 @@ jobs:
         run: npm run test:aura-voice-service
 
       - name: AURA Capital Intelligence paper tests
-        run: npm run aura:capital-test
+        run: npm run aura:capital-test && npm run test:aura-capital-experimental-notify && npm run aura:capital-win-experimental-intel-test
 
       - name: Sandbox checkout regression tests
         run: node --import tsx --test script/hq-aura-sandbox-checkout.test.ts script/hq-aura-sandbox-checkout-ui.test.ts script/aura-checkout-suite.mjs

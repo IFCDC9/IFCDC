@@ -18,6 +18,7 @@ import {
   CAPITAL_WEBHOOK_PATH,
 } from "../hq/auraCapitalIntelligence";
 import { createResearchProposal, reviewResearchProposal } from "../hq/auraCapitalPaperIntelligence";
+import { ingestExperimentalFounderNotice } from "../hq/auraCapitalWinExperimentalIntel";
 
 const router = Router();
 
@@ -79,6 +80,44 @@ router.post("/webhooks/tradingview/capital-engine", async (req: Request, res: Re
     const message = error instanceof Error ? error.message : "webhook_failed";
     console.error("AURA Capital webhook error:", message);
     res.status(500).json({ ok: false, error: "webhook_failed", liveTrading: { enabled: false, hardBlock: true } });
+  }
+});
+
+/** Dell experimental paper notices — HMAC required. Records events only. Does not place orders. */
+router.post("/webhooks/capital/experimental-paper", async (req: Request, res: Response) => {
+  try {
+    const rawBody = rawBodyOf(req as RawReq);
+    if (rawBody == null) {
+      res.status(400).json({
+        ok: false,
+        error: "missing_raw_body",
+        createsOrders: false,
+        liveTrading: { enabled: false, hardBlock: true },
+      });
+      return;
+    }
+    const result = await ingestExperimentalFounderNotice({
+      rawBody,
+      signatureHeader: req.header("X-IFCDC-Capital-Signature") || req.header("x-ifcdc-capital-signature"),
+      tokenHeader: req.header("X-IFCDC-Capital-Token") || req.header("x-ifcdc-capital-token"),
+      ingressProofHeader: req.header("X-IFCDC-Capital-Ingress") || req.header("x-ifcdc-capital-ingress"),
+    });
+    res.status(result.status).json({
+      ok: result.ok,
+      reason: result.reason,
+      duplicate: "duplicate" in result ? Boolean(result.duplicate) : false,
+      delivery: "delivery" in result ? result.delivery : null,
+      createsOrders: false,
+      liveTrading: { enabled: false, hardBlock: true },
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "experimental_notice_failed";
+    res.status(500).json({
+      ok: false,
+      error: message,
+      createsOrders: false,
+      liveTrading: { enabled: false, hardBlock: true },
+    });
   }
 });
 
