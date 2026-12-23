@@ -310,7 +310,7 @@ export async function ingestExperimentalFounderNotice(input: {
   if (!intel.LIVE_TRADING_HARD_BLOCK) {
     return { ok: false, status: 503, reason: "live_hard_block_missing", createsOrders: false };
   }
-  const auth = intel.verifyWebhookAuth(input.rawBody, {
+  const auth = intel.verifyExperimentalNotifyAuth(input.rawBody, {
     signature: input.signatureHeader,
     token: input.tokenHeader,
     ingressProof: input.ingressProofHeader,
@@ -421,8 +421,10 @@ export async function flushExperimentalHqOutbox(opts?: {
   hqBaseUrl?: string;
   nowIso?: string;
 }) {
-  const secret = (process.env.AURA_CAPITAL_WEBHOOK_SECRET || "").trim();
-  if (!secret) return { ok: false, reason: "webhook_secret_unset", attempted: 0, delivered: 0 };
+  const dedicated = (process.env.AURA_CAPITAL_EXPERIMENTAL_NOTIFY_SECRET || "").trim();
+  const fallback = (process.env.AURA_CAPITAL_WEBHOOK_SECRET || "").trim();
+  const secret = dedicated.length >= 32 ? dedicated : fallback;
+  if (secret.length < 32) return { ok: false, reason: "webhook_secret_unset", attempted: 0, delivered: 0 };
   const intel = await import("./auraCapitalIntelligence");
   const outboxPath = filePath(WIN_EXPERIMENTAL_HQ_OUTBOX);
   if (!fs.existsSync(outboxPath)) return { ok: true, reason: "outbox_empty", attempted: 0, delivered: 0 };
