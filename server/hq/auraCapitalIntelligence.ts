@@ -2192,6 +2192,13 @@ export function getCapitalWebhookSecret(): string | null {
   return s;
 }
 
+/** Notification-only HMAC for Dell experimental paper events. Never used for V5 order routing. */
+export function getExperimentalNotifySecret(): string | null {
+  const s = (process.env.AURA_CAPITAL_EXPERIMENTAL_NOTIFY_SECRET || "").trim();
+  if (s.length < 32) return null;
+  return s;
+}
+
 function createHmacHex(secret: string, rawBody: string): string {
   return crypto.createHmac("sha256", secret).update(rawBody, "utf8").digest("hex");
 }
@@ -2299,6 +2306,48 @@ export function verifyWebhookAuth(
   }
 
   return { ok: true, method: "hmac", reason: "hmac_ok" };
+}
+
+/**
+ * Experimental paper notices authenticate with the dedicated notification secret
+ * when it is configured. The V5 TradingView webhook never accepts that secret.
+ * Until the dedicated secret is installed, the existing capital webhook secret
+ * remains the fail-closed fallback.
+ */
+export function verifyExperimentalNotifyAuth(
+  rawBody: string,
+  headers: { signature?: string | null; token?: string | null; ingressProof?: string | null },
+): WebhookAuthResult {
+  const dedicated = getExperimentalNotifySecret();
+  const secret = dedicated || getCapitalWebhookSecret();
+  if (!secret) {
+    return { ok: false, method: "none", reason: "webhook_secret_not_configured" };
+  }
+
+  const sig = String(headers.signature || "").trim();
+  const passphrase = String(headers.token || "").trim() || extractPassphraseFromBody(rawBody);
+
+  if (!sig) {
+    if (passphrase) {
+      return { ok: false, method: "passphrase", reason: "passphrase_insufficient_hmac_required" };
+    }
+    return { ok: false, method: "none", reason: "missing_hmac" };
+  }
+
+  const expected = formatHmacSignatureHeader(secret, rawBody);
+  if (!timingSafeEqualString(sig.toLowerCase(), expected.toLowerCase())) {
+    return { ok: false, method: "hmac", reason: "invalid_hmac" };
+  }
+
+  const proof = String(headers.ingressProof || "").trim();
+  if (proof) {
+    const expectedProof = `${HMAC_SCHEME}=${createHmacHex(secret, `ingress|${rawBody}`)}`;
+    if (!timingSafeEqualString(proof.toLowerCase(), expectedProof.toLowerCase())) {
+      return { ok: false, method: "hmac", reason: "invalid_ingress_proof" };
+    }
+  }
+
+  return { ok: true, method: "hmac", reason: dedicated ? "experimental_notify_hmac_ok" : "hmac_ok" };
 }
 
 function envInt(name: string, fallback: number): number {

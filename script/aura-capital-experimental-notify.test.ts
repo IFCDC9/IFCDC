@@ -384,6 +384,38 @@ test("daily report keeps V5, experimental, engineering, and shadow sections sepa
   assert.match(formatExperimentalDailySection(null), /Section 2 — Experimental paper pilot/);
 });
 
+test("dedicated notification secret authenticates experimental notices and cannot sign V5 webhooks", async () => {
+  const previousNotify = process.env.AURA_CAPITAL_EXPERIMENTAL_NOTIFY_SECRET;
+  const previousWebhook = process.env.AURA_CAPITAL_WEBHOOK_SECRET;
+  process.env.AURA_CAPITAL_EXPERIMENTAL_NOTIFY_SECRET = "experimental-notify-only-secret-32ch";
+  try {
+    const body = fillEvent({ eventId: "evt-dedicated", dedupeKey: "win-exp|evt-dedicated" });
+    const rawBody = JSON.stringify(body);
+    const dedicatedSig = formatHmacSignatureHeader(process.env.AURA_CAPITAL_EXPERIMENTAL_NOTIFY_SECRET, rawBody);
+    const webhookSig = formatHmacSignatureHeader(previousWebhook || "", rawBody);
+    const accepted = await ingestExperimentalFounderNotice({ rawBody, signatureHeader: dedicatedSig });
+    assert.equal(accepted.ok, true);
+    assert.equal(accepted.createsOrders, false);
+    const rejectedWebhook = await ingestExperimentalFounderNotice({
+      rawBody: JSON.stringify({ ...body, eventId: "evt-dedicated-webhook" }),
+      signatureHeader: formatHmacSignatureHeader(
+        previousWebhook || "",
+        JSON.stringify({ ...body, eventId: "evt-dedicated-webhook" }),
+      ),
+    });
+    assert.equal(rejectedWebhook.ok, false);
+    assert.equal(rejectedWebhook.status, 401);
+    const { verifyWebhookAuth } = await import("../server/hq/auraCapitalIntelligence.ts");
+    const v5 = verifyWebhookAuth(rawBody, { signature: dedicatedSig });
+    assert.equal(v5.ok, false);
+    assert.equal(v5.reason, "invalid_hmac");
+    assert.equal(webhookSig.startsWith("sha256="), true);
+  } finally {
+    if (previousNotify == null) delete process.env.AURA_CAPITAL_EXPERIMENTAL_NOTIFY_SECRET;
+    else process.env.AURA_CAPITAL_EXPERIMENTAL_NOTIFY_SECRET = previousNotify;
+  }
+});
+
 test("experimental ingest source does not import brokerage order placement", () => {
   const src = fs.readFileSync(path.join(process.cwd(), "server", "hq", "auraCapitalWinExperimentalIntel.ts"), "utf8");
   assert.doesNotMatch(src, /placeAlpacaPaperOrder/);
