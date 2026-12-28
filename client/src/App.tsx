@@ -36,6 +36,10 @@ const AuraMusicCommandCenterPage = lazyWithRetry(
   () => import("./pages/hq/AuraMusicCommandCenterPage"),
   "AuraMusicCommandCenterPage"
 );
+const AuraDjIntelligencePage = lazyWithRetry(
+  () => import("./pages/hq/AuraDjIntelligencePage"),
+  "AuraDjIntelligencePage"
+);
 const AuraCapitalCommandCenterPage = lazyWithRetry(
   () => import("./pages/hq/AuraCapitalCommandCenterPage"),
   "AuraCapitalCommandCenterPage"
@@ -201,6 +205,7 @@ const App: React.FC = () => (
           <Route path="/hq/developer" element={<HqRoute path="/hq/developer"><DeveloperPortalPage /></HqRoute>} />
           <Route path="/hq/aura" element={<HqRoute path="/hq/aura"><AuraCommandCenterPage /></HqRoute>} />
           <Route path="/hq/aura-music" element={<HqRoute path="/hq/aura-music"><AuraMusicCommandCenterPage /></HqRoute>} />
+          <Route path="/hq/aura-dj-intelligence" element={<HqRoute path="/hq/aura-dj-intelligence"><AuraDjIntelligencePage /></HqRoute>} />
           <Route path="/hq/aura-capital" element={<HqRoute path="/hq/aura-capital"><AuraCapitalCommandCenterPage /></HqRoute>} />
           <Route path="/hq/aura-resolve" element={<HqRoute path="/hq/aura-resolve"><AuraResolvePage /></HqRoute>} />
           <Route path="/hq/aura-dj" element={<Navigate to="/hq/aura-music?tab=serato" replace />} />

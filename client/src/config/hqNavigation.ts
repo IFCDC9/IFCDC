@@ -69,6 +69,7 @@ export const HQ_NAV_ITEMS: HQNavItem[] = [
   { label: "AURA Capital TCC", path: "/hq/aura-capital", icon: CandlestickChart, section: "Command", badge: "PAPER" },
   { label: "AURA Resolve", path: "/hq/aura-resolve", icon: Clapperboard, section: "Command", badge: "Bridge" },
   { label: "AURA DJ — Serato", path: "/hq/aura-music?tab=serato", icon: Radio, section: "Command", badge: "OPEN" },
+  { label: "AURA DJ Intelligence", path: "/hq/aura-dj-intelligence", icon: Radio, section: "Command", badge: "RC" },
   { label: "Organization Analytics", path: "/hq/analytics", icon: BarChart3, section: "Command" },
   { label: "Enterprise Reporting", path: "/hq/reports", icon: FileBarChart, section: "Command" },
   { label: "Organization Calendar", path: "/hq/calendar", icon: Calendar, section: "Command" },

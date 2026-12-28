@@ -37,6 +37,9 @@ jobs:
       - name: AURA Official Voice pilot tests
         run: npm run test:aura-voice-service
 
+      - name: AURA DJ Intelligence bridge tests
+        run: npm run test:aura-dj-bridge
+
       - name: AURA Capital Intelligence paper tests
         run: npm run aura:capital-test && npm run test:aura-capital-experimental-notify && npm run aura:capital-win-experimental-intel-test
 

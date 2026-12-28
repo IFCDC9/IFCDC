@@ -49,6 +49,7 @@ import auraMusicNodeRouter from "./auraMusicNode.routes";
 import auraOpsVerifyRouter from "./auraOpsVerify.routes";
 import auraCapitalRouter from "./auraCapital.routes";
 import auraVoiceboxRouter from "./auraVoicebox.routes";
+import auraDjRouter from "./auraDj.routes";
 import {
   detectOperationalAnomalies,
   predictFinancialRisk,
@@ -131,6 +132,7 @@ router.use("/aura/ops", auraOpsVerifyRouter);
 router.use("/aura/music", auraMusicNodeRouter);
 router.use(auraCapitalRouter);
 router.use("/aura/voicebox", auraVoiceboxRouter);
+router.use("/aura/dj", auraDjRouter);
 
 router.get("/health", (_req: Request, res: Response) => {
   // Presence flags only — never echo secret values.

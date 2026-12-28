@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AURA DJ Intelligence</title>
+  <style>
+    :root { --bg:#0b0b0b; --panel:#141414; --gold:#c9a227; --text:#f4efe2; --muted:#b7b09f; --line:rgba(201,162,39,.35); }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: Georgia, "Times New Roman", serif; background:var(--bg); color:var(--text); }
+    header { padding:1.4rem 1.6rem; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:1rem; flex-wrap:wrap; }
+    h1 { margin:0; color:var(--gold); font-size:1.6rem; letter-spacing:.04em; }
+    .sub { color:var(--muted); margin-top:.35rem; }
+    main { padding:1.2rem 1.6rem 2rem; display:grid; gap:1rem; }
+    .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:.75rem; }
+    .card, .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:1rem; }
+    .label { color:var(--muted); font-size:.8rem; text-transform:uppercase; letter-spacing:.08em; }
+    .value { color:var(--gold); font-size:1.4rem; margin-top:.25rem; }
+    .row { display:flex; gap:.6rem; flex-wrap:wrap; align-items:center; }
+    input, button, textarea { font: inherit; }
+    input, textarea { width:100%; background:#0f0f0f; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:.7rem .8rem; }
+    button { background:var(--gold); color:#111; border:0; border-radius:8px; padding:.7rem 1rem; font-weight:700; cursor:pointer; }
+    button.secondary { background:transparent; color:var(--gold); border:1px solid var(--gold); }
+    button.talk { min-width:180px; }
+    button.talk.hot { background:#f0d78c; }
+    table { width:100%; border-collapse:collapse; font-size:.92rem; }
+    th, td { text-align:left; padding:.45rem .3rem; border-bottom:1px solid rgba(255,255,255,.06); vertical-align:top; }
+    th { color:var(--gold); font-weight:600; }
+    .why { color:var(--muted); font-size:.82rem; }
+    .chips { display:flex; flex-wrap:wrap; gap:.45rem; }
+    .chips button { font-size:.85rem; padding:.45rem .7rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>IFCDC Productions · AURA DJ Intelligence</h1>
+      <div class="sub">Conversational DJ assistant. Recommendations are staged. Mixer and playback stay with the Founder.</div>
+    </div>
+    <div class="sub" id="statusLine">Loading library…</div>
+  </header>
+  <main>
+    <section class="kpis" id="kpis"></section>
+    <section class="panel">
+      <div class="label">Live musical context</div>
+      <p class="sub" id="liveLine">Checking Serato history…</p>
+      <div class="row" style="margin-top:.6rem">
+        <input id="currentTrack" placeholder="If live track is unverified, type the current artist and title" />
+        <button id="currentBtn" type="button">Set current track</button>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="label">Session memory</div>
+      <p class="sub" id="sessionLine">No mood selected yet.</p>
+      <div id="monitor" class="why"></div>
+    </section>
+    <section class="panel">
+      <div class="label">Voice and text command center</div>
+      <p class="sub">Hold Push to talk, or type a Founder command. Continuous microphone recording is off. Spoken replies stay concise and play only when you ask.</p>
+      <div class="chips" id="examples"></div>
+      <div class="row" style="margin-top:.8rem">
+        <button class="talk" id="talkBtn" type="button">Hold to talk</button>
+        <button class="secondary" id="speakBtn" type="button">Speak last reply</button>
+      </div>
+      <textarea id="command" rows="2" placeholder="AURA, prepare a two-hour old-school set."></textarea>
+      <div class="row" style="margin-top:.6rem">
+        <button id="runBtn" type="button">Run command</button>
+      </div>
+      <p id="reply" class="sub"></p>
+    </section>
+    <section class="panel">
+      <div class="label">Music search</div>
+      <div class="row">
+        <input id="artist" placeholder="Artist" />
+        <input id="genre" placeholder="Genre" />
+        <input id="bpmMin" placeholder="BPM min" />
+        <input id="bpmMax" placeholder="BPM max" />
+        <input id="key" placeholder="Key" />
+        <button id="searchBtn" type="button">Search</button>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="label">Results and set preparation</div>
+      <div id="explain" class="why"></div>
+      <table>
+        <thead><tr><th>Artist</th><th>Title</th><th>BPM</th><th>Key</th><th>Why selected</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </section>
+    <section class="panel">
+      <div class="label">Recent authorized downloads</div>
+      <table>
+        <thead><tr><th>File</th><th>Bytes</th></tr></thead>
+        <tbody id="downloads"></tbody>
+      </table>
+    </section>
+    <section class="panel">
+      <div class="label">Library health</div>
+      <pre id="health" class="why" style="white-space:pre-wrap"></pre>
+    </section>
+  </main>
+  <script>
+    const examples = [
+      "AURA, prepare a two-hour old-school set.",
+      "AURA, find clean hip-hop tracks.",
+      "AURA, find songs between 95 and 110 BPM.",
+      "AURA, recommend the next compatible track.",
+      "AURA, show my latest music downloads.",
+      "AURA, prepare an IFCDC originals playlist.",
+      "AURA, make it more romantic.",
+      "AURA, bring the energy up for the party.",
+      "AURA, close the night with a relaxed set.",
+      "Guests are arriving, keep it warm.",
+      "Bring the dance floor up.",
+      "Move into some reggae, then house.",
+      "What music is missing?"
+    ];
+    const examplesEl = document.getElementById("examples");
+    examples.forEach((text) => {
+      const button = document.createElement("button");
+      button.className = "secondary";
+      button.type = "button";
+      button.textContent = text;
+      button.onclick = () => { document.getElementById("command").value = text; runCommand(); };
+      examplesEl.appendChild(button);
+    });
+
+    let lastSpoken = "";
+    let recorder = null;
+    let chunks = [];
+
+    function renderTracks(tracks) {
+      const rows = document.getElementById("rows");
+      rows.innerHTML = "";
+      (tracks || []).forEach((track) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>${track.artist || "—"}</td><td>${track.title || "—"}</td><td>${track.bpm ?? "—"}</td><td>${track.key || "—"}</td><td class="why">${track.why || ""}</td>`;
+        rows.appendChild(tr);
+      });
+    }
+
+    async function refresh() {
+      const status = await fetch("/api/status").then((r) => r.json());
+      const stats = status.stats || {};
+      document.getElementById("statusLine").textContent =
+        `Voice XPU ${status.voice?.xpu ? "ready" : "offline"} · Push-to-talk · Isolated`;
+      document.getElementById("kpis").innerHTML = [
+        ["Indexed tracks", stats.tracks],
+        ["With BPM", stats.withBpm],
+        ["With key", stats.withKey],
+        ["Clean tagged", stats.clean],
+        ["IFCDC originals", stats.originals]
+      ].map(([label, value]) => `<div class="card"><div class="label">${label}</div><div class="value">${value ?? "—"}</div></div>`).join("");
+      const downloads = await fetch("/api/downloads").then((r) => r.json());
+      document.getElementById("downloads").innerHTML = (downloads.downloads || []).map((item) =>
+        `<tr><td>${item.path}</td><td>${item.bytes}</td></tr>`).join("");
+      const health = await fetch("/api/health").then((r) => r.json());
+      document.getElementById("health").textContent = JSON.stringify({
+        indexedTracks: health.indexedTracks,
+        seratoAssets: health.seratoAssets,
+        matchedAssets: health.matchedAssets,
+        indexedOnly: health.indexedOnly,
+        seratoOnly: health.seratoOnly,
+        seratoCorrupt: health.seratoCorrupt,
+        corruptRealFiles: health.corruptRealFiles,
+        lockedBeatgrids: health.lockedBeatgrids,
+        deleted: health.deleted
+      }, null, 2);
+      const live = status.live || {};
+      const session = status.session || {};
+      if (live.available && live.current) {
+        document.getElementById("liveLine").textContent =
+          `Verified deck ${live.activeDeck || "—"} · ${live.current.artist || "Unknown"} · ${live.current.title || "Unknown"} · ${live.current.bpm || "—"} BPM · ${live.current.key || "no key"} · ${live.playbackStatus}`;
+      } else {
+        document.getElementById("liveLine").textContent =
+          "Live track is unverified. Tell AURA the current track rather than guessing.";
+      }
+      document.getElementById("sessionLine").textContent =
+        `Mood ${session.mood || "unset"} · staged ${(session.staged || []).length} · upcoming ${(session.upcoming || []).length}`;
+      document.getElementById("monitor").textContent =
+        `Booth monitor: ${(session.conversation || []).slice(-1)[0]?.spoken || "No spoken reply yet."}`;
+    }
+
+    async function readJson(response) {
+      const text = await response.text();
+      let payload = {};
+      try { payload = text ? JSON.parse(text) : {}; } catch { payload = { error: text.slice(0, 240) }; }
+      if (!response.ok || payload.ok === false) {
+        throw new Error(payload.error || payload.spoken || `HTTP ${response.status}`);
+      }
+      return payload;
+    }
+
+    async function runCommand() {
+      const text = document.getElementById("command").value.trim();
+      if (!text) return;
+      document.getElementById("reply").textContent = "Preparing…";
+      let result;
+      try {
+        result = await readJson(await fetch("/api/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text })
+        }));
+      } catch (error) {
+        document.getElementById("reply").textContent = String(error.message || error);
+        return;
+      }
+      lastSpoken = result.spoken || "";
+      document.getElementById("reply").textContent = lastSpoken;
+      const tracks = result.result?.tracks || (result.result?.next ? [result.result.next] : []) || result.session?.staged || [];
+      document.getElementById("explain").textContent = result.result?.explanation || "";
+      renderTracks(tracks);
+      if (result.session) {
+        document.getElementById("sessionLine").textContent =
+          `Mood ${result.session.mood || "unset"} · staged ${(result.session.staged || []).length} · upcoming ${(result.session.upcoming || []).length}`;
+        document.getElementById("monitor").textContent = `Booth monitor: ${result.spoken || ""}`;
+      }
+      if (result.intent === "downloads") {
+        document.getElementById("downloads").innerHTML = (result.result.downloads || []).map((item) =>
+          `<tr><td>${item.path}</td><td>${item.bytes}</td></tr>`).join("");
+      }
+    }
+
+    document.getElementById("runBtn").onclick = runCommand;
+    document.getElementById("currentBtn").onclick = async () => {
+      const value = document.getElementById("currentTrack").value.trim();
+      if (!value) return;
+      document.getElementById("command").value = `AURA, current track is ${value}`;
+      await runCommand();
+    };
+    document.getElementById("searchBtn").onclick = async () => {
+      const payload = {
+        artist: document.getElementById("artist").value || undefined,
+        genre: document.getElementById("genre").value || undefined,
+        bpmMin: document.getElementById("bpmMin").value ? Number(document.getElementById("bpmMin").value) : undefined,
+        bpmMax: document.getElementById("bpmMax").value ? Number(document.getElementById("bpmMax").value) : undefined,
+        key: document.getElementById("key").value || undefined
+      };
+      let result;
+      try {
+        result = await readJson(await fetch("/api/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        }));
+      } catch (error) {
+        document.getElementById("reply").textContent = String(error.message || error);
+        return;
+      }
+      document.getElementById("reply").textContent = `Found ${result.count} tracks.`;
+      renderTracks(result.tracks || []);
+    };
+    document.getElementById("speakBtn").onclick = async () => {
+      if (!lastSpoken) return;
+      document.getElementById("reply").textContent = lastSpoken + " · generating AURA 2.0 speech…";
+      try {
+        const monitored = await fetch("/api/monitor-speak", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: lastSpoken })
+        }).then((response) => response.json());
+        if (monitored.ok) {
+          document.getElementById("reply").textContent = lastSpoken + " · AURA 2.0 speech on monitor output";
+          document.getElementById("monitor").textContent = "Booth monitor: " + lastSpoken;
+          return;
+        }
+      } catch (error) {
+        /* Fall through to browser playback if the monitor device is unavailable. */
+      }
+      const response = await fetch("/api/speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: lastSpoken })
+      });
+      if (!response.ok) {
+        document.getElementById("reply").textContent = lastSpoken + " · voice unavailable";
+        return;
+      }
+      const blob = await response.blob();
+      if (!response.ok || blob.size < 44) {
+        document.getElementById("reply").textContent = lastSpoken + " · voice unavailable";
+        return;
+      }
+      const audio = new Audio(URL.createObjectURL(blob));
+      try {
+        await Promise.race([
+          audio.play(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("playback_timeout")), 4000))
+        ]);
+        document.getElementById("reply").textContent = lastSpoken + " · AURA 2.0 speech playing";
+      } catch (error) {
+        document.getElementById("reply").textContent = lastSpoken + " · AURA 2.0 speech ready";
+      }
+    };
+
+    const talkBtn = document.getElementById("talkBtn");
+    async function startTalk(event) {
+      event.preventDefault();
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      chunks = [];
+      recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+      recorder.start();
+      talkBtn.classList.add("hot");
+      talkBtn.textContent = "Listening… release to send";
+    }
+    async function stopTalk(event) {
+      event.preventDefault();
+      if (!recorder) return;
+      const active = recorder;
+      recorder = null;
+      await new Promise((resolve) => { active.onstop = resolve; active.stop(); });
+      active.stream.getTracks().forEach((track) => track.stop());
+      talkBtn.classList.remove("hot");
+      talkBtn.textContent = "Hold to talk";
+      const blob = new Blob(chunks, { type: active.mimeType || "audio/webm" });
+      const buffer = await blob.arrayBuffer();
+      const result = await fetch("/api/transcribe", {
+        method: "POST",
+        headers: { "X-Filename": "ptt.webm" },
+        body: buffer
+      }).then((r) => r.json());
+      if (result.text) {
+        document.getElementById("command").value = result.text;
+        await runCommand();
+      } else {
+        document.getElementById("reply").textContent = result.error || "No speech captured.";
+      }
+    }
+    talkBtn.addEventListener("mousedown", startTalk);
+    talkBtn.addEventListener("mouseup", stopTalk);
+    talkBtn.addEventListener("mouseleave", () => { if (recorder) stopTalk(new Event("mouseup")); });
+    talkBtn.addEventListener("touchstart", startTalk);
+    talkBtn.addEventListener("touchend", stopTalk);
+
+    refresh().catch((error) => {
+      document.getElementById("statusLine").textContent = String(error);
+    });
+  </script>
+</body>
+</html>

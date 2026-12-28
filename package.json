@@ -71,6 +71,8 @@
     "aura:voice-health": "powershell -NoProfile -ExecutionPolicy Bypass -File script/aura-voice-health.ps1",
     "test:aura-voice-recover": "powershell -NoProfile -ExecutionPolicy Bypass -File script/aura-voice-recover.test.ps1",
     "aura:voice-worker": "node script/aura-voice-worker.mjs",
+    "aura:dj-worker": "node script/aura-dj-worker.mjs",
+    "test:aura-dj-bridge": "node --import tsx --test script/aura-dj-bridge.test.ts",
     "test:aura-capital-notify-reliability": "node --import tsx --test --test-concurrency=1 script/aura-capital-notify-reliability.test.ts",
     "test:aura-capital-experimental-notify": "node --import tsx --test script/aura-capital-experimental-notify.test.ts",
     "aura:capital-win-experimental-intel-test": "node --import tsx script/aura-capital-win-experimental-intel.test.ts",

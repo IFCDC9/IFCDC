@@ -11,6 +11,7 @@ vite.config.ts.*
 .env
 .env.*
 !.env.example
+script/aura-dj-intelligence/__pycache__/
 .credentials/
 .edu-isolated-testdb/
 .seo-isolated-testdb/
