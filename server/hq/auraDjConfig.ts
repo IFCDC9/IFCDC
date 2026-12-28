@@ -4,6 +4,7 @@
  */
 import fs from "fs";
 import path from "path";
+import { AURA_DJ_LIMITS } from "../../shared/auraDjLimits";
 
 export const AURA_DJ_LOCAL_ENV_FILE = ".env.aura-dj.local";
 export const AURA_DJ_LOOPBACK_DEFAULT_URL = "http://127.0.0.1:8770";
@@ -25,6 +26,9 @@ export type AuraDjConfig = {
   jobTimeoutMs: number;
   leaseMs: number;
   heartbeatStaleMs: number;
+  maxQueuedJobs: number;
+  maxRecordingMs: number;
+  maxUploadBytes: number;
   devices: Array<"dell" | "macbook" | "iphone" | "android" | "ipad">;
 };
 
@@ -94,6 +98,9 @@ export function getAuraDjConfig(): AuraDjConfig {
     jobTimeoutMs: 90_000,
     leaseMs: 90_000,
     heartbeatStaleMs: 45_000,
+    maxQueuedJobs: AURA_DJ_LIMITS.maxQueuedJobs,
+    maxRecordingMs: AURA_DJ_LIMITS.maxRecordingMs,
+    maxUploadBytes: AURA_DJ_LIMITS.maxUploadBytes,
     devices: ["dell", "macbook", "iphone", "android", "ipad"],
   };
 }

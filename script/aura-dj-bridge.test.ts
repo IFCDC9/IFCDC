@@ -16,6 +16,8 @@ import {
   waitForDjJob,
   workerAuthorized,
 } from "../server/hq/auraDjService.ts";
+import { AURA_DJ_LIMITS, chooseRecordingFormat, sanitizeRecordingFilename } from "../shared/auraDjLimits.ts";
+import { createPushToTalkController, type RecorderLike } from "../shared/auraDjPushToTalk.ts";
 
 test("DJ bridge stays disabled by default and private", () => {
   const previous = process.env.AURA_DJ_SERVICE_ENABLED;
@@ -76,4 +78,139 @@ test("worker authorization rejects missing tokens", () => {
   assert.equal(workerAuthorized("Bearer wrong-token-value"), false);
   assert.equal(workerAuthorized("Bearer test-dj-worker-token"), true);
   process.env.AURA_DJ_WORKER_TOKEN = previous;
+});
+
+test("disabled service is not reported as offline", () => {
+  resetAuraDjServiceForTests();
+  const previous = process.env.AURA_DJ_SERVICE_ENABLED;
+  process.env.AURA_DJ_SERVICE_ENABLED = "false";
+  const snapshot = getAuraDjServiceSnapshot();
+  assert.equal(snapshot.enabled, false);
+  assert.equal(snapshot.disabled, true);
+  assert.equal(snapshot.offline, false);
+  assert.equal(snapshot.serviceState, "disabled");
+  assert.equal(snapshot.founderOnly, true);
+  assert.equal(snapshot.playbackControl, false);
+  process.env.AURA_DJ_SERVICE_ENABLED = previous;
+});
+
+test("enabled bridge reports offline when the worker is missing", () => {
+  resetAuraDjServiceForTests();
+  const previous = process.env.AURA_DJ_SERVICE_ENABLED;
+  process.env.AURA_DJ_SERVICE_ENABLED = "true";
+  const snapshot = getAuraDjServiceSnapshot();
+  assert.equal(snapshot.enabled, true);
+  assert.equal(snapshot.disabled, false);
+  assert.equal(snapshot.offline, true);
+  assert.equal(snapshot.serviceState, "offline");
+  process.env.AURA_DJ_SERVICE_ENABLED = previous;
+});
+
+test("recording formats follow iPhone Safari and Android Chrome support", () => {
+  assert.deepEqual(chooseRecordingFormat((mime) => mime === "audio/mp4"), { mime: "audio/mp4", filename: "ptt.mp4" });
+  assert.deepEqual(
+    chooseRecordingFormat((mime) => mime === "audio/webm;codecs=opus" || mime === "audio/webm"),
+    { mime: "audio/webm;codecs=opus", filename: "ptt.webm" },
+  );
+  assert.equal(sanitizeRecordingFilename("ptt.m4a"), "ptt.mp4");
+  assert.throws(() => sanitizeRecordingFilename("../secret.wav"), /dj_recording_invalid/);
+});
+
+test("queue and upload limits reject extra DJ work", () => {
+  resetAuraDjServiceForTests();
+  const previous = process.env.AURA_DJ_SERVICE_ENABLED;
+  process.env.AURA_DJ_SERVICE_ENABLED = "true";
+  for (let index = 0; index < AURA_DJ_LIMITS.maxQueuedJobs; index += 1) {
+    enqueueDjJob("search", { artist: `Artist ${index}` });
+  }
+  assert.throws(() => enqueueDjJob("search", { artist: "Overflow" }), /dj_queue_full/);
+  resetAuraDjServiceForTests();
+  const oversized = Buffer.alloc(AURA_DJ_LIMITS.maxUploadBytes + 1, 1).toString("base64");
+  assert.throws(
+    () => enqueueDjJob("transcribe", { audioBase64: oversized, filename: "ptt.mp4" }),
+    /dj_recording_too_large/,
+  );
+  const accepted = enqueueDjJob("transcribe", {
+    audioBase64: Buffer.from("safari-clip").toString("base64"),
+    filename: "ptt.mp4",
+  });
+  assert.equal(accepted.payload.filename, "ptt.mp4");
+  process.env.AURA_DJ_SERVICE_ENABLED = previous;
+});
+
+function fakeRecorder(mime: string): RecorderLike & { stopped: boolean } {
+  const recorder: RecorderLike & { stopped: boolean } = {
+    mimeType: mime,
+    state: "inactive",
+    stopped: false,
+    start() {
+      recorder.state = "recording";
+    },
+    stop() {
+      recorder.stopped = true;
+      recorder.state = "inactive";
+      recorder.onstop?.();
+    },
+    ondataavailable: null,
+    onstop: null,
+    onerror: null,
+  };
+  return recorder;
+}
+
+test("push-to-talk cancel before the microphone opens stops tracks", async () => {
+  let resolveStream: ((stream: { getTracks: () => Array<{ stop: () => void }> }) => void) | null = null;
+  const stopped: number[] = [];
+  const stream = { getTracks: () => [{ stop: () => stopped.push(1) }] };
+  const submitted: string[] = [];
+  const controller = createPushToTalkController({
+    getUserMedia: () => new Promise((resolve) => {
+      resolveStream = resolve;
+    }),
+    createRecorder: (_stream, mime) => fakeRecorder(mime),
+    isTypeSupported: (mime) => mime === "audio/mp4",
+    onSubmit: (_blob, filename) => {
+      submitted.push(filename);
+    },
+    onError: () => undefined,
+  });
+  const pending = controller.begin();
+  controller.cancel();
+  resolveStream?.(stream);
+  await pending;
+  assert.equal(stopped.length, 1);
+  assert.deepEqual(submitted, []);
+});
+
+test("push-to-talk submits the Safari recording format and stops the microphone", async () => {
+  let now = 1_000;
+  const stopped: number[] = [];
+  const submitted: Array<{ filename: string; size: number }> = [];
+  const stream = { getTracks: () => [{ stop: () => stopped.push(1) }] };
+  let recorder: RecorderLike | null = null;
+  const controller = createPushToTalkController({
+    getUserMedia: async () => stream,
+    createRecorder: (_stream, mime) => {
+      recorder = fakeRecorder(mime);
+      return recorder;
+    },
+    isTypeSupported: (mime) => mime === "audio/mp4",
+    now: () => now,
+    makeBlob: (parts, type) => ({
+      size: parts.reduce((sum, part) => sum + part.size, 0),
+      type,
+    }),
+    onSubmit: (blob, filename) => {
+      submitted.push({ filename, size: blob.size });
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  await controller.begin();
+  recorder?.ondataavailable?.({ data: { size: 12 } });
+  now = 1_800;
+  controller.release();
+  assert.equal(stopped.length, 1);
+  assert.deepEqual(submitted, [{ filename: "ptt.mp4", size: 12 }]);
 });

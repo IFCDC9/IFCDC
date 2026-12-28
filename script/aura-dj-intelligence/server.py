@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -12,6 +14,8 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+
+from audio_decode import ffmpeg_path
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -95,13 +99,68 @@ def speak(text: str) -> bytes:
     raise RuntimeError(last_error)
 
 
+def wav_duration_seconds(audio: bytes) -> float:
+    if len(audio) < 12 or audio[:4] != b"RIFF":
+        raise RuntimeError("dj_recording_invalid")
+    offset = 12
+    sample_rate = 16000
+    channels = 1
+    bits = 16
+    data_size = 0
+    while offset + 8 <= len(audio):
+        chunk = audio[offset:offset + 4]
+        size = int.from_bytes(audio[offset + 4:offset + 8], "little")
+        if chunk == b"fmt " and offset + 24 <= len(audio):
+            channels = int.from_bytes(audio[offset + 10:offset + 12], "little") or 1
+            sample_rate = int.from_bytes(audio[offset + 12:offset + 16], "little") or 16000
+            bits = int.from_bytes(audio[offset + 22:offset + 24], "little") or 16
+        elif chunk == b"data":
+            data_size = size
+            break
+        offset += 8 + size + (size % 2)
+    bytes_per_second = sample_rate * channels * max(bits // 8, 1)
+    return data_size / bytes_per_second if bytes_per_second else 0.0
+
+
+def decode_recording_to_wav(audio: bytes, filename: str) -> bytes:
+    suffix = "." + filename.rsplit(".", 1)[-1].lower()
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / f"ptt{suffix}"
+        target = Path(tmp) / "ptt.wav"
+        source.write_bytes(audio)
+        completed = subprocess.run(
+            [
+                ffmpeg_path(),
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(source),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                str(target),
+            ],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if completed.returncode != 0 or not target.exists() or target.stat().st_size == 0:
+            raise RuntimeError("dj_recording_decode_failed")
+        return target.read_bytes()
+
+
 def transcribe(audio: bytes, filename: str = "ptt.webm") -> dict:
+    wav = audio if filename.lower().endswith(".wav") and audio[:4] == b"RIFF" else decode_recording_to_wav(audio, filename)
+    if wav_duration_seconds(wav) > 21:
+        raise RuntimeError("dj_recording_too_long")
     boundary = uuid.uuid4().hex
     body = (
         f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-        "Content-Type: application/octet-stream\r\n\r\n"
-    ).encode("utf-8") + audio + f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--{boundary}--\r\n".encode("utf-8")
+        'Content-Disposition: form-data; name="file"; filename="ptt.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n"
+    ).encode("utf-8") + wav + f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--{boundary}--\r\n".encode("utf-8")
     request = Request(
         f"{CPU}/transcribe",
         data=body,
@@ -252,9 +311,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/transcribe":
             try:
-                result = transcribe(raw, self.headers.get("X-Filename") or "ptt.webm")
+                if len(raw) > 1_500_000:
+                    self._send(*json_bytes({"ok": False, "error": "dj_recording_too_large"}, 413))
+                    return
+                filename = str(self.headers.get("X-Filename") or "ptt.webm").replace("\\", "/").split("/")[-1]
+                if filename.rsplit(".", 1)[-1].lower() not in {"webm", "mp4", "m4a", "aac", "ogg", "wav"}:
+                    self._send(*json_bytes({"ok": False, "error": "dj_recording_invalid"}, 400))
+                    return
+                result = transcribe(raw, filename)
             except Exception as error:
-                self._send(*json_bytes({"ok": False, "error": str(error)}, 503))
+                message = str(error)
+                status = 400 if message in {"dj_recording_invalid", "dj_recording_decode_failed", "dj_recording_too_long"} else 503
+                self._send(*json_bytes({"ok": False, "error": message}, status))
                 return
             self._send(*json_bytes({"ok": True, "text": result.get("text") or "", "duration": result.get("duration")}))
             return

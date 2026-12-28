@@ -4,6 +4,7 @@
  */
 import crypto from "crypto";
 import { getAuraDjConfig, getAuraDjWorkerToken, type AuraDjJobKind } from "./auraDjConfig";
+import { AURA_DJ_LIMITS, assertUploadWithinLimit, sanitizeRecordingFilename } from "../../shared/auraDjLimits";
 
 export type AuraDjJobStatus = "queued" | "leased" | "completed" | "failed" | "expired";
 
@@ -122,10 +123,34 @@ export function getDjSessionSnapshot() {
   return heartbeat?.snapshot ?? {};
 }
 
+function activeJobCount() {
+  return [...jobs.values()].filter((job) => job.status === "queued" || job.status === "leased").length;
+}
+
+export function assertFounderPayload(kind: AuraDjJobKind, payload: Record<string, unknown>) {
+  if (kind === "command") {
+    const text = String(payload.text || "").trim();
+    if (!text) throw new Error("dj_command_required");
+    if (text.length > AURA_DJ_LIMITS.maxCommandChars) throw new Error("dj_command_too_long");
+  }
+  if (kind === "speak") {
+    const text = String(payload.text || "").trim();
+    if (!text) throw new Error("dj_speak_required");
+    if (text.length > AURA_DJ_LIMITS.maxSpeakChars) throw new Error("dj_speak_too_long");
+  }
+  if (kind === "transcribe") {
+    const audioBase64 = String(payload.audioBase64 || "");
+    assertUploadWithinLimit(audioBase64);
+    payload.filename = sanitizeRecordingFilename(String(payload.filename || "ptt.webm"));
+  }
+}
+
 export function enqueueDjJob(kind: AuraDjJobKind, payload: Record<string, unknown> = {}): AuraDjJob {
   purgeExpired();
   const cfg = getAuraDjConfig();
   if (!cfg.enabled) throw new Error("dj_service_disabled");
+  assertFounderPayload(kind, payload);
+  if (activeJobCount() >= cfg.maxQueuedJobs) throw new Error("dj_queue_full");
   const job: AuraDjJob = {
     id: crypto.randomUUID(),
     kind,
@@ -168,6 +193,7 @@ export function completeDjJob(input: {
   const job = jobs.get(input.jobId);
   if (!job) throw new Error("dj_job_not_found");
   if (job.status !== "leased" || job.leaseId !== input.leaseId) throw new Error("dj_job_lease_invalid");
+  if (input.audio && input.audio.length > 8_000_000) throw new Error("dj_audio_too_large");
   job.status = "completed";
   job.finishedAt = now();
   job.result = input.result ?? {};
@@ -220,8 +246,10 @@ export function getAuraDjServiceSnapshot() {
   const cfg = getAuraDjConfig();
   const worker = getDjWorkerStatus();
   const snapshot = getDjSessionSnapshot();
+  const bridgeOffline = !worker.online || !worker.djServerOk;
   return {
     enabled: cfg.enabled,
+    disabled: !cfg.enabled,
     publicDjServer: false,
     publicVoicebox: false,
     productionDeployed: false,
@@ -230,7 +258,14 @@ export function getAuraDjServiceSnapshot() {
     playbackControl: false,
     mixerAuthority: "Founder",
     worker,
-    offline: !worker.online || !worker.djServerOk,
+    offline: cfg.enabled && bridgeOffline,
+    serviceState: !cfg.enabled ? "disabled" : bridgeOffline ? "offline" : "online",
+    queuedJobs: activeJobCount(),
+    limits: {
+      maxQueuedJobs: cfg.maxQueuedJobs,
+      maxRecordingMs: cfg.maxRecordingMs,
+      maxUploadBytes: cfg.maxUploadBytes,
+    },
     session: sanitizeDjPayload(snapshot.session ?? null),
     preferences: sanitizeDjPayload(snapshot.preferences ?? null),
     live: sanitizeDjPayload(snapshot.live ?? null),

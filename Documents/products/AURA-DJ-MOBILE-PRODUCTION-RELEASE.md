@@ -10,6 +10,9 @@ Founder deployment authorization is required. Auto-Deploy stays disabled. This p
 - Dell loopback music runtime under `script/aura-dj-intelligence`
 - Session and preference snapshots, health, offline status, and recovery
 - AURA 2.0 speech returned through HQ
+- Push-to-talk microphone cleanup, Safari and Chrome recording formats, and recording, upload, and queue limits
+- Dell transcribe decodes those mobile recordings to WAV before AURA 2.0 speech recognition
+- Distinct disabled-service and offline-worker status
 
 ## Production configuration requirements
 
@@ -41,7 +44,7 @@ Capital:
 - Physical testing on iPhone, Samsung Android, iPad, MacBook, and Dell
 - Live NS7III audio and playback certification
 
-Local browser emulation and isolated Founder API checks are release evidence only. They are not physical-device or live-hardware certification.
+Local browser emulation, isolated Founder API checks, and regression tests are release evidence only. They are not physical-device or live-hardware certification.
 
 ## Rollback
 

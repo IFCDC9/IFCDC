@@ -8,11 +8,15 @@ import HQLayout from "../../layouts/HQLayout";
 import { HqPanel } from "../../components/hq/HqPanel";
 import { StatusBadge } from "../../components/hq/StatusBadge";
 import { playAuraSpeech } from "../../lib/auraSpeech";
+import { AURA_DJ_LIMITS } from "@shared/auraDjLimits";
+import { createPushToTalkController, type PushToTalkController } from "@shared/auraDjPushToTalk";
 
 type DjStatus = {
   ok?: boolean;
   enabled?: boolean;
+  disabled?: boolean;
   offline?: boolean;
+  serviceState?: "disabled" | "offline" | "online";
   publicDjServer?: boolean;
   publicVoicebox?: boolean;
   playbackControl?: boolean;
@@ -88,8 +92,9 @@ const AuraDjIntelligencePage: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [artist, setArtist] = useState("");
   const [genre, setGenre] = useState("");
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
+  const talkRef = useRef<PushToTalkController | null>(null);
+  const runCommandRef = useRef<(text: string) => Promise<void>>(async () => undefined);
+  const [talking, setTalking] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -109,14 +114,24 @@ const AuraDjIntelligencePage: React.FC = () => {
 
   const healthLabel = useMemo(() => {
     if (!status) return "Checking Dell bridge";
-    if (!status.enabled) return "Release candidate disabled until Founder approval";
-    if (status.offline || !status.worker?.online) return "Dell workstation offline";
+    if (status.disabled || status.enabled === false || status.serviceState === "disabled") {
+      return "DJ service disabled until Founder enablement";
+    }
+    if (status.offline || status.serviceState === "offline" || !status.worker?.online) return "Dell workstation offline";
     return "Dell workstation online";
   }, [status]);
+
+  const commandsBlocked = Boolean(
+    busy || !status || status.disabled || status.enabled === false || status.offline || status.serviceState !== "online",
+  );
 
   async function runCommand(text: string) {
     const spoken = text.trim();
     if (!spoken) return;
+    if (spoken.length > AURA_DJ_LIMITS.maxCommandChars) {
+      setReply("Command is too long.");
+      return;
+    }
     setBusy(true);
     setReply("Preparing…");
     try {
@@ -183,41 +198,75 @@ const AuraDjIntelligencePage: React.FC = () => {
     }
   }
 
+  async function blobToBase64(blob: Blob) {
+    const buffer = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    for (let index = 0; index < bytes.length; index += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+    }
+    return btoa(binary);
+  }
+
+  useEffect(() => {
+    runCommandRef.current = runCommand;
+  });
+
+  useEffect(() => {
+    const controller = createPushToTalkController({
+      getUserMedia: () => navigator.mediaDevices.getUserMedia({ audio: true }),
+      createRecorder: (stream, mime) =>
+        (mime ? new MediaRecorder(stream as MediaStream, { mimeType: mime }) : new MediaRecorder(stream as MediaStream)) as never,
+      isTypeSupported: (mime) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(mime),
+      onSubmit: async (blob, filename) => {
+        setBusy(true);
+        try {
+          if (blob.size > AURA_DJ_LIMITS.maxUploadBytes) throw new Error("dj_recording_too_large");
+          const payload = await djFetch<{ result?: { text?: string } }>("/transcribe", {
+            method: "POST",
+            body: JSON.stringify({ audioBase64: await blobToBase64(blob as Blob), filename }),
+          });
+          const text = payload.result?.text || "";
+          setCommand(text);
+          if (text) await runCommandRef.current(text);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : "Push-to-talk failed");
+        } finally {
+          setBusy(false);
+          setTalking(false);
+        }
+      },
+      onError: (error) => {
+        setTalking(false);
+        setError(error.message || "Push-to-talk failed");
+      },
+    });
+    talkRef.current = controller;
+    return () => {
+      controller.dispose();
+      talkRef.current = null;
+    };
+  }, []);
+
   async function startTalk() {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const recorder = new MediaRecorder(stream);
-    chunksRef.current = [];
-    recorder.ondataavailable = (event) => {
-      if (event.data.size) chunksRef.current.push(event.data);
-    };
-    recorder.onstop = async () => {
-      stream.getTracks().forEach((track) => track.stop());
-      const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
-      const buffer = await blob.arrayBuffer();
-      const bytes = new Uint8Array(buffer);
-      let binary = "";
-      bytes.forEach((value) => {
-        binary += String.fromCharCode(value);
-      });
-      try {
-        const payload = await djFetch<{ result?: { text?: string } }>("/transcribe", {
-          method: "POST",
-          body: JSON.stringify({ audioBase64: btoa(binary), filename: "ptt.webm" }),
-        });
-        const text = payload.result?.text || "";
-        setCommand(text);
-        if (text) await runCommand(text);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Push-to-talk failed");
-      }
-    };
-    recorderRef.current = recorder;
-    recorder.start();
+    if (commandsBlocked) return;
+    if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setError("This browser cannot record audio. Type the command instead.");
+      return;
+    }
+    setTalking(true);
+    setError(null);
+    await talkRef.current?.begin();
   }
 
   function stopTalk() {
-    recorderRef.current?.stop();
-    recorderRef.current = null;
+    talkRef.current?.release();
+    setTalking(false);
+  }
+
+  function cancelTalk() {
+    talkRef.current?.cancel();
+    setTalking(false);
   }
 
   const live = status?.live;
@@ -234,7 +283,10 @@ const AuraDjIntelligencePage: React.FC = () => {
             Founder-only cross-device command center. Dell remains the Serato and analysis workstation.
           </p>
         </div>
-        <StatusBadge label={status?.offline ? "OFFLINE" : "RC"} variant="gold" />
+        <StatusBadge
+          label={status?.disabled || status?.enabled === false ? "DISABLED" : status?.offline ? "OFFLINE" : "RC"}
+          variant="gold"
+        />
       </div>
 
       <div style={{ display: "grid", gap: "1rem" }}>
@@ -254,14 +306,25 @@ const AuraDjIntelligencePage: React.FC = () => {
               </div>
             ))}
           </div>
-          {(status?.offline || error) && (
+          {(status?.disabled || status?.enabled === false || status?.offline || error) && (
             <p style={{ color: "#f0d78c" }}>
-              {error || "Dell is offline. Commands stay queued until the workstation recovers."}
+              {error
+                || (status?.disabled || status?.enabled === false
+                  ? "DJ service is disabled. Commands are not accepted until Founder enablement."
+                  : status?.worker?.online
+                    ? "Dell DJ server is offline. Recover can restart the private loopback server."
+                    : "Dell workstation is offline. Commands fail closed until the worker heartbeat returns.")}
             </p>
           )}
           <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap", marginTop: "0.8rem" }}>
             <button type="button" onClick={() => void refresh()} disabled={busy}>Refresh health</button>
-            <button type="button" onClick={() => void recover()} disabled={busy}>Recover Dell bridge</button>
+            <button
+              type="button"
+              onClick={() => void recover()}
+              disabled={busy || Boolean(status?.disabled || status?.enabled === false || !status?.worker?.online)}
+            >
+              Recover Dell bridge
+            </button>
           </div>
         </HqPanel>
 
@@ -272,10 +335,10 @@ const AuraDjIntelligencePage: React.FC = () => {
           </p>
         </HqPanel>
 
-        <HqPanel title="Spoken and typed commands" subtitle="Push-to-talk on this device. Replies use AURA 2.0 through Headquarters.">
+        <HqPanel title="Spoken and typed commands" subtitle={`Push-to-talk on this device. Recordings stop at ${AURA_DJ_LIMITS.maxRecordingMs / 1000} seconds. Replies use AURA 2.0 through Headquarters.`}>
           <div style={{ display: "flex", flexWrap: "wrap", gap: "0.45rem", marginBottom: "0.8rem" }}>
             {COMMANDS.map((text) => (
-              <button key={text} type="button" onClick={() => { setCommand(text); void runCommand(text); }} disabled={busy}>
+              <button key={text} type="button" onClick={() => { setCommand(text); void runCommand(text); }} disabled={commandsBlocked}>
                 {text}
               </button>
             ))}
@@ -288,11 +351,21 @@ const AuraDjIntelligencePage: React.FC = () => {
             style={{ width: "100%", marginBottom: "0.6rem" }}
           />
           <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap" }}>
-            <button type="button" onClick={() => void runCommand(command)} disabled={busy}>Run command</button>
-            <button type="button" onMouseDown={() => void startTalk()} onMouseUp={stopTalk} onTouchStart={() => void startTalk()} onTouchEnd={stopTalk} disabled={busy}>
-              Hold to talk
+            <button type="button" onClick={() => void runCommand(command)} disabled={commandsBlocked}>Run command</button>
+            <button
+              type="button"
+              onPointerDown={(event) => {
+                event.preventDefault();
+                event.currentTarget.setPointerCapture(event.pointerId);
+                void startTalk();
+              }}
+              onPointerUp={stopTalk}
+              onPointerCancel={cancelTalk}
+              disabled={commandsBlocked}
+            >
+              {talking ? "Listening…" : "Hold to talk"}
             </button>
-            <button type="button" onClick={() => void speakReply()} disabled={busy || !reply}>Speak last reply</button>
+            <button type="button" onClick={() => void speakReply()} disabled={busy || !reply || Boolean(status?.disabled || status?.offline)}>Speak last reply</button>
           </div>
           <p>{reply}</p>
         </HqPanel>
@@ -301,7 +374,7 @@ const AuraDjIntelligencePage: React.FC = () => {
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: "0.6rem" }}>
             <input value={artist} onChange={(event) => setArtist(event.target.value)} placeholder="Artist" />
             <input value={genre} onChange={(event) => setGenre(event.target.value)} placeholder="Genre" />
-            <button type="button" onClick={() => void runSearch()} disabled={busy}>Search</button>
+            <button type="button" onClick={() => void runSearch()} disabled={commandsBlocked}>Search</button>
           </div>
           <div style={{ overflowX: "auto", marginTop: "0.8rem" }}>
             <table style={{ width: "100%", borderCollapse: "collapse" }}>

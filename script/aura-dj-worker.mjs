@@ -156,11 +156,13 @@ async function executeJob(origin, job) {
   }
   if (kind === "transcribe") {
     const audio = Buffer.from(String(payload.audioBase64 || ""), "base64");
+    if (!audio.length || audio.length > 1_500_000) throw new Error("dj_recording_too_large");
+    const filename = String(payload.filename || "ptt.webm").split(/[/\\]/).pop() || "ptt.webm";
     const response = await fetch(`${origin}/api/transcribe`, {
       method: "POST",
       headers: {
         "Content-Type": "application/octet-stream",
-        "X-Filename": String(payload.filename || "ptt.webm"),
+        "X-Filename": filename,
       },
       body: audio,
       redirect: "error",

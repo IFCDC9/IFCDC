@@ -7,6 +7,7 @@ import type { NextFunction, Request, Response } from "express";
 import { hqAuthRequired } from "../middleware/hqAuth";
 import { getAuraDjConfig, getAuraDjSharedSettings } from "../hq/auraDjConfig";
 import {
+  assertFounderPayload,
   completeDjJob,
   enqueueDjJob,
   failDjJob,
@@ -46,6 +47,7 @@ async function runFounderJob(kind: AuraDjJobKind, payload: Record<string, unknow
   const snapshot = getAuraDjServiceSnapshot();
   if (!snapshot.enabled) throw new Error("dj_service_disabled");
   if (!snapshot.worker.online) throw new Error("dj_worker_offline");
+  assertFounderPayload(kind, payload);
   const job = enqueueDjJob(kind, payload);
   return waitForDjJob(job.id);
 }
@@ -122,6 +124,7 @@ router.get("/status", ...founder, (_req: Request, res: Response) => {
     ...snapshot,
     publicDjServer: false,
     publicVoicebox: false,
+    playbackControl: false,
   });
 });
 
@@ -164,13 +167,20 @@ async function founderJob(req: Request, res: Response, kind: AuraDjJobKind, payl
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "dj_request_failed";
-    const status = message === "dj_worker_offline" || message === "dj_service_disabled" ? 503 : 500;
+    const status =
+      message === "dj_recording_too_large" ? 413
+        : message === "dj_queue_full" ? 429
+          : message === "dj_recording_invalid" || message === "dj_recording_decode_failed" || message === "dj_recording_too_long" || message === "dj_command_required" || message === "dj_command_too_long" || message === "dj_speak_required" || message === "dj_speak_too_long" ? 400
+            : message === "dj_worker_offline" || message === "dj_service_disabled" ? 503
+              : 500;
     res.status(status).json({
       ok: false,
       error: message,
+      disabled: message === "dj_service_disabled",
       offline: message === "dj_worker_offline",
       publicDjServer: false,
       publicVoicebox: false,
+      playbackControl: false,
     });
   }
 }
